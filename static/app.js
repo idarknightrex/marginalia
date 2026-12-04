@@ -978,13 +978,10 @@ function renderRefs() {
       let label = '@' + ref.export_key;
       let tip = 'Cite key as exported to Zettlr/Pandoc — click to copy';
       if (ref.export_key_source === 'filename') {
-        label += '  (file-name fallback — no stored key)';
-        tip += '. This ref has no stored key, so the export uses its file name.';
-        keyEl.style.color = '#c9a832';
+        // Normal case for most of the library: no stored key, the file name is the key.
+        tip += '. Taken from the file name (no stored key); stable, since files are never renamed.';
       } else if (ref.export_key_differs) {
-        label += '  (stored as ' + (ref.cite_key || '') + ')';
-        tip += '. The stored key is folded to ASCII on export.';
-        keyEl.style.color = '#c9a832';
+        tip += '. Stored as ' + (ref.cite_key || '') + '; folded to ASCII on export.';
       }
       keyEl.textContent = label;
       keyEl.title = tip;

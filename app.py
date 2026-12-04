@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.22.1204-1712
+Marginalia — app.py  v1.8.22.1204-2035
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,10 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.22.1204-2035 patch:
+  - File-name cite keys (no stored key) no longer flagged or highlighted;
+    they are the normal, stable key for most of the library
 
 v1.8.22 changes:
   - Audit: unsplit author lists, junk keywords, "others" tokens, HTML
@@ -149,7 +153,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.22.1204-1712"
+APP_VERSION = "1.8.22.1204-2035"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -1899,8 +1903,9 @@ def _audit_ref(ref: dict) -> list:
 
     # Cite key (block B). Judged on the key as exported. Never rewritten here.
     ek, esrc = _export_cite_key(ref)
-    if esrc == "filename" and ref.get("_filename"):
-        flag("cite_key", "warning", f"no stored cite key — exports under the file name \"{ek}\"; set a key in the edit panel")
+    # A file-name key (no stored cite_key) is a normal, stable key: the app
+    # never renames reference files, and most of the library uses one. It is
+    # not flagged; the rules below still apply to it (v1.8.22 patch).
     if ek:
         legal = _legal_cite_key(ek)
         if legal != ek:
