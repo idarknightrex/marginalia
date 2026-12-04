@@ -446,6 +446,7 @@
         <button class="filter-btn" data-reading="deeply-read" id="reading-deeply" onclick="setReadingFilter(this)">deeply read</button>
         <button class="filter-btn" data-reading="needs-review" id="reading-needs-review" onclick="setReadingFilter(this)" style="color:#c9a832;border-color:#c9a832">⚠ needs review</button>
         <button class="filter-btn" data-reading="has-link" id="reading-has-link" onclick="setReadingFilter(this)" style="color:#4285f4;border-color:#4285f4">🔗 has link</button>
+        <button class="filter-btn" data-reading="secondary" id="reading-secondary" onclick="setReadingFilter(this)" style="color:#8e6bb8;border-color:#8e6bb8">↪ secondary</button>
       </div>
       <div class="filter-row" style="margin:4px 0 0">
         <span style="font-family:monospace;font-size:10px;color:var(--muted);margin-right:4px">audit:</span>
@@ -837,22 +838,28 @@
   </div>
   <div class="panel-body">
     <div><div class="field-label">Title *</div><input class="field-input" id="ref-title" placeholder="Full title"></div>
-    <div><div class="field-label">Authors * — semicolons between multiple</div><input class="field-input" id="ref-authors" placeholder="LastName, FirstName; LastName2, FirstName2"></div>
+    <div><div class="field-label">Authors * — semicolons between multiple</div><input class="field-input" id="ref-authors" placeholder="LastName, FirstName; LastName2, FirstName2">
+      <div style="font-family:monospace;font-size:9px;color:var(--muted);margin-top:2px">Institution as author: wrap in { } — e.g. {University of Saskatchewan}</div></div>
     <div class="field-row">
       <div><div class="field-label">Year *</div><input class="field-input" id="ref-year" type="number" placeholder="2024"></div>
       <div><div class="field-label">Type</div>
-        <select class="field-input" id="ref-type">
-          <option>journal</option><option>book</option><option>chapter</option>
-          <option>web</option><option>conference</option><option>thesis</option>
+        <!-- v1.8.21: full type list, same as the edit panel and _VALID_SOURCE_TYPES -->
+        <select class="field-input" id="ref-type" onchange="updateTypeFields('ref')">
+          <option value="journal">Journal</option><option value="journal article">Journal article</option><option value="book">Book</option><option value="chapter">Chapter</option><option value="conference">Conference</option><option value="conference paper">Conference paper</option><option value="conference presentation">Conference presentation</option><option value="thesis">Thesis</option><option value="report">Report</option><option value="web">Web</option><option value="preprint">Preprint</option><option value="dataset">Dataset</option><option value="essay">Essay</option><option value="keynote">Keynote</option><option value="poster">Poster</option><option value="talk">Talk</option><option value="other">Other</option>
         </select>
       </div>
     </div>
+    <div id="ref-genre-row" style="display:none"><div class="field-label">Genre</div><input class="field-input" id="ref-genre" list="genre-suggestions" placeholder="Master's thesis, PhD thesis, Technical report…"></div>
     <div><div class="field-label">DOI / URL</div><input class="field-input" id="ref-doi" placeholder="10.xxxx/..."></div>
+    <div class="field-row">
+      <div><label style="font-size:11px;cursor:pointer"><input type="checkbox" id="ref-secondary" style="margin-right:4px">Secondary citation (not read directly)</label></div>
+      <div><div class="field-label">Cited via (cite key)</div><input class="field-input" id="ref-cited-via" list="cite-key-suggestions" placeholder="cite key of the source you read"></div>
+    </div>
     <div class="field-row">
       <div><div class="field-label">Holding</div>
         <select class="field-input" id="ref-holding" onchange="updateStatus()">
           <option>none</option><option>physical</option><option>pdf</option>
-          <option>ebook</option><option>library-access</option>
+          <option>ebook</option><option>library-access</option><option>open-access</option>
         </select>
       </div>
       <div><div class="field-label">Status</div><input class="field-input" id="ref-status" value="surfaced" readonly style="opacity:.7"></div>
@@ -873,23 +880,31 @@
   <div class="edit-modal" onclick="event.stopPropagation()">
     <h3>Edit Reference</h3>
     <div class="edit-field"><label>Title</label><input id="edit-title" type="text"></div>
-    <div class="edit-field"><label>Authors (semicolon-separated)</label><input id="edit-authors" type="text"></div>
+    <div class="edit-field"><label>Authors (semicolon-separated)</label><input id="edit-authors" type="text">
+      <div style="font-family:monospace;font-size:9px;color:var(--muted);margin-top:2px">Institution as author: wrap in { } — e.g. {University of Saskatchewan}</div></div>
     <div class="edit-field" style="display:flex;gap:12px">
       <div style="flex:1"><label>Year</label><input id="edit-year" type="text"></div>
       <div style="flex:2"><label>Type</label>
-        <select id="edit-type">
-          <option value="journal">Journal</option><option value="book">Book</option>
-          <option value="chapter">Chapter</option><option value="conference">Conference</option>
-          <option value="web">Web</option><option value="thesis">Thesis</option>
+        <!-- v1.8.21: full type list. 1.8.20 listed six types, so any other
+             stored type selected nothing and saving blanked it (Dec 3 bug). -->
+        <select id="edit-type" onchange="updateTypeFields('edit')">
+          <option value="journal">Journal</option><option value="journal article">Journal article</option><option value="book">Book</option><option value="chapter">Chapter</option><option value="conference">Conference</option><option value="conference paper">Conference paper</option><option value="conference presentation">Conference presentation</option><option value="thesis">Thesis</option><option value="report">Report</option><option value="web">Web</option><option value="preprint">Preprint</option><option value="dataset">Dataset</option><option value="essay">Essay</option><option value="keynote">Keynote</option><option value="poster">Poster</option><option value="talk">Talk</option><option value="other">Other</option>
         </select>
       </div>
     </div>
+    <div class="edit-field" id="edit-genre-row" style="display:none"><label>Genre</label><input id="edit-genre" type="text" list="genre-suggestions" placeholder="Master's thesis, PhD thesis, Technical report…"></div>
     <div class="edit-field"><label>DOI / URL</label><input id="edit-doi" type="text"></div>
+    <div class="edit-field" style="display:flex;gap:12px;align-items:flex-end">
+      <div style="flex:1"><label style="cursor:pointer"><input type="checkbox" id="edit-secondary" style="margin-right:4px">Secondary citation (not read directly)</label></div>
+      <div style="flex:1"><label>Cited via <span style="font-weight:normal;color:var(--muted);font-size:10px">— cite key of the source you read</span></label><input id="edit-cited-via" type="text" list="cite-key-suggestions"></div>
+    </div>
+    <datalist id="genre-suggestions"><option value="Master's thesis"><option value="PhD thesis"><option value="Technical report"><option value="Working paper"></datalist>
+    <datalist id="cite-key-suggestions"></datalist>
     <div class="edit-field"><label>Cite Key <span style="font-weight:normal;color:var(--muted);font-size:10px">— auto-generated if blank; used for BibTeX export</span></label><input id="edit-cite-key" type="text" placeholder="e.g. Smith2021theo"></div>
     <div class="edit-field" style="display:flex;gap:12px">
       <div style="flex:3"><label>Journal / Venue</label><input id="edit-journal" type="text" placeholder="Journal or conference name"></div>
       <div style="flex:1"><label>Volume</label><input id="edit-volume" type="text"></div>
-      <div style="flex:1"><label>Issue</label><input id="edit-issue" type="text"></div>
+      <div style="flex:1"><label id="edit-issue-label">Issue</label><input id="edit-issue" type="text"></div>
     </div>
     <div class="edit-field" style="display:flex;gap:12px">
       <div style="flex:1"><label>Pages</label><input id="edit-pages" type="text" placeholder="e.g. 45–67"></div>
@@ -914,6 +929,7 @@
           <option value="none">None</option><option value="physical">Physical</option>
           <option value="pdf">PDF</option><option value="ebook">Ebook</option>
           <option value="library-access">Library access</option>
+          <option value="open-access">Open access</option>
         </select>
       </div>
     </div>

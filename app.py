@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.20.1123-1650
+Marginalia — app.py  v1.8.21.1204-1617
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,20 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.21 changes:
+  - Edit modal type-wipe fixed: full type list, unlisted values kept, server
+    refuses to overwrite a stored source_type with an empty one
+  - Edit history records prior values (short fields inline, long sections in
+    canonical/history/); frontmatter edits are now actually logged
+  - Keywords: normalised on create, keywords_source tag, OpenAlex fallback,
+    plain-text model themes go to keywords_proposed, "no keywords" audit rule
+  - Institutional authors ({Name}), URL cleaning, report/thesis types + genre
+  - Export banner counts by reason and opens the flagged refs; no-DOI and
+    enrichment-failed audit rules; audit flags computed live
+  - Secondary citation flag + cited_via; parent_session on follow-ups
+  - DOI normaliser in dupe checks and exports; fallback BibTeX parser fixed
+  - open-access Holding value; startup message prints APP_VERSION
 
 v1.8.20 changes:
   - Cite key: LaTeX escape stripping + BibTeX cite key passthrough on import
@@ -88,8 +102,17 @@ for d in [REFERENCES_DIR, SESSIONS_DIR, CAPTURES_DIR, EXPORTS_DIR, PROJECTS_DIR,
 
 NOTES_DIR = APP_ROOT / "canonical" / "notes"
 
+# Edit-history sidecar (v1.8.21). Prior values of long reference sections
+# (annotation, notes, connections, argument connection, abstract) are written
+# here, one file per edit, so the record of how a reading changed survives
+# without bloating the reference files. Append-only: nothing in the app
+# deletes from this folder. Outside REFERENCES_DIR on purpose, so the
+# references/*.md glob never mistakes a history file for a reference.
+HISTORY_DIR = CANONICAL_DIR / "history"
+HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.20.1123-1650"
+APP_VERSION = "1.8.21.1204-1617"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -174,8 +197,14 @@ def write_canonical_reference(data: dict) -> Path:
     """
     ref_id = data.get("id") or str(uuid.uuid4())
     data["id"] = ref_id
-    first_author = data.get("authors", "Unknown").split(";")[0].split(",")[0].strip()
+    _first_tok = (_split_authors(data.get("authors", "") or "") or ["Unknown"])[0]
+    if _is_institution_token(_first_tok):
+        # Institution as author: use the whole name (braces dropped), no comma split.
+        first_author = _institution_name(_first_tok)
+    else:
+        first_author = _first_tok.split(",")[0].strip()
     first_author = first_author.replace(" ", "")   # compress name particles: "van Manen" -> "vanManen"
+    first_author = first_author.replace("{", "").replace("}", "")
     # ASCII-safe slug for filenames and cite keys -- display names keep full Unicode.
     # Strip LaTeX escapes first so {\"o} -> o before NFKD folding.
     first_author_ascii = _ascii_slug(_strip_latex(first_author))
@@ -193,6 +222,16 @@ def write_canonical_reference(data: dict) -> Path:
     # Plain comma-separated: enactment, polyvagal theory, embodied cognition
     # Merges from any legacy tags or themes fields on import
     keywords = data.get("keywords", "") or data.get("tags", "") or data.get("themes", "")
+    # v1.8.21: normalise on create so every import path matches the
+    # lowercase-hyphen convention (BibTeX import and edit-save already did).
+    keywords = normalise_keywords(str(keywords)) if keywords else ""
+    keywords_source = (data.get("keywords_source") or "").strip() if keywords else ""
+
+    # v1.8.21: AI-generated keywords never land in `keywords` (provenance
+    # tiers, Dec 2). They wait in keywords_proposed until the researcher
+    # accepts them.
+    keywords_proposed = normalise_keywords(str(data.get("keywords_proposed") or ""))
+    keywords_proposed_source = (data.get("keywords_proposed_source") or "").strip() if keywords_proposed else ""
 
     connections_raw = data.get("connections", "")
     if connections_raw:
@@ -200,8 +239,44 @@ def write_canonical_reference(data: dict) -> Path:
     else:
         conn_lines = "<!-- Connections to writing/projects: slug | note -->"
 
+    # v1.8.21: a DOI is stored bare (10.xxxx/...); any other value must be a
+    # clean http(s) URL. A value that cleans to nothing is kept as typed only
+    # if it already looked like a URL, so the audit can show it, never dropped
+    # silently when it carried a URL.
     _raw_url = (data.get("url_doi") or "").strip()
-    _url_doi = _raw_url if (_raw_url.startswith("http://") or _raw_url.startswith("https://") or _raw_url.startswith("10.")) else ""
+    _doi_form = _norm_doi(_raw_url)
+    if _doi_form:
+        _url_doi = _doi_form
+    elif _raw_url.startswith("http://") or _raw_url.startswith("https://"):
+        _url_doi = _clean_url(_raw_url) or _raw_url
+    else:
+        _url_doi = _clean_url(_raw_url)
+
+    # v1.8.21: OpenAlex fallback. A ref with a DOI and no keywords from its
+    # source (CrossRef subject, file) gets OpenAlex keywords, written
+    # directly and tagged (source-supplied tier, Raj's call Dec 2).
+    if not keywords and _doi_form and not data.get("_skip_openalex"):
+        _oa = _fetch_openalex_keywords(_doi_form)
+        if _oa:
+            keywords = normalise_keywords(_oa)
+            keywords_source = "openalex" if keywords else ""
+
+    # Institutional authors: collapse {{Name}} to {Name}.
+    data["authors"] = _normalise_author_tokens(data.get("authors", "") or "")
+    data["url_doi"] = _url_doi
+    data["keywords"] = keywords
+
+    # Optional fields added in v1.8.21. Written only when set, so existing
+    # files and imports without them are unchanged.
+    _extra_fm = ""
+    for _k, _v in (("keywords_source", keywords_source),
+                   ("keywords_proposed", keywords_proposed),
+                   ("keywords_proposed_source", keywords_proposed_source),
+                   ("genre", str(data.get("genre") or "").strip()),
+                   ("secondary_citation", "true" if str(data.get("secondary_citation") or "").strip().lower() in ("true", "1", "yes") else ""),
+                   ("cited_via", str(data.get("cited_via") or "").strip())):
+        if _v:
+            _extra_fm += f"{_k}: {_v}\n"
 
     # Persistent audit flags — computed at write time so queries/filters need no re-scan
     _audit_issues   = _audit_ref(data)
@@ -235,7 +310,7 @@ cite_key: {_cite_key}
 title: {data.get("title", "")}
 authors: {data.get("authors", "")}
 year: {data.get("year", "")}
-source_type: {data.get("source_type", "other")}
+source_type: {(str(data.get("source_type") or "").strip() or "other")}
 url_doi: {_url_doi}
 journal: {_journal}
 volume: {_volume}
@@ -247,7 +322,7 @@ reading_status: {data.get("reading_status", "unread")}
 physical_holding: {data.get("physical_holding", "none")}
 holding_location: {data.get("holding_location", "")}
 keywords: {keywords}
-needs_review: {str(data.get("needs_review", True)).lower()}
+{_extra_fm}needs_review: {str(data.get("needs_review", True)).lower()}
 audit_worst: {_audit_worst}
 audit_issues: {_audit_issues_json}
 created_at: {datetime.now(timezone.utc).isoformat()}
@@ -315,6 +390,185 @@ def normalise_keywords(raw: str) -> str:
     return ', '.join(cleaned)
 
 
+# ─── Identifier and author helpers (v1.8.21) ─────────────────────────────────
+
+def _norm_doi(raw: str) -> str:
+    """Return a bare lowercase DOI ("10.xxxx/...") or "" if raw is not a DOI.
+
+    Strips whitespace, URL scheme, doi.org / dx.doi.org host, "doi:" prefix
+    and trailing punctuation. Used for comparison and for export so that
+    "https://doi.org/10.1/x", "http://dx.doi.org/10.1/x" and "10.1/X" are
+    the same identifier.
+    """
+    import re
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^(https?://)?(dx\.)?doi\.org/", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^doi:\s*", "", s, flags=re.IGNORECASE)
+    s = s.strip().rstrip(".,;:)]}>…").strip()
+    if not s.startswith("10.") or " " in s:
+        return ""
+    return s.lower()
+
+
+def _clean_url(raw: str) -> str:
+    """Return the first clean http(s) URL found in raw, or "".
+
+    Takes the first URL when the value holds a pasted citation fragment
+    around it, strips trailing punctuation and ellipses, and rejects
+    anything with internal whitespace. Never used to rewrite stored data
+    silently: create/save of a NEW value, export output, and the audit's
+    before/after suggestion are the only callers.
+    """
+    import re
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"https?://\S+", s)
+    if not m:
+        return ""
+    url = m.group(0)
+    # Trailing punctuation / ellipsis, repeated ("…", "...", ",", ")")
+    url = re.sub(r"(\.\.\.|…|[,.;:)\]}>'\"])+$", "", url)
+    if not re.match(r"^https?://[^/\s]+\.[^/\s]+", url):
+        return ""
+    return url
+
+
+def _split_authors(raw: str) -> list:
+    """Split a semicolon author string into tokens, ignoring ';' inside braces."""
+    tokens, depth, cur = [], 0, []
+    for ch in (raw or ""):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        if ch == ";" and depth == 0:
+            tokens.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    tokens.append("".join(cur).strip())
+    return [t for t in tokens if t]
+
+
+def _is_institution_token(tok: str) -> bool:
+    """True when an author token is wrapped whole in braces: {University of X}."""
+    t = (tok or "").strip()
+    return len(t) > 2 and t.startswith("{") and t.endswith("}")
+
+
+def _institution_name(tok: str) -> str:
+    """Strip all outer brace layers from an institutional author token."""
+    t = (tok or "").strip()
+    while t.startswith("{") and t.endswith("}"):
+        t = t[1:-1].strip()
+    return t
+
+
+def _normalise_author_tokens(raw: str) -> str:
+    """Collapse {{Name}} / {Name} institution tokens to a single brace pair.
+
+    BibTeX double-braced authors arrive as "{Name}" from bibtexparser v1 and
+    from the fallback parser; either way the stored form is "{Name}".
+    """
+    toks = []
+    for t in _split_authors(raw):
+        toks.append("{" + _institution_name(t) + "}" if _is_institution_token(t) else t)
+    return "; ".join(toks)
+
+
+_INSTITUTION_WORDS = re.compile(
+    r"\b(university|universit[eéà]|institute|institut|association|society|council|"
+    r"ministry|government|department|commission|centre|center|foundation|board|"
+    r"college|agency|organi[sz]ation|committee|office|bureau|network|consortium)\b|\bof the\b",
+    re.IGNORECASE,
+)
+
+
+def _fetch_openalex_keywords(doi: str) -> str:
+    """Return OpenAlex keywords for a DOI as a comma string, or "" on any failure.
+
+    Reads works/doi:<doi>?select=keywords; each item has display_name and
+    score (OpenAlex docs, checked Dec 4 2026). OpenAlex now documents an
+    api_key parameter; set OPENALEX_API_KEY in setup.env if anonymous calls
+    are refused. Failure is silent: the ref is saved without keywords and
+    the audit's "no keywords" rule lists it.
+    """
+    import urllib.request as _ur, urllib.parse as _up
+    d = _norm_doi(doi)
+    if not d:
+        return ""
+    params = {"select": "keywords", "mailto": "research@marginalia.local"}
+    key = os.getenv("OPENALEX_API_KEY", "").strip()
+    if key:
+        params["api_key"] = key
+    url = f"https://api.openalex.org/works/doi:{_up.quote(d, safe='/')}?{_up.urlencode(params)}"
+    try:
+        req = _ur.Request(url, headers={"User-Agent": f"Marginalia/{APP_VERSION}"})
+        with _ur.urlopen(req, timeout=8) as r:
+            data = json.loads(r.read())
+        names = [k.get("display_name", "").strip() for k in (data.get("keywords") or []) if isinstance(k, dict)]
+        return ", ".join(n for n in names if n)
+    except Exception:
+        return ""
+
+
+def _extract_section_text(body: str, heading: str) -> str:
+    """Return the text of '## heading' in body (placeholder comments count as empty)."""
+    marker = "## " + heading
+    if marker in body:
+        raw = body.split(marker, 1)[1].split("\n## ")[0].strip()
+        if raw and not raw.startswith("<!--"):
+            return raw
+    return ""
+
+
+def _fm_value(v) -> str:
+    """Render a value for one-line inclusion in an edit-history entry."""
+    s = "" if v is None else str(v)
+    s = s.replace("\r", " ").replace("\n", " ⏎ ").strip()
+    return '"' + s.replace('"', '\\"') + '"'
+
+
+def _append_edit_history(body: str, entries: list) -> str:
+    """Append one timestamped Edit History line built from entries.
+
+    entries: list of strings, each "field: "old" → "new"" or a sidecar note.
+    Since v1.8.21 history records prior values, not just field names.
+    """
+    if not entries:
+        return body
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    edit_line = f"- [{timestamp}] edited: " + "; ".join(entries)
+    log_marker = "## Edit History"
+    if log_marker in body:
+        return body.rstrip() + "\n" + edit_line + "\n"
+    return body.rstrip() + "\n\n" + log_marker + "\n" + edit_line + "\n"
+
+
+def _save_history_sidecar(ref_filename: str, field: str, old_text: str, new_text: str) -> str:
+    """Write the prior (and new) text of a long section to HISTORY_DIR.
+
+    Returns the path relative to CANONICAL_DIR, for the Edit History line.
+    One file per field per edit; never overwritten (a uuid fragment breaks ties).
+    """
+    stem = ref_filename[:-3] if ref_filename.endswith(".md") else ref_filename
+    folder = HISTORY_DIR / "references" / stem
+    folder.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    path = folder / f"{ts}_{field}.md"
+    if path.exists():
+        path = folder / f"{ts}_{field}_{str(uuid.uuid4())[:6]}.md"
+    path.write_text(
+        f"---\nref: {ref_filename}\nfield: {field}\nsaved_at: {datetime.now(timezone.utc).isoformat()}\n---\n\n"
+        f"## Before\n{old_text}\n\n## After\n{new_text}\n",
+        encoding="utf-8",
+    )
+    return str(path.relative_to(CANONICAL_DIR))
+
+
 def strip_jats(text: str) -> str:
     """Strip JATS XML tags from abstract text returned by academic APIs.
     Publishers wrap abstracts in <jats:p>, <jats:italic> etc. which come
@@ -329,7 +583,7 @@ def strip_jats(text: str) -> str:
     return text
 
 
-def write_canonical_session(prompt: str, responses: dict, synthesis: str = "", project: str = "", notes: str = "", writing: str = "") -> Path:
+def write_canonical_session(prompt: str, responses: dict, synthesis: str = "", project: str = "", notes: str = "", writing: str = "", parent_session: str = "") -> Path:
     """
     Write a session as a plain markdown file.
 
@@ -418,6 +672,9 @@ def write_canonical_session(prompt: str, responses: dict, synthesis: str = "", p
         f"### {model.capitalize()}\n{text}" for model, text in responses.items() if text
     )
     synth_block = synthesis if synthesis else "<!-- Add synthesis notes here -->"
+    # v1.8.21: a session launched with "Launch follow-up" records the session
+    # it followed from. Behavioural trace of "what the researcher did next".
+    parent_line = f"parent_session: {parent_session}\n" if parent_session else ""
     canonical = f"""---
 id: {session_id}
 title: {title}
@@ -428,7 +685,7 @@ writing: {writing}
 notes: {notes}
 tags:
 prompt_label: {prompt_label}
----
+{parent_line}---
 
 ## Prompt
 {prompt}
@@ -515,6 +772,20 @@ def read_all_references() -> list:
                     refs.append(meta)
         except Exception:
             pass
+
+    # v1.8.21: audit flags are computed live rather than trusted from the
+    # values stored at create time. Stored flags went stale on every edit and
+    # never picked up new rules. Cheap: regex checks over a few hundred refs.
+    try:
+        link_issues = _audit_cited_via(refs)
+        _rank = {"critical": 3, "warning": 2, "noise": 1}
+        for meta in refs:
+            iss = _audit_ref(meta) + link_issues.get(meta.get("_filename", ""), [])
+            w = max((_rank.get(i["severity"], 0) for i in iss), default=0)
+            meta["audit_worst"]  = {3: "critical", 2: "warning", 1: "noise", 0: "clean"}[w]
+            meta["audit_issues"] = json.dumps(iss)
+    except Exception:
+        pass
     return refs
 
 
@@ -703,9 +974,29 @@ def parse_csv_import(text: str) -> list:
                 if alias in norm and norm[alias].strip():
                     rec[canonical_key] = norm[alias].strip()
                     break
+        if rec.get("tags") or rec.get("themes"):
+            rec["keywords_source"] = "file"
         if rec.get("title"):
             records.append(rec)
     return records
+
+
+_BIB_TYPE_MAP = {
+    "article": "journal article", "book": "book", "inbook": "chapter",
+    "incollection": "chapter", "inproceedings": "conference paper",
+    "conference": "conference paper", "proceedings": "conference paper",
+    "phdthesis": "thesis", "mastersthesis": "thesis", "thesis": "thesis",
+    "techreport": "report", "report": "report",
+    "online": "web", "electronic": "web", "www": "web",
+    "misc": "other", "unpublished": "other",
+}
+
+
+def _bib_entry_type(entry_type: str) -> tuple:
+    """Map a BibTeX entry type to (source_type, genre). Shared by both parsers."""
+    t = (entry_type or "").strip().lower()
+    genre = {"mastersthesis": "Master's thesis", "phdthesis": "PhD thesis"}.get(t, "")
+    return _BIB_TYPE_MAP.get(t, "other"), genre
 
 
 def parse_bibtex_import(text: str) -> list:
@@ -719,19 +1010,24 @@ def parse_bibtex_import(text: str) -> list:
     """
     try:
         import bibtexparser
-        db = bibtexparser.loads(text)
-    except ImportError:
+        try:
+            # v1: keep @online / @report etc. (default parser drops "non-standard" types silently)
+            from bibtexparser.bparser import BibTexParser
+            _parser = BibTexParser(common_strings=True, ignore_nonstandard_types=False)
+            db = bibtexparser.loads(text, parser=_parser)
+        except TypeError:
+            db = bibtexparser.loads(text)
+        _entries = db.entries
+    except Exception:
+        # ImportError (not installed) or AttributeError (bibtexparser v2,
+        # which has no loads()) both fall back to the minimal parser.
         return _parse_bibtex_minimal(text)
-    type_map = {
-        "article": "journal article", "book": "book", "inbook": "chapter",
-        "incollection": "chapter", "inproceedings": "conference paper",
-        "proceedings": "conference paper", "phdthesis": "thesis",
-        "mastersthesis": "thesis", "misc": "other", "techreport": "other",
-    }
     records = []
-    for entry in db.entries:
+    for entry in _entries:
         authors_raw = entry.get("author", "")
         authors = "; ".join(a.strip() for a in authors_raw.split(" and ")) if authors_raw else ""
+        authors = _normalise_author_tokens(authors)
+        _stype, _genre = _bib_entry_type(entry.get("ENTRYTYPE", ""))
         abstract   = strip_jats(entry.get("abstract", "").strip())
         annote_raw = entry.get("annote", "").strip()
         note_raw   = entry.get("note", "").strip()
@@ -740,21 +1036,25 @@ def parse_bibtex_import(text: str) -> list:
         truncated = (note and len(note) > 50 and note[-1] not in '.!?') or \
                     (abstract and len(abstract) > 50 and abstract[-1] not in '.!?') or \
                     (annotation and len(annotation) > 50 and annotation[-1] not in '.!?')
+        _kw = normalise_keywords(entry.get("keywords", ""))
         rec = {
             "title":        entry.get("title", "").replace("{", "").replace("}", ""),
             "authors":      authors,
             "year":         entry.get("year", ""),
-            "source_type":  type_map.get(entry.get("ENTRYTYPE", "").lower(), "other"),
+            "source_type":  _stype,
+            "genre":        _genre,
             "url_doi":      entry.get("doi", "") or entry.get("url", ""),
-            "journal":      entry.get("journal", ""),
+            "journal":      entry.get("journal", "") or entry.get("booktitle", ""),
             "volume":       entry.get("volume", ""),
             "issue":        entry.get("number", ""),
             "pages":        entry.get("pages", "").replace("--", "–"),
-            "publisher":    entry.get("publisher", ""),
+            # Reports carry their issuer in `institution`, theses in `school`.
+            "publisher":    entry.get("publisher", "") or entry.get("institution", "") or entry.get("school", ""),
             "abstract":     abstract,
             "annotation":   annotation,
             "user_notes":   note,
-            "keywords":     normalise_keywords(entry.get("keywords", "")),
+            "keywords":     _kw,
+            "keywords_source": "file" if _kw else "",
             "needs_review": truncated,
         }
         # Preserve the BibTeX entry's own cite key so the researcher keeps
@@ -770,6 +1070,10 @@ def parse_bibtex_import(text: str) -> list:
 def _parse_bibtex_minimal(text: str) -> list:
     """Fallback BibTeX parser when bibtexparser is not installed.
 
+    v1.8.21 fix: the field regexes contained a literal backspace character
+    (0x08) where a \\b word boundary was meant, so no field ever matched and
+    every entry was dropped for "no title" (the Dec 1 block F finding).
+
     Handles multi-line field values by tracking brace depth — the previous regex
     version stopped at first newline, silently truncating Claude annotations.
     Extracts the entry cite key from @type{citekey, ...} format.
@@ -779,7 +1083,7 @@ def _parse_bibtex_minimal(text: str) -> list:
     entries = re.findall(r'@\w+\{[^@]+', text, re.DOTALL)
     for entry in entries:
         def field(name):
-            m = re.search(rf'{name}\s*=\s*\{{', entry, re.IGNORECASE)
+            m = re.search(rf'\b{name}\s*=\s*\{{', entry, re.IGNORECASE)
             if m:
                 start = m.end()
                 depth, i = 1, start
@@ -789,10 +1093,13 @@ def _parse_bibtex_minimal(text: str) -> list:
                     i += 1
                 val = entry[start:i-1].strip()
                 return re.sub(r'\s+', ' ', val)
-            m2 = re.search(rf'{name}\s*=\s*"([^"]*)"', entry, re.IGNORECASE | re.DOTALL)
+            m2 = re.search(rf'\b{name}\s*=\s*"([^"]*)"', entry, re.IGNORECASE | re.DOTALL)
             return re.sub(r'\s+', ' ', m2.group(1).strip()) if m2 else ""
         authors_raw = field("author")
         authors = "; ".join(a.strip() for a in authors_raw.split(" and ")) if authors_raw else ""
+        authors = _normalise_author_tokens(authors)
+        _etype = re.match(r'@(\w+)\{', entry)
+        _stype, _genre = _bib_entry_type(_etype.group(1) if _etype else "")
         abstract   = strip_jats(field("abstract").strip())
         annote_raw = field("annote").strip()
         note_raw   = field("note").strip()
@@ -801,20 +1108,24 @@ def _parse_bibtex_minimal(text: str) -> list:
         truncated = (note and len(note) > 50 and note[-1] not in '.!?') or \
                     (abstract and len(abstract) > 50 and abstract[-1] not in '.!?') or \
                     (annotation and len(annotation) > 50 and annotation[-1] not in '.!?')
+        _kw = normalise_keywords(field("keywords"))
         rec = {
             "title":        field("title").replace("{","").replace("}",""),
             "authors":      authors,
             "year":         field("year"),
+            "source_type":  _stype,
+            "genre":        _genre,
             "url_doi":      field("doi") or field("url"),
-            "journal":      field("journal"),
+            "journal":      field("journal") or field("booktitle"),
             "volume":       field("volume"),
             "issue":        field("number"),
             "pages":        field("pages").replace("--", "–"),
-            "publisher":    field("publisher"),
+            "publisher":    field("publisher") or field("institution") or field("school"),
             "abstract":     abstract,
             "annotation":   annotation,
             "user_notes":   note,
-            "keywords":       field("keywords"),
+            "keywords":     _kw,
+            "keywords_source": "file" if _kw else "",
             "needs_review": truncated,
         }
         # Extract cite key from @type{citekey, ...}
@@ -831,7 +1142,8 @@ def parse_ris_import(text: str) -> list:
     Handles standard RIS tags (TY, AU, TI, PY, DO, etc.).  Each ER tag
     terminates a record.  Multiple AU lines are joined with semicolons.
     """
-    type_map = {"JOUR": "journal", "BOOK": "book", "CHAP": "chapter", "CONF": "conference", "THES": "thesis", "RPRT": "other", "ELEC": "web", "GEN": "other"}
+    type_map = {"JOUR": "journal", "BOOK": "book", "CHAP": "chapter", "CONF": "conference", "CPAPER": "conference",
+                "THES": "thesis", "RPRT": "report", "ELEC": "web", "WEB": "web", "GEN": "other"}
     records, current, authors = [], {}, []
     for line in text.splitlines():
         line = line.strip()
@@ -840,6 +1152,8 @@ def parse_ris_import(text: str) -> list:
         if line == "ER  -":
             if current.get("title"):
                 current["authors"] = "; ".join(authors)
+                if current.get("keywords"):
+                    current["keywords_source"] = "file"
                 if "_sp" in current:
                     current.setdefault("pages", current["_sp"])
                     del current["_sp"]
@@ -875,7 +1189,7 @@ def lookup_doi(doi: str) -> dict:
     dict with '_error' key on failure (network timeout, 404, bad JSON).
     """
     import urllib.request as _ur
-    doi = doi.strip().removeprefix("https://doi.org/").removeprefix("http://doi.org/").removeprefix("doi:")
+    doi = _norm_doi(doi) or doi.strip().removeprefix("https://doi.org/").removeprefix("http://doi.org/").removeprefix("doi:")
     url = f"https://api.crossref.org/works/{doi}"
     try:
         req = _ur.Request(url, headers={"User-Agent": "Marginalia/0.9.2.5 (mailto:research@marginalia.local)"})
@@ -888,7 +1202,10 @@ def lookup_doi(doi: str) -> dict:
         date_parts = msg.get("published-print", msg.get("published", msg.get("published-online", {})))
         if date_parts and date_parts.get("date-parts"):
             year = str(date_parts["date-parts"][0][0])
-        type_map = {"journal-article": "journal", "book": "book", "book-chapter": "chapter", "proceedings-article": "conference", "dissertation": "thesis"}
+        type_map = {"journal-article": "journal", "book": "book", "book-chapter": "chapter",
+                    "proceedings-article": "conference", "dissertation": "thesis",
+                    "report": "report", "monograph": "book", "edited-book": "book",
+                    "posted-content": "preprint"}
         titles = msg.get("title", [""])
         containers = msg.get("container-title", [""])
         abstract_raw = msg.get("abstract", "")
@@ -899,13 +1216,15 @@ def lookup_doi(doi: str) -> dict:
             "authors": authors,
             "year": year,
             "source_type": type_map.get(msg.get("type",""), "other"),
-            "url_doi": doi if doi.startswith("10.") else "",
+            "url_doi": _norm_doi(doi),
             "journal": containers[0] if containers else "",
             "volume": str(msg.get("volume", "") or ""),
             "issue": str(msg.get("issue", "") or ""),
             "pages": str(msg.get("page", "") or ""),
             "publisher": str(msg.get("publisher", "") or ""),
             "keywords": ", ".join(msg.get("subject", [])),
+            # Source-supplied tier (Dec 2): tagged so it can be found later.
+            "keywords_source": "crossref" if msg.get("subject") else "",
             "annotation": abstract_raw,
         }
     except Exception as e:
@@ -970,6 +1289,9 @@ def _is_likely_duplicate(rec: dict, existing_refs: list):
     rec_doi   = (rec.get("url_doi") or "").strip().lower()
     if rec_doi in _DOI_PLACEHOLDERS:
         rec_doi = ""
+    # v1.8.21: compare normalised DOIs. New refs store DOIs bare, older refs
+    # may hold https://doi.org/... forms; a raw compare would miss them.
+    rec_doi = _norm_doi(rec_doi) or rec_doi
     rec_year  = str(rec.get("year") or "").strip()
     rec_auth  = rec.get("authors", "Unknown").split(";")[0].split(",")[0].strip().lower()
     rec_tok   = _slug_tokens(rec.get("title", ""))
@@ -982,6 +1304,7 @@ def _is_likely_duplicate(rec: dict, existing_refs: list):
         ex_doi = (ex.get("url_doi") or "").strip().lower()
         if ex_doi in _DOI_PLACEHOLDERS:
             ex_doi = ""
+        ex_doi = _norm_doi(ex_doi) or ex_doi
         if rec_doi and ex_doi and rec_doi == ex_doi:
             return ex
         ex_year = str(ex.get("year") or "").strip()
@@ -1092,7 +1415,9 @@ def _audit_ref(ref: dict) -> list:
         flag("authors", "critical", "missing")
     elif authors.strip().lower() in {"unknown", "et al", "et al.", "n/a", "-"}:
         flag("authors", "warning", f"placeholder value: \"{authors}\"")
-    elif _BRACE_RE.search(authors):
+    elif _BRACE_RE.search("; ".join(t for t in _split_authors(authors) if not _is_institution_token(t))):
+        # A brace pair wrapping a whole author token is the institutional
+        # author convention (v1.8.21), not noise. Only stray braces flag.
         flag("authors", "noise", "contains raw BibTeX braces { }")
     elif _LATEX_RE.search(authors):
         flag("authors", "noise", "contains LaTeX markup")
@@ -1140,7 +1465,89 @@ def _audit_ref(ref: dict) -> list:
         if val and _CTRL_RE.search(val):
             flag(fld, "noise", "control characters in field")
 
+    # ── v1.8.21 rules ─────────────────────────────────────────────────────────
+    # "review:" marks hints the researcher judges; they are warnings so they
+    # surface in the filter, but nothing is rewritten.
+    doi_bare = _norm_doi(url_doi)
+    scholarly = {"journal", "journal article", "chapter", "thesis", "report"}
+
+    # No DOI (scholarly types only; web refs, trade books etc. are exempt)
+    if stype in scholarly and not doi_bare:
+        flag("url_doi", "warning", "no DOI")
+
+    # Enrichment failed. 1.8.20 leaves no marker when a CrossRef lookup
+    # fails (checked Dec 4: a failed single lookup writes nothing, a failed
+    # batch lookup is reported and skipped), so this rule infers it: a DOI is
+    # present but every CrossRef-filled field is blank.
+    if doi_bare and stype in scholarly and not any(
+            (ref.get(f) or "").strip() for f in ("journal", "publisher", "volume", "pages")):
+        flag("url_doi", "warning", "enrichment failed? DOI present but journal, publisher, volume and pages are blank — try Re-fetch from DOI")
+
+    # Keywords (block H). Proposed keywords do not count.
+    if not (ref.get("keywords") or "").strip():
+        flag("keywords", "warning", "no keywords")
+
+    # URL cleanliness (block I2). DOIs are judged by _norm_doi, not here.
+    if url_doi and not doi_bare and url_doi.lower() not in {"none", "n/a"}:
+        cleaned = _clean_url(url_doi)
+        if not cleaned:
+            flag("url_doi", "warning", f"review: not a clean URL (\"{url_doi[:60]}\")")
+        elif cleaned != url_doi:
+            flag("url_doi", "warning", f"review: URL not clean — suggested: {cleaned}")
+        else:
+            from urllib.parse import urlparse as _urlparse
+            if stype in scholarly | {"conference", "conference paper"} and _urlparse(cleaned).path in ("", "/"):
+                flag("url_doi", "warning", "review: URL is a site root, not a link to the document")
+
+    # Institutional author hint (block I1)
+    for tok in _split_authors(authors):
+        if not _is_institution_token(tok) and "," not in tok and _INSTITUTION_WORDS.search(tok):
+            flag("authors", "warning", f"review: \"{tok[:50]}\" looks institutional — wrap it in {{ }} so it is not split into a person's name")
+            break
+
+    # Report / thesis (block I3)
+    if stype == "report" and not (ref.get("issue") or "").strip():
+        flag("issue", "warning", "review: report has no report number")
+    if stype == "thesis" and not (ref.get("genre") or "").strip():
+        flag("genre", "warning", "review: thesis has no genre (Master's thesis / PhD thesis)")
+
+    # Secondary citation (block G). Library-level checks (dangling pointer,
+    # chains) are in _audit_cited_via().
+    secondary = str(ref.get("secondary_citation") or "").strip().lower() == "true"
+    via = (ref.get("cited_via") or "").strip()
+    if secondary and not via:
+        flag("cited_via", "warning", "review: secondary citation with no cited_via — where was it cited?")
+    if via and not secondary:
+        flag("cited_via", "warning", "review: cited_via is set but the ref is not marked secondary")
+
     return issues
+
+
+def _audit_cited_via(refs: list) -> dict:
+    """Library-level cited_via checks. Returns {filename: [issues]}.
+
+    Dangling pointer (cite key not in library) and chains (pointing at a ref
+    that is itself secondary). Chains are flagged, never forbidden.
+    """
+    by_key = {}
+    for r in refs:
+        k = (r.get("cite_key") or "").strip()
+        if k:
+            by_key[k] = r
+    out = {}
+    for r in refs:
+        via = (r.get("cited_via") or "").strip()
+        if not via:
+            continue
+        target = by_key.get(via)
+        fname = r.get("_filename", "")
+        if target is None:
+            out.setdefault(fname, []).append({"field": "cited_via", "severity": "warning",
+                "reason": f"review: cited_via \"{via}\" is not a cite key in the library"})
+        elif str(target.get("secondary_citation") or "").strip().lower() == "true":
+            out.setdefault(fname, []).append({"field": "cited_via", "severity": "warning",
+                "reason": f"review: chain — \"{via}\" is itself a secondary citation"})
+    return out
 
 
 @app.route("/api/references/audit", methods=["GET"])
@@ -1165,9 +1572,10 @@ def audit_references():
 
     # ── Field-quality audit ────────────────────────────────────────────────
     issue_map = {}   # filename → list of issues
+    link_issues = _audit_cited_via(all_refs)
     for ref in all_refs:
-        issues = _audit_ref(ref)
         fname  = ref.get("_filename", "")
+        issues = _audit_ref(ref) + link_issues.get(fname, [])
         if issues:
             issue_map[fname] = issues
 
@@ -1193,6 +1601,8 @@ def audit_references():
                 doi_b = (ref_b.get("url_doi") or "").strip().lower()
                 if doi_a in _placeholders: doi_a = ""
                 if doi_b in _placeholders: doi_b = ""
+                doi_a = _norm_doi(doi_a) or doi_a
+                doi_b = _norm_doi(doi_b) or doi_b
                 reason = "DOI match" if (doi_a and doi_b and doi_a == doi_b) else "author+year+title overlap"
                 issue_map.setdefault(fa, []).append({
                     "field":    "library",
@@ -1350,7 +1760,7 @@ def import_references():
             model_str = settings.get("models", {}).get("local", {}).get("reasoning", "deepseek-r1:8b")
             parse_prompt = f"""Parse the following reference list into JSON. Return ONLY a JSON array, no other text.
 Each object must have: title, authors, year, source_type, url_doi, themes
-authors = semicolon-separated. source_type = journal|book|chapter|conference|thesis|web|other
+authors = semicolon-separated. source_type = journal|book|chapter|conference|thesis|report|web|preprint|other
 
 REFERENCE LIST:
 {text}"""
@@ -1359,6 +1769,17 @@ REFERENCE LIST:
                 if raw.startswith("```"): raw = "\n".join(raw.split("\n")[1:])
                 if raw.endswith("```"):   raw = "\n".join(raw.split("\n")[:-1])
                 records = json.loads(raw.strip())
+                # v1.8.21: the model guessed these themes from a citation
+                # string alone. They go to the holding pen, not keywords.
+                for _r in records if isinstance(records, list) else []:
+                    if isinstance(_r, dict):
+                        _th = _r.pop("themes", "") or ""
+                        _r.pop("keywords", None); _r.pop("tags", None)
+                        if isinstance(_th, list):
+                            _th = ", ".join(str(t) for t in _th)
+                        if str(_th).strip():
+                            _r["keywords_proposed"] = str(_th)
+                            _r["keywords_proposed_source"] = "plaintext-parse"
             except Exception as e:
                 parse_errors.append(f"Local model parse failed: {e}")
         else:
@@ -1377,8 +1798,8 @@ REFERENCE LIST:
         # Check for duplicates before writing
         dup = _is_likely_duplicate(rec, existing_refs)
         if dup:
-            match_type = "DOI match" if (rec.get("url_doi") or "").strip() and \
-                         (rec.get("url_doi") or "").strip().lower() == (dup.get("url_doi") or "").strip().lower() \
+            _rd = _norm_doi(rec.get("url_doi") or "")
+            match_type = "DOI match" if _rd and _rd == _norm_doi(dup.get("url_doi") or "") \
                          else "author + year + title overlap"
             reason = f'"{rec["title"][:60]}": duplicate of existing "{dup.get("title","")[:60]}" ({match_type})'
             skipped.append(rec)
@@ -1762,6 +2183,11 @@ def handle_prompt():
     if req_disposition in ("build", "balance", "challenge"):
         s = load_settings(); s["disposition"] = req_disposition; save_settings(s)
     full_prompt     = data.get("full_prompt", prompt)
+    # v1.8.21: follow-up linkage. Only a plain session filename that exists.
+    parent_session  = (data.get("parent_session") or "").strip()
+    if parent_session and ("/" in parent_session or "\\" in parent_session or ".." in parent_session
+                           or not parent_session.endswith(".md") or not (SESSIONS_DIR / parent_session).exists()):
+        parent_session = ""
 
     # ── Minimal session save — fires immediately before any model calls ────────
     # The prompt is the research gesture. If the stream dies (timeout, disconnect,
@@ -1771,7 +2197,7 @@ def handle_prompt():
     try:
         early_session_path = write_canonical_session(
             full_prompt, {}, "",
-            project=project_tag, writing=writing_tag
+            project=project_tag, writing=writing_tag, parent_session=parent_session
         )
     except Exception as e:
         import sys
@@ -1848,7 +2274,7 @@ def handle_prompt():
                     # Update the early session file with full responses and synthesis
                     updated_path = write_canonical_session(
                         full_prompt, results, synthesis,
-                        project=project_tag, writing=writing_tag
+                        project=project_tag, writing=writing_tag, parent_session=parent_session
                     )
                     # Remove the early stub and use the full version
                     if updated_path and updated_path != early_session_path:
@@ -1857,7 +2283,7 @@ def handle_prompt():
                 elif results:
                     saved_path = write_canonical_session(
                         full_prompt, results, synthesis,
-                        project=project_tag, writing=writing_tag
+                        project=project_tag, writing=writing_tag, parent_session=parent_session
                     )
                     session_filename = saved_path.name if saved_path else None
                 else:
@@ -1943,29 +2369,70 @@ def update_reference(ref_filename):
         return body
 
     body = ensure_sections(body)
-    if "abstract" in data and data["abstract"]:
-        body = replace_section(body, "Abstract", data["abstract"])
-        meta.pop("abstract", None)
-    if "annotation" in data and data["annotation"]:
-        body = replace_section(body, "Annotation", data["annotation"])
-        meta.pop("annotation", None)
-    if "argument_connection" in data and data["argument_connection"]:
-        body = replace_section(body, "Argument Connection", data["argument_connection"])
-        meta.pop("argument_connection", None)
-    if "user_notes" in data and data["user_notes"]:
-        body = replace_section(body, "Your Notes", data["user_notes"])
-        meta.pop("user_notes", None)
-    if "connections" in data and data["connections"]:
-        body = replace_section(body, "Connections", data["connections"])
+
+    # ── v1.8.21 edit history: compare against the values BEFORE this save ────
+    # Up to 1.8.20 the frontmatter comparison ran after meta had been
+    # overwritten, so frontmatter edits were never logged, and every long
+    # section sent by the edit modal was logged on every save whether it had
+    # changed or not. Prior values were never kept. Now: short fields log
+    # old → new inline; long sections log only on a real change and their
+    # prior text goes to a sidecar file in canonical/history/.
+    old_meta = dict(meta)
+    _section_map = [("abstract", "Abstract"), ("annotation", "Annotation"),
+                    ("argument_connection", "Argument Connection"),
+                    ("user_notes", "Your Notes"), ("connections", "Connections")]
+    old_sections = {k: _extract_section_text(body, h) for k, h in _section_map}
+    history_entries = []
+
+    for key, heading in _section_map:
+        if key in data and data[key]:
+            new_text = str(data[key]).strip()
+            if new_text != old_sections[key].strip():
+                rel = _save_history_sidecar(ref_filename, key, old_sections[key], new_text)
+                if old_sections[key]:
+                    history_entries.append(f"{key} (prior text: {rel})")
+                else:
+                    history_entries.append(f"{key} (was empty; saved: {rel})")
+            body = replace_section(body, heading, data[key])
+            meta.pop(key, None)
+
     # Write all tracked frontmatter fields from data into meta
-    for field in ["title","authors","year","source_type","url_doi","cite_key",
-                  "journal","volume","issue","pages","publisher",
-                  "physical_holding","holding_location","verification_status","reading_status","needs_review","keywords"]:
+    tracked = ["title","authors","year","source_type","url_doi","cite_key",
+               "journal","volume","issue","pages","publisher",
+               "physical_holding","holding_location","verification_status","reading_status","needs_review","keywords",
+               "genre","secondary_citation","cited_via"]
+    for field in tracked:
         if field in data:
             val = str(data[field]).strip() if data[field] is not None else ""
             if field == "keywords" and val:
                 val = normalise_keywords(val)
+            if field == "source_type" and not val and (old_meta.get("source_type") or "").strip():
+                # Type-wipe guard (Dec 3 bug): never overwrite a stored type
+                # with an empty value. An empty select is a UI failure, not
+                # a decision.
+                continue
+            if field == "authors" and val:
+                val = _normalise_author_tokens(val)
+            if field == "url_doi" and val and val != (old_meta.get("url_doi") or "").strip():
+                # A NEW value is normalised (DOI bare, URL cleaned). An
+                # unchanged stored value is left exactly as it was.
+                _d = _norm_doi(val)
+                val = _d or ((_clean_url(val) or val) if val.startswith("http") else val)
+            if field == "secondary_citation":
+                val = "true" if val.lower() in ("true", "1", "yes") else ""
+            old_val = str(old_meta.get(field, "") or "").strip()
+            if val != old_val:
+                history_entries.append(f"{field}: {_fm_value(old_val)} → {_fm_value(val)}")
             meta[field] = val
+
+    # Keywords edited by hand become human-tier (provenance tiers, Dec 2).
+    if "keywords" in data and (meta.get("keywords") or "") != (old_meta.get("keywords") or ""):
+        if meta.get("keywords"):
+            if (old_meta.get("keywords_source") or "") != "human":
+                history_entries.append(f"keywords_source: {_fm_value(old_meta.get('keywords_source',''))} → \"human\"")
+            meta["keywords_source"] = "human"
+        else:
+            meta.pop("keywords_source", None)
 
     # Remove legacy fields from frontmatter on save
     meta.pop("tags", None)
@@ -1973,18 +2440,20 @@ def update_reference(ref_filename):
 
     meta["updated_at"] = datetime.now(timezone.utc).isoformat()
 
-    tracked = ["title","authors","year","source_type","url_doi","cite_key","journal","volume","issue","pages","publisher","keywords","physical_holding","holding_location","verification_status","reading_status","needs_review"]
-    changed = [f for f in tracked if f in data and str(data[f]).strip() != str(meta.get(f,"")).strip()]
-    body_changed = [s for s in ["annotation","connections","argument_connection","user_notes"] if s in data and data[s]]
-    all_changed = changed + body_changed
-    if all_changed:
-        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        edit_line = f"- [{timestamp}] edited: {', '.join(all_changed)}"
-        log_marker = "## Edit History"
-        if log_marker in body:
-            body = body.rstrip() + "\n" + edit_line + "\n"
-        else:
-            body = body.rstrip() + "\n\n" + log_marker + "\n" + edit_line + "\n"
+    body = _append_edit_history(body, history_entries)
+
+    # Refresh the stored audit flags so the library badge reflects this edit.
+    try:
+        _aref = dict(meta)
+        for key, heading in _section_map:
+            _aref[key] = _extract_section_text(body, heading)
+        _iss = _audit_ref(_aref)
+        _rank = {"critical": 3, "warning": 2, "noise": 1}
+        _w = max((_rank.get(i["severity"], 0) for i in _iss), default=0)
+        meta["audit_worst"]  = {3: "critical", 2: "warning", 1: "noise", 0: "clean"}[_w]
+        meta["audit_issues"] = json.dumps(_iss)
+    except Exception:
+        pass
 
     # Use "is not None and v != \"\"" rather than "if v" to preserve falsy values
     # like needs_review: false and reading_status: unread which are meaningful
@@ -2386,8 +2855,10 @@ def export_bibtex():
         "conference presentation": "inproceedings",
         "thesis": "phdthesis", "preprint": "misc", "essay": "misc",
         "keynote": "misc", "poster": "misc", "talk": "misc",
-        "other": "misc", "web": "misc",
+        "other": "misc", "web": "misc", "report": "techreport",
+        "dataset": "misc",
     }
+
     lines, errors = [], []
     all_refs = read_all_references()
     for ref in all_refs:
@@ -2403,24 +2874,38 @@ def export_bibtex():
             slug = _ascii_slug(_strip_latex(slug))
             slug = slug.replace(" ", "")
             slug = re.sub(r'_[0-9a-f]{6}$', '', slug)
-            entry_type = type_map.get(ref.get("source_type","").lower(), "misc")
+            stype = (ref.get("source_type","") or "").lower()
+            genre = (ref.get("genre","") or "").strip()
+            entry_type = type_map.get(stype, "misc")
+            if stype == "thesis" and "master" in genre.lower():
+                entry_type = "mastersthesis"
             # Phase 3: serialize
-            authors_raw = ref.get("authors","")
-            authors_bib = " and ".join(a.strip() for a in authors_raw.split(";") if a.strip())
+            # Institutional authors keep their single brace pair inside the
+            # braced field: author = {{University of Saskatchewan}}.
+            authors_bib = " and ".join(_split_authors(ref.get("authors","") or ""))
             fields = [f"  author    = {{{authors_bib}}}",
                       f"  title     = {{{ref.get('title','')}}}",
                       f"  year      = {{{ref.get('year','')}}}"]
             if ref.get("url_doi"):
-                doi = ref["url_doi"].strip()
-                if doi.startswith("http://") or doi.startswith("https://") or doi.startswith("10."):
-                    if "doi.org" in doi or doi.startswith("10."):
-                        fields.append(f"  doi       = {{{doi}}}")
-                    else:
-                        fields.append(f"  url       = {{{doi}}}")
-            for bib_field, ref_key in [("journal","journal"),("volume","volume"),("number","issue"),("pages","pages"),("publisher","publisher")]:
+                raw = ref["url_doi"].strip()
+                doi = _norm_doi(raw)
+                if doi:
+                    fields.append(f"  doi       = {{{doi}}}")
+                else:
+                    url = _clean_url(raw)   # output only; canonical untouched
+                    if url:
+                        fields.append(f"  url       = {{{url}}}")
+            # Reports and theses name the issuer differently in BibTeX.
+            pub_field = {"techreport": "institution", "mastersthesis": "school", "phdthesis": "school"}.get(entry_type, "publisher")
+            for bib_field, ref_key in [("journal","journal"),("volume","volume"),("number","issue"),("pages","pages"),(pub_field,"publisher")]:
                 val = (ref.get(ref_key,"") or "").strip()
                 if val:
                     fields.append(f"  {bib_field:<9} = {{{val}}}")
+            if genre and entry_type == "techreport":
+                fields.append(f"  type      = {{{genre}}}")
+            via = (ref.get("cited_via","") or "").strip()
+            if str(ref.get("secondary_citation","")).strip().lower() == "true" and via:
+                fields.append(f"  note      = {{as cited in {via}}}")
             if ref.get("keywords"):
                 fields.append(f"  keywords  = {{{ref['keywords']}}}")
             elif ref.get("tags"):
@@ -2469,6 +2954,8 @@ def export_csl_json():
         "talk":                      "speech",
         "web":                       "webpage",
         "other":                     "document",
+        "report":                    "report",
+        "dataset":                   "dataset",
     }
     items, errors = [], []
     all_refs = read_all_references()
@@ -2489,11 +2976,15 @@ def export_csl_json():
 
             # Phase 3: serialize
             author_list = []
-            for raw in (ref.get("authors","") or "").split(";"):
+            for raw in _split_authors(ref.get("authors","") or ""):
                 raw = raw.strip()
                 if not raw:
                     continue
-                if "," in raw:
+                if _is_institution_token(raw):
+                    # {University of Saskatchewan} → one literal name, never
+                    # split into family/given (Dec 3 rendering bug).
+                    author_list.append({"literal": _institution_name(raw)})
+                elif "," in raw:
                     family, given = raw.split(",", 1)
                     author_list.append({"family": family.strip(), "given": given.strip()})
                 else:
@@ -2510,12 +3001,16 @@ def export_csl_json():
             if year and year.isdigit():
                 item["issued"] = {"date-parts": [[int(year)]]}
             url_doi = (ref.get("url_doi","") or "").strip()
-            if url_doi and (url_doi.startswith("http://") or url_doi.startswith("https://") or url_doi.startswith("10.")):
-                if "doi.org" in url_doi or url_doi.startswith("10."):
-                    item["DOI"] = url_doi.replace("https://doi.org/","").replace("http://doi.org/","")
-                    item["url"] = "https://doi.org/" + item["DOI"]
+            if url_doi:
+                _doi = _norm_doi(url_doi)
+                if _doi:
+                    item["DOI"] = _doi
+                    item["url"] = "https://doi.org/" + _doi
                 else:
-                    item["url"] = url_doi
+                    _url = _clean_url(url_doi)   # output only; canonical untouched
+                    if _url:
+                        item["url"] = _url
+            _stype = (ref.get("source_type","") or "").lower()
             csl_field_map = {
                 "journal":   "container-title",
                 "publisher": "publisher",
@@ -2524,10 +3019,18 @@ def export_csl_json():
                 "pages":     "page",
                 "edition":   "edition",
             }
+            if _stype == "report":
+                # A report number is not an issue ("Issues UCB/EECS-…", Dec 3).
+                csl_field_map["issue"] = "number"
             for internal, csl_key in csl_field_map.items():
                 val = (ref.get(internal,"") or "").strip()
                 if val:
                     item[csl_key] = val
+            if (ref.get("genre","") or "").strip():
+                item["genre"] = ref["genre"].strip()
+            _via = (ref.get("cited_via","") or "").strip()
+            if str(ref.get("secondary_citation","")).strip().lower() == "true" and _via:
+                item["note"] = f"as cited in {_via}"
             kw = ref.get("keywords","").strip()
             if kw:
                 item["keyword"] = kw
@@ -2591,24 +3094,53 @@ def sync_bibtex():
 
 @app.route("/api/export/incomplete-check", methods=["GET"])
 def export_incomplete_check():
-    """Return counts of refs with no DOI and refs flagged as CrossRef failures (audit_worst critical/warning).
-    Used by the export UI to show a pre-export warning banner."""
+    """Pre-export check: which refs will export badly, and why.
+
+    v1.8.21 rewrite. 1.8.20 reported "no DOI or failed CrossRef enrichment"
+    but counted ANY audit critical/warning, computed a no-DOI count it never
+    used, and listed three truncated titles with no way to open them.
+
+    Returns counts by reason and the full list of flagged refs as
+    {filename, title, reasons}. Reasons: "no DOI", "enrichment failed",
+    "other" (any other critical/warning audit issue). "No keywords" is not
+    counted here: keywords do not affect export.
+    """
     refs = read_all_references()
-    no_doi, flagged, flagged_titles = [], [], []
+    counts = {"no_doi": 0, "enrichment_failed": 0, "other": 0}
+    flagged = []
     for ref in refs:
-        doi = (ref.get("url_doi") or "").strip()
-        if not doi or doi.lower() in ("none", "n/a", ""):
-            no_doi.append(ref.get("_filename",""))
-        aw = (ref.get("audit_worst") or "").strip()
-        if aw in ("critical", "warning"):
-            flagged.append(ref.get("_filename",""))
-            flagged_titles.append(ref.get("title","")[:60])
+        try:
+            issues = json.loads(ref.get("audit_issues") or "[]")
+        except Exception:
+            issues = []
+        reasons = []
+        for i in issues:
+            if i.get("severity") not in ("critical", "warning"):
+                continue
+            r = i.get("reason", "")
+            if r == "no keywords" or r.startswith("possible duplicate"):
+                continue
+            if r == "no DOI":
+                key = "no_doi"
+            elif r.startswith("enrichment failed"):
+                key = "enrichment_failed"
+            else:
+                key = "other"
+            reasons.append({"kind": key, "field": i.get("field", ""), "reason": r})
+        if reasons:
+            for k in {x["kind"] for x in reasons}:
+                counts[k] += 1
+            flagged.append({
+                "filename": ref.get("_filename", ""),
+                "title":    ref.get("title", ""),
+                "reasons":  reasons,
+            })
     return jsonify({
-        "total": len(refs),
-        "no_doi": len(no_doi),
+        "total":   len(refs),
         "flagged": len(flagged),
-        "flagged_titles": flagged_titles[:10],
-        "ok": len(no_doi) == 0 and len(flagged) == 0,
+        "counts":  counts,
+        "refs":    flagged,
+        "ok":      len(flagged) == 0,
     })
 
 
@@ -3697,22 +4229,29 @@ def enrich_doi_refetch(ref_filename):
         "issue": result.get("issue", ""),
         "pages": result.get("pages", ""),
         "publisher": result.get("publisher", ""),
-        "keywords": result.get("keywords", ""),
+        "keywords": normalise_keywords(result.get("keywords", "") or ""),
     }
+    history_entries = []
     for field_name, new_val in refetch_fields.items():
         if not new_val:
             continue
         existing = meta.get(field_name, "").strip()
         if force or not existing:
             if new_val != existing:
+                history_entries.append(f"{field_name}: {_fm_value(existing)} → {_fm_value(new_val)} (CrossRef re-fetch)")
                 meta[field_name] = new_val
                 if field_name not in meta_keys:
                     meta_keys.append(field_name)
                 updated_fields.append(field_name)
+                if field_name == "keywords":
+                    meta["keywords_source"] = "crossref"
+                    if "keywords_source" not in meta_keys:
+                        meta_keys.append("keywords_source")
 
     # Fix url_doi if it was blank or mangled
     if result.get("url_doi") and (force or not meta.get("url_doi", "").strip()):
         if result["url_doi"] != meta.get("url_doi", "").strip():
+            history_entries.append(f"url_doi: {_fm_value(meta.get('url_doi',''))} → {_fm_value(result['url_doi'])} (CrossRef re-fetch)")
             meta["url_doi"] = result["url_doi"]
             updated_fields.append("url_doi")
 
@@ -3724,7 +4263,7 @@ def enrich_doi_refetch(ref_filename):
         meta_keys.append("updated_at")
 
     new_meta_block = "\n".join(f"{k}: {meta[k]}" for k in meta_keys if k in meta)
-    new_text = f"---\n{new_meta_block}\n---{parts[2]}"
+    new_text = f"---\n{new_meta_block}\n---{_append_edit_history(parts[2], history_entries)}"
     filepath.write_text(new_text, encoding="utf-8")
 
     return jsonify({
@@ -4142,7 +4681,7 @@ def save_and_break():
     # Always write local snapshot — sessions, refs, notes, projects, writing, seeds
     try:
         with zipfile.ZipFile(zippath, "w", zipfile.ZIP_DEFLATED) as zf:
-            for folder in [REFERENCES_DIR, SESSIONS_DIR, NOTES_DIR, PROJECTS_DIR, WRITING_DIR]:
+            for folder in [REFERENCES_DIR, SESSIONS_DIR, NOTES_DIR, PROJECTS_DIR, WRITING_DIR, HISTORY_DIR]:
                 if folder.exists():
                     for f in folder.rglob("*"):
                         if f.is_file():
@@ -4198,7 +4737,7 @@ def save_delta():
     try:
         since_dt = datetime.fromisoformat(since_ts.replace("Z", "+00:00")) if since_ts else None
         changed  = []
-        for folder in [REFERENCES_DIR, SESSIONS_DIR, NOTES_DIR, PROJECTS_DIR, WRITING_DIR]:
+        for folder in [REFERENCES_DIR, SESSIONS_DIR, NOTES_DIR, PROJECTS_DIR, WRITING_DIR, HISTORY_DIR]:
             if folder.exists():
                 for f in folder.rglob("*"):
                     if f.is_file():
@@ -4231,6 +4770,6 @@ def serve_assets(filename):
 if __name__ == "__main__":
     port = int(os.environ.get("MARGINALIA_PORT", 5000))
     threading.Timer(1.5, lambda: webbrowser.open(f"http://localhost:{port}")).start()
-    print(f"\n  Marginalia v1.5.0.0628-2250 running at http://localhost:{port}\n")
+    print(f"\n  Marginalia v{APP_VERSION} running at http://localhost:{port}\n")
     print(f"  Keys loaded from: {'setup.env' if setup_env.exists() else '.env (legacy)'}\n")
     app.run(host="0.0.0.0", port=port, debug=False)

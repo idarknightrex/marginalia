@@ -483,9 +483,11 @@ async function sendPrompt() {
         project:          document.getElementById('session-project-select')?.value || '',
         writing:          document.getElementById('session-writing-select')?.value || '',
         synthesis_context: getSynthesisContext(),
+        parent_session:   pendingParentSession,
         ...ragData,
       })
     });
+    pendingParentSession = '';
     const reader  = res.body.getReader();
     activeReader  = reader;
     const decoder = new TextDecoder();
@@ -743,6 +745,9 @@ function applyFilterHistory(h) {
 function filterRefs() { renderRefs(); }
 let activeReadingFilter = 'all';
 let activeAuditFilter  = 'all';
+// v1.8.21: set by clicking the export banner; limits the library to the refs
+// the pre-export check flagged. null = no export filter.
+let exportFlagFilter = null;
 function setFilter(btn) {
   document.querySelectorAll('.filter-btn[data-filter]').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
@@ -769,6 +774,8 @@ function resetAllRefFilters() {
   activeFilter = 'all';
   activeReadingFilter = 'all';
   activeAuditFilter = 'all';
+  exportFlagFilter = null;
+  document.getElementById('export-flag-chip')?.remove();
   document.querySelectorAll('.filter-btn[data-filter]').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.filter-btn[data-reading]').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.filter-btn[data-audit]').forEach(b => b.classList.remove('active'));
@@ -833,7 +840,7 @@ function populateIngestProjectSelect(projects) {
 // filter chip text (e.g. "verified (42)") and the reading-filter row counts.
 function updateFilterLabels() {
   const counts = { all: allRefs.length, verified: 0, located: 0, surfaced: 0, imported: 0 };
-  const readingCounts = { unread: 0, skimmed: 0, read: 0, 'deeply-read': 0, 'needs-review': 0, 'has-link': 0 };
+  const readingCounts = { unread: 0, skimmed: 0, read: 0, 'deeply-read': 0, 'needs-review': 0, 'has-link': 0, 'secondary': 0 };
   allRefs.forEach(r => {
     const s = r.verification_status || 'surfaced';
     if (counts[s] !== undefined) counts[s]++;
@@ -841,6 +848,7 @@ function updateFilterLabels() {
     if (readingCounts[rs] !== undefined) readingCounts[rs]++;
     if (r.needs_review === 'true' || r.needs_review === true) readingCounts['needs-review']++;
     if (r.url_doi && r.url_doi.trim() && r.url_doi.trim().toLowerCase() !== 'none') readingCounts['has-link']++;
+    if (String(r.secondary_citation || '').toLowerCase() === 'true') readingCounts['secondary']++;
   });
   const btn_all = document.getElementById('filter-all');
   if (btn_all) btn_all.textContent = 'all (' + counts.all + ')';
@@ -850,11 +858,11 @@ function updateFilterLabels() {
     btn.textContent = s + (counts[s] ? ' (' + counts[s] + ')' : '');
   });
   // Reading filter counts
-  const readingMap = { 'unread': 'reading-unread', 'skimmed': 'reading-skimmed', 'read': 'reading-read', 'deeply-read': 'reading-deeply', 'needs-review': 'reading-needs-review', 'has-link': 'reading-has-link' };
+  const readingMap = { 'unread': 'reading-unread', 'skimmed': 'reading-skimmed', 'read': 'reading-read', 'deeply-read': 'reading-deeply', 'needs-review': 'reading-needs-review', 'has-link': 'reading-has-link', 'secondary': 'reading-secondary' };
   Object.entries(readingMap).forEach(([key, id]) => {
     const btn = document.getElementById(id);
     if (!btn) return;
-    const label = key === 'needs-review' ? '⚠ needs review' : key === 'deeply-read' ? 'deeply read' : key === 'has-link' ? '🔗 has link' : key;
+    const label = key === 'needs-review' ? '⚠ needs review' : key === 'deeply-read' ? 'deeply read' : key === 'has-link' ? '🔗 has link' : key === 'secondary' ? '↪ secondary' : key;
     btn.textContent = label + (readingCounts[key] ? ' (' + readingCounts[key] + ')' : '');
   });
 }
@@ -899,6 +907,8 @@ function renderRefs() {
           ((r.reading_status === 'unread' || !r.reading_status) && r.verification_status === 'imported');
       } else if (activeReadingFilter === 'has-link') {
         matchReading = !!(r.url_doi && r.url_doi.trim() && r.url_doi.trim().toLowerCase() !== 'none');
+      } else if (activeReadingFilter === 'secondary') {
+        matchReading = String(r.secondary_citation || '').toLowerCase() === 'true';
       } else {
         matchReading = (r.reading_status || 'unread') === activeReadingFilter;
       }
@@ -913,7 +923,8 @@ function renderRefs() {
         matchAudit = aw === activeAuditFilter;
       }
     }
-    return matchFilter && matchSearch && matchProject && matchAdded && matchReading && matchAudit;
+    const matchExport = !exportFlagFilter || exportFlagFilter.has(r._filename);
+    return matchFilter && matchSearch && matchProject && matchAdded && matchReading && matchAudit && matchExport;
   });
 
   // Sort
@@ -979,6 +990,14 @@ function renderRefs() {
       nrEl.textContent = '⚠ review';
       nrEl.title = 'This reference needs review — check annotation and reading status';
       badgeGroup.appendChild(nrEl);
+    }
+    // v1.8.21: secondary citation badge
+    if (String(ref.secondary_citation || '').toLowerCase() === 'true') {
+      const secEl = document.createElement('span');
+      secEl.style.cssText = 'font-family:monospace;font-size:9px;color:#8e6bb8';
+      secEl.textContent = '↪ secondary';
+      secEl.title = 'Not read directly' + (ref.cited_via ? ' — cited via ' + ref.cited_via : ' — no cited_via set');
+      badgeGroup.appendChild(secEl);
     }
     // Audit badge
     const aw = (ref.audit_worst || '').trim();
@@ -1120,7 +1139,8 @@ function renderRefs() {
     const bibParts = [];
     if (ref.journal) bibParts.push(ref.journal);
     if (ref.volume)  bibParts.push('vol. ' + ref.volume);
-    if (ref.issue)   bibParts.push('no. ' + ref.issue);
+    if (ref.issue)   bibParts.push((ref.source_type === 'report' ? 'report no. ' : 'no. ') + ref.issue);
+    if (ref.genre)   bibParts.push(ref.genre);
     if (ref.pages)   bibParts.push('pp. ' + ref.pages);
     if (bibParts.length) {
       const bibEl = document.createElement('div');
@@ -1128,6 +1148,20 @@ function renderRefs() {
       bibEl.textContent = bibParts.join(' · ');
       if (ref.publisher) bibEl.textContent += ' — ' + ref.publisher;
       card.appendChild(bibEl);
+    }
+
+    // v1.8.21: cited via → link to the ref that was actually read
+    if (ref.cited_via) {
+      const viaEl = document.createElement('div');
+      viaEl.style.cssText = 'font-size:11px;font-family:monospace;color:var(--muted);margin-top:5px';
+      viaEl.textContent = 'cited via ';
+      const viaLink = document.createElement('a');
+      viaLink.href = '#';
+      viaLink.textContent = ref.cited_via;
+      viaLink.style.color = '#8e6bb8';
+      viaLink.onclick = (e) => { e.preventDefault(); e.stopPropagation(); jumpToCiteKey(ref.cited_via); };
+      viaEl.appendChild(viaLink);
+      card.appendChild(viaEl);
     }
 
     // Holding location
@@ -1146,7 +1180,8 @@ function renderRefs() {
     let footerLines = [];
     if (created) footerLines.push('Added ' + created + ' UTC');
     if (ref.last_status_change) footerLines.push('Status: ' + ref.last_status_change);
-    if (ref.last_edit) footerLines.push('Edited: ' + ref.last_edit);
+    // Edit lines now carry old → new values; keep the footer short.
+    if (ref.last_edit) footerLines.push('Edited: ' + (ref.last_edit.length > 120 ? ref.last_edit.slice(0, 120) + '…' : ref.last_edit));
     footerEl.textContent = footerLines.join(' · ');
     if (footerLines.length) card.appendChild(footerEl);
 
@@ -1534,11 +1569,11 @@ function showImportResult(el, data) {
 
 
 // ── Add Reference Panel ───────────────────────────────────────────────────
-function openAddPanel()  { document.getElementById('add-ref-panel').classList.add('open'); }
+function openAddPanel()  { document.getElementById('add-ref-panel').classList.add('open'); updateTypeFields('ref'); fillCiteKeySuggestions(); }
 function closeAddPanel() { document.getElementById('add-ref-panel').classList.remove('open'); }
 function updateStatus() {
   document.getElementById('ref-status').value =
-    ['physical','pdf','ebook','library-access'].includes(document.getElementById('ref-holding').value)
+    ['physical','pdf','ebook','library-access','open-access'].includes(document.getElementById('ref-holding').value)
       ? 'located' : 'surfaced';
 }
 async function saveReference() {
@@ -1552,8 +1587,14 @@ async function saveReference() {
     verification_status: document.getElementById('ref-status').value,
     themes: document.getElementById('ref-themes').value,
     annotation: document.getElementById('ref-annotation').value,
-    argument_connection: document.getElementById('ref-argument').value
+    argument_connection: document.getElementById('ref-argument').value,
+    // v1.8.21
+    genre: document.getElementById('ref-genre')?.value.trim() || '',
+    secondary_citation: document.getElementById('ref-secondary')?.checked ? 'true' : '',
+    cited_via: document.getElementById('ref-cited-via')?.value.trim() || '',
   };
+  // Typed by the researcher: human tier (provenance tiers, Dec 2)
+  if ((data.themes || '').trim()) data.keywords_source = 'human';
   if (!data.title || !data.authors || !data.year) { alert('Title, Authors, and Year are required.'); return; }
   await fetch('/api/references', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(data) });
   closeAddPanel();
@@ -1603,12 +1644,52 @@ async function deleteRef(filename, btn) {
 
 // ── Edit modal ────────────────────────────────────────────────────────────
 let editingFilename = null;
+
+// v1.8.21: set a <select> without ever losing a stored value. If the value
+// is not among the options it is added as one, so saving sends it back
+// unchanged instead of an empty string (the Dec 3 type-wipe bug).
+function setSelectSafe(id, value, fallback) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const v = (value || '').trim();
+  if (!v) { el.value = fallback; return; }
+  if (![...el.options].some(o => o.value === v)) {
+    const opt = document.createElement('option');
+    opt.value = v; opt.textContent = v + ' (unlisted)';
+    el.appendChild(opt);
+  }
+  el.value = v;
+}
+
+// v1.8.21: genre is shown for theses and reports; Issue reads "Report no."
+// for reports (the value is still stored in `issue`).
+function updateTypeFields(prefix) {
+  const type = document.getElementById(prefix + '-type')?.value || '';
+  const row  = document.getElementById(prefix + '-genre-row');
+  if (row) row.style.display = (type === 'thesis' || type === 'report') ? '' : 'none';
+  const lbl = document.getElementById(prefix + '-issue-label');
+  if (lbl) lbl.textContent = type === 'report' ? 'Report no.' : 'Issue';
+}
+
+function fillCiteKeySuggestions() {
+  const dl = document.getElementById('cite-key-suggestions');
+  if (!dl) return;
+  dl.innerHTML = '';
+  (allRefs || []).forEach(r => {
+    if (!r.cite_key) return;
+    const o = document.createElement('option');
+    o.value = r.cite_key;
+    o.label = ((r.authors || '').slice(0, 30) + ' (' + (r.year || '') + ')');
+    dl.appendChild(o);
+  });
+}
 function openEditModal(ref, runAnnotate) {
   editingFilename = ref._filename || null;
   document.getElementById('edit-title').value              = ref.title || '';
   document.getElementById('edit-authors').value            = ref.authors || '';
   document.getElementById('edit-year').value               = ref.year || '';
-  document.getElementById('edit-type').value               = ref.source_type || 'journal';
+  // v1.8.21: setSelectSafe never blanks a stored value missing from the list
+  setSelectSafe('edit-type', ref.source_type, 'journal');
   document.getElementById('edit-doi').value                = ref.url_doi || '';
   document.getElementById('edit-cite-key').value           = ref.cite_key || '';
   document.getElementById('edit-journal').value            = ref.journal || '';
@@ -1617,8 +1698,13 @@ function openEditModal(ref, runAnnotate) {
   document.getElementById('edit-pages').value              = ref.pages || '';
   document.getElementById('edit-publisher').value          = ref.publisher || '';
   document.getElementById('edit-keywords').value           = ref.keywords || '';
-  document.getElementById('edit-status').value             = ref.verification_status || 'surfaced';
-  document.getElementById('edit-holding').value            = ref.physical_holding || 'none';
+  setSelectSafe('edit-status',  ref.verification_status, 'surfaced');
+  setSelectSafe('edit-holding', ref.physical_holding,    'none');
+  document.getElementById('edit-genre').value              = ref.genre || '';
+  document.getElementById('edit-secondary').checked        = String(ref.secondary_citation || '').toLowerCase() === 'true';
+  document.getElementById('edit-cited-via').value          = ref.cited_via || '';
+  updateTypeFields('edit');
+  fillCiteKeySuggestions();
   document.getElementById('edit-holding-location').value   = ref.holding_location || '';
 
   const connVal = ref.connections || '';
@@ -1675,7 +1761,12 @@ async function saveEdit() {
     issue:              document.getElementById('edit-issue').value.trim(),
     pages:              document.getElementById('edit-pages').value.trim(),
     publisher:          document.getElementById('edit-publisher').value.trim(),
+    genre:              document.getElementById('edit-genre').value.trim(),
+    secondary_citation: document.getElementById('edit-secondary').checked ? 'true' : '',
+    cited_via:          document.getElementById('edit-cited-via').value.trim(),
   };
+  // Belt and braces for the type-wipe bug: never send an empty type.
+  if (!payload.source_type) delete payload.source_type;
   try {
     const res  = await fetch('/api/references/' + encodeURIComponent(editingFilename), {
       method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
@@ -3288,7 +3379,11 @@ async function injectSessionIntoPrompt(filename) {
   } catch(e) {}
 }
 
+// v1.8.21: the next prompt fired after "Launch follow-up" records which
+// session it followed from (parent_session in the new session's frontmatter).
+let pendingParentSession = '';
 async function launchFollowUpFromSession(filename) {
+  pendingParentSession = filename || '';
   try {
     const res  = await fetch('/api/sessions/' + encodeURIComponent(filename) + '/raw');
     const data = await res.json();
@@ -5594,6 +5689,10 @@ function _citeChicago(ref) {
 
 // ── Export Incomplete Check ───────────────────────────────────────────────
 
+// v1.8.21 rewrite. The banner states counts by reason and opens the library
+// filtered to exactly the flagged refs; each ref's reasons are in its audit
+// badge tooltip. 1.8.20 mislabelled any audit issue as "no DOI or failed
+// CrossRef enrichment" and offered no way to find the refs.
 async function checkExportIncomplete() {
   try {
     const res  = await fetch('/api/export/incomplete-check');
@@ -5601,17 +5700,65 @@ async function checkExportIncomplete() {
     const bannerEl = document.getElementById('export-incomplete-banner');
     if (!bannerEl) return;
     if (data.flagged && data.flagged > 0) {
-      const pct  = Math.round((data.flagged / data.total) * 100);
-      let msg    = '⚠️ ' + data.flagged + ' of ' + data.total + ' refs (' + pct + '%) have no DOI or failed CrossRef enrichment. ';
-      if (data.flagged_titles && data.flagged_titles.length) {
-        msg += 'E.g.: ' + data.flagged_titles.slice(0, 3).map(t => '“' + t + '”').join('; ');
-        if (data.flagged > 3) msg += '…';
-      }
-      msg += ' Check refs before export.';
-      bannerEl.textContent   = msg;
+      const c = data.counts || {};
+      const parts = [];
+      if (c.no_doi)            parts.push(c.no_doi + ' no DOI');
+      if (c.enrichment_failed) parts.push(c.enrichment_failed + ' enrichment failed');
+      if (c.other)             parts.push(c.other + ' other issues');
+      bannerEl.innerHTML = '';
+      const txt = document.createElement('span');
+      txt.textContent = '⚠️ ' + data.flagged + ' of ' + data.total + ' refs may export badly: ' + parts.join(', ') +
+        '. (A ref can have more than one reason.) ';
+      const link = document.createElement('a');
+      link.href = '#';
+      link.textContent = 'Show these ' + data.flagged + ' refs';
+      link.style.cssText = 'color:#856404;font-weight:bold';
+      link.onclick = (e) => { e.preventDefault(); showExportFlagged(data.refs || []); };
+      bannerEl.appendChild(txt);
+      bannerEl.appendChild(link);
       bannerEl.style.display = '';
     } else {
       bannerEl.style.display = 'none';
     }
   } catch(e) { /* silent — non-critical */ }
+}
+
+function showExportFlagged(refs) {
+  exportFlagFilter = new Set(refs.map(r => r.filename));
+  let chip = document.getElementById('export-flag-chip');
+  const list = document.getElementById('ref-list');
+  if (!chip && list) {
+    chip = document.createElement('div');
+    chip.id = 'export-flag-chip';
+    chip.style.cssText = 'font-family:monospace;font-size:11px;background:#fff3cd;border:1px solid #ffc107;color:#856404;border-radius:3px;padding:5px 8px;margin:6px 0';
+    list.parentNode.insertBefore(chip, list);
+  }
+  if (chip) {
+    chip.innerHTML = '';
+    const t = document.createElement('span');
+    t.textContent = 'Showing ' + exportFlagFilter.size + ' refs flagged for export — reasons in each ref\'s audit badge. ';
+    const clr = document.createElement('a');
+    clr.href = '#'; clr.textContent = 'clear';
+    clr.style.color = '#856404';
+    clr.onclick = (e) => { e.preventDefault(); exportFlagFilter = null; chip.remove(); renderRefs(); };
+    chip.appendChild(t); chip.appendChild(clr);
+  }
+  renderRefs();
+  list?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+// v1.8.21: follow a cited_via pointer to the ref that was actually read.
+function jumpToCiteKey(key) {
+  const target = (allRefs || []).find(r => (r.cite_key || '') === key);
+  if (!target) { alert('No ref with cite key "' + key + '" in the library.'); return; }
+  let card = document.querySelector('.ref-card[data-filename="' + CSS.escape(target._filename) + '"]');
+  if (!card) {
+    resetAllRefFilters();
+    card = document.querySelector('.ref-card[data-filename="' + CSS.escape(target._filename) + '"]');
+  }
+  if (card) {
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    card.style.outline = '2px solid #8e6bb8';
+    setTimeout(() => { card.style.outline = ''; }, 2000);
+  }
 }
