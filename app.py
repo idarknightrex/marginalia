@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.24.1204-2217
+Marginalia — app.py  v1.8.24.1204-2235
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,23 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.24.1204-2235 patch:
+  - Name suffixes (Jr., Sr., II, III, IV): "Allen, J. L., Jr." is one
+    person, not a comma list (Ford 2025 false positive). Exports were also
+    wrong: BibTeX now "Allen, Jr., J. L." (Last, Jr, First), CSL gets
+    "suffix": "Jr."
+
+v1.8.24.1204-2232 patch:
+  - DOI lookup failover (Raj: "CrossRef lookup failed: HTTP Error 404 <-
+    fail overs?"): CrossRef first, then doi.org content negotiation (CSL
+    JSON), which answers for every registration agency (DataCite, mEDRA,
+    JaLC...). Both 404 = the DOI is not registered: says so plainly. History
+    and Fix name the source that answered
+
+v1.8.24.1204-2220 patch:
+  - Card actions: DOI/URL links (<a>) sat off the mid line of the buttons;
+    one box model for both, row centred (app.css)
 
 v1.8.24.1204-2217 patch:
   - Web refs with no URL (Raj: "a problem"): Fix offers URLs found in the
@@ -235,7 +252,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.24.1204-2217"
+APP_VERSION = "1.8.24.1204-2235"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -714,6 +731,20 @@ def _keywords_junk(kw: str) -> str:
     return ""
 
 
+_NAME_SUFFIX_RE = re.compile(r"^(jr|sr|ii|iii|iv|v)\.?$", re.IGNORECASE)
+
+
+def _split_suffix(tok: str):
+    """("Allen, J. L.", "Jr.") for "Allen, J. L., Jr."; (tok, "") otherwise (v1.8.24).
+
+    A generational suffix is the one legitimate second comma in a name.
+    """
+    parts = [x.strip() for x in tok.split(",")]
+    if len(parts) == 3 and parts[0] and parts[1] and _NAME_SUFFIX_RE.match(parts[2]):
+        return parts[0] + ", " + parts[1], parts[2]
+    return tok, ""
+
+
 def _author_list_problem(tok: str) -> str:
     """Reason if one author token holds several names (or a fragment), else "".
 
@@ -724,6 +755,7 @@ def _author_list_problem(tok: str) -> str:
     t = tok.strip()
     if not t or _is_institution_token(t):
         return ""
+    t = _split_suffix(t)[0]   # "Allen, J. L., Jr." is one person (Ford 2025, Dec 4)
     if t.count(",") >= 2:
         parts = [x.strip() for x in t.split(",") if x.strip()]
         if all(_SURNAME_INITIALS_RE.match(x) for x in parts[:3]):
@@ -1614,6 +1646,78 @@ def parse_ris_import(text: str) -> list:
 
 
 def lookup_doi(doi: str) -> dict:
+    """CrossRef first; on any failure, doi.org content negotiation (v1.8.24).
+
+    A CrossRef 404 usually means the DOI belongs to another registration
+    agency (DataCite: Zenodo, OSF, repositories, theses; mEDRA; JaLC).
+    doi.org answers for every agency when asked for CSL JSON. If doi.org
+    also says 404, the DOI is not registered anywhere: probably mistyped.
+    The result carries "_source" so history and the Fix panel name it.
+    """
+    res = _lookup_crossref(doi)
+    if not res.get("_error"):
+        res["_source"] = "CrossRef"
+        return res
+    alt = _lookup_doi_csl(doi)
+    if not alt.get("_error"):
+        return alt
+    if "404" in alt["_error"] and "404" in res["_error"]:
+        return {"_error": "this DOI is not registered anywhere (CrossRef and doi.org both: not found). "
+                          "It is probably mistyped: use Find DOI, or tick No DOI exists.", "url_doi": res.get("url_doi", doi)}
+    return {"_error": f"CrossRef: {res['_error']}; doi.org: {alt['_error']}", "url_doi": res.get("url_doi", doi)}
+
+
+def _lookup_doi_csl(doi: str) -> dict:
+    """Any registration agency, via https://doi.org/<doi> with Accept: CSL JSON."""
+    import urllib.request as _ur, urllib.parse as _up
+    d = _norm_doi(doi) or doi.strip()
+    try:
+        req = _ur.Request("https://doi.org/" + _up.quote(d, safe="/:;()._-"),
+                          headers={"Accept": "application/vnd.citationstyles.csl+json",
+                                   "User-Agent": f"Marginalia/{APP_VERSION} (mailto:research@marginalia.local)"})
+        with _ur.urlopen(req, timeout=12) as r:
+            m = json.loads(r.read())
+    except Exception as e:
+        return {"_error": str(e), "url_doi": d}
+    def first(v):
+        return (v[0] if v else "") if isinstance(v, list) else (v or "")
+    auths = "; ".join(("{" + a["literal"] + "}") if a.get("literal") else f"{a.get('family','')}, {a.get('given','')}".strip(", ")
+                      for a in (m.get("author") or []) if isinstance(a, dict))
+    year = ""
+    for k in ("issued", "published-print", "published", "published-online"):
+        try:
+            year = str((m.get(k) or {}).get("date-parts", [[None]])[0][0] or "")
+        except Exception:
+            year = ""
+        if year:
+            break
+    type_map = {"article-journal": "journal", "book": "book", "chapter": "chapter", "paper-conference": "conference",
+                "thesis": "thesis", "report": "report", "article": "preprint", "webpage": "web", "post-weblog": "web"}
+    abstract = str(m.get("abstract") or "")
+    isbns = m.get("ISBN") or []
+    isbns = isbns if isinstance(isbns, list) else [isbns]
+    kw = m.get("keyword") or m.get("subject") or ""
+    kw = ", ".join(kw) if isinstance(kw, list) else str(kw)
+    return {
+        "title": _decode_entities(str(first(m.get("title")))),
+        "authors": _decode_entities(auths),
+        "year": year,
+        "source_type": type_map.get(m.get("type", ""), "other"),
+        "url_doi": _norm_doi(d) or d,
+        "journal": _decode_entities(str(first(m.get("container-title")))),
+        "volume": str(m.get("volume") or ""),
+        "issue": str(m.get("issue") or ""),
+        "pages": str(m.get("page") or ""),
+        "publisher": _decode_entities(str(m.get("publisher") or "")),
+        "isbn": next((i for i in (_norm_isbn(x) for x in isbns) if i), ""),
+        "keywords": kw,
+        "keywords_source": "doi.org" if kw else "",
+        "annotation": _decode_entities(strip_jats(abstract)) if abstract else "",
+        "_source": "doi.org (" + (str(m.get("source") or "").strip() or "registration agency") + ")",
+    }
+
+
+def _lookup_crossref(doi: str) -> dict:
     """Look up a single DOI via the CrossRef API and return a reference dict.
 
     Strips common DOI prefixes (https://doi.org/, doi:), queries CrossRef,
@@ -3503,7 +3607,10 @@ def export_bibtex():
             # Phase 3: serialize
             # Institutional authors keep their single brace pair inside the
             # braced field: author = {{University of Saskatchewan}}.
-            authors_bib = " and ".join(_export_author_tokens(ref.get("authors","") or ""))
+            # BibTeX name order with a suffix is "Last, Jr., First"; stored
+            # "Allen, J. L., Jr." would otherwise read as First = "Jr.".
+            authors_bib = " and ".join((lambda b, sx: (b.split(",", 1)[0] + ", " + sx + "," + b.split(",", 1)[1]) if sx else b)(*_split_suffix(t))
+                                       for t in _export_author_tokens(ref.get("authors","") or ""))
             fields = [f"  author    = {{{authors_bib}}}",
                       f"  title     = {{{_decode_entities(ref.get('title',''))}}}",
                       f"  year      = {{{ref.get('year','')}}}"]
@@ -3601,6 +3708,11 @@ def export_csl_json():
             for raw in _export_author_tokens(ref.get("authors","") or ""):
                 raw = raw.strip()
                 if not raw:
+                    continue
+                _base, _sfx = _split_suffix(raw)
+                if _sfx:
+                    _fam, _giv = _base.split(",", 1)
+                    author_list.append({"family": _fam.strip(), "given": _giv.strip(), "suffix": _sfx})
                     continue
                 if _is_institution_token(raw):
                     # {University of Saskatchewan} → one literal name, never
@@ -4913,7 +5025,7 @@ def enrich_doi_refetch(ref_filename):
 
     result = lookup_doi(doi)
     if result.get("_error"):
-        return jsonify({"error": f"CrossRef lookup failed: {result['_error']}"}), 502
+        return jsonify({"error": f"DOI lookup failed: {result['_error']}"}), 502
 
     updated_fields = []
 
@@ -4937,13 +5049,13 @@ def enrich_doi_refetch(ref_filename):
         existing = meta.get(field_name, "").strip()
         if force or not existing:
             if new_val != existing:
-                history_entries.append(f"{field_name}: {_fm_value(existing)} → {_fm_value(new_val)} (CrossRef re-fetch)")
+                history_entries.append(f"{field_name}: {_fm_value(existing)} → {_fm_value(new_val)} ({result.get('_source', 'CrossRef')} re-fetch)")
                 meta[field_name] = new_val
                 if field_name not in meta_keys:
                     meta_keys.append(field_name)
                 updated_fields.append(field_name)
                 if field_name == "keywords":
-                    meta["keywords_source"] = "crossref"
+                    meta["keywords_source"] = "crossref" if result.get("_source", "CrossRef") == "CrossRef" else "doi.org"
                     if "keywords_source" not in meta_keys:
                         meta_keys.append("keywords_source")
 
@@ -4965,7 +5077,7 @@ def enrich_doi_refetch(ref_filename):
     # Fix url_doi if it was blank or mangled
     if result.get("url_doi") and (force or not meta.get("url_doi", "").strip()):
         if result["url_doi"] != meta.get("url_doi", "").strip():
-            history_entries.append(f"url_doi: {_fm_value(meta.get('url_doi',''))} → {_fm_value(result['url_doi'])} (CrossRef re-fetch)")
+            history_entries.append(f"url_doi: {_fm_value(meta.get('url_doi',''))} → {_fm_value(result['url_doi'])} ({result.get('_source', 'CrossRef')} re-fetch)")
             meta["url_doi"] = result["url_doi"]
             updated_fields.append("url_doi")
 
@@ -5840,12 +5952,12 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
     if has("citation fields blank") and doi and network:
         res = lookup_doi(doi)
         if res.get("_error"):
-            add("url_doi", "info", note=f"CrossRef lookup failed: {res['_error']}")
+            add("url_doi", "info", note=f"DOI lookup failed: {res['_error']}")
         else:
             for f in ("journal", "volume", "issue", "pages", "publisher", "isbn"):
                 new = str(res.get(f) or "").strip()
                 if new and not str(ref.get(f) or "").strip():
-                    add(f, "set", _decode_entities(new), "CrossRef", True)
+                    add(f, "set", _decode_entities(new), res.get("_source", "CrossRef"), True)
     if has("no DOI", "url_doi") and str(ref.get("doi_none") or "") != "true":
         add("url_doi", "action", "find_doi", note="Search CrossRef for this work's DOI, or mark that none exists.")
     for r in has("not a clean URL — suggested:"):
