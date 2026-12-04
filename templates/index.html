@@ -447,6 +447,7 @@
         <button class="filter-btn" data-reading="needs-review" id="reading-needs-review" onclick="setReadingFilter(this)" style="color:#c9a832;border-color:#c9a832">⚠ needs review</button>
         <button class="filter-btn" data-reading="has-link" id="reading-has-link" onclick="setReadingFilter(this)" style="color:#4285f4;border-color:#4285f4">🔗 has link</button>
         <button class="filter-btn" data-reading="secondary" id="reading-secondary" onclick="setReadingFilter(this)" style="color:#8e6bb8;border-color:#8e6bb8">↪ secondary</button>
+        <button class="filter-btn" data-reading="no-keywords" id="reading-no-keywords" onclick="setReadingFilter(this)">∅ no keywords</button>
       </div>
       <div class="filter-row" style="margin:4px 0 0">
         <span style="font-family:monospace;font-size:10px;color:var(--muted);margin-right:4px">audit:</span>
@@ -839,7 +840,11 @@
   <div class="panel-body">
     <div><div class="field-label">Title *</div><input class="field-input" id="ref-title" placeholder="Full title"></div>
     <div><div class="field-label">Authors * — semicolons between multiple</div><input class="field-input" id="ref-authors" placeholder="LastName, FirstName; LastName2, FirstName2">
-      <div style="font-family:monospace;font-size:9px;color:var(--muted);margin-top:2px">Institution as author: wrap in { } — e.g. {University of Saskatchewan}</div></div>
+      <div style="font-family:monospace;font-size:9px;color:var(--muted);margin-top:3px;line-height:1.5">
+        <button type="button" class="btn-secondary" style="font-size:9px;padding:1px 6px;margin-right:6px" onclick="wrapAuthorInstitution('ref-authors')" data-tooltip="Wrap the selected name (or the whole field, if one author) in braces">{ } institution</button>
+        Institution as author (university, government, commission, society): wrap the whole name in braces, e.g. <b>{Truth and Reconciliation Commission of Canada}</b>.
+        Without braces it is read as a person, so citations print "Saskatchewan, U. of." and an "and" inside the name splits it in two. People stay <b>Surname, Given</b>; separate authors with <b>;</b>
+      </div></div>
     <div class="field-row">
       <div><div class="field-label">Year *</div><input class="field-input" id="ref-year" type="number" placeholder="2024"></div>
       <div><div class="field-label">Type</div>
@@ -881,7 +886,11 @@
     <h3>Edit Reference</h3>
     <div class="edit-field"><label>Title</label><input id="edit-title" type="text"></div>
     <div class="edit-field"><label>Authors (semicolon-separated)</label><input id="edit-authors" type="text">
-      <div style="font-family:monospace;font-size:9px;color:var(--muted);margin-top:2px">Institution as author: wrap in { } — e.g. {University of Saskatchewan}</div></div>
+      <div style="font-family:monospace;font-size:9px;color:var(--muted);margin-top:3px;line-height:1.5">
+        <button type="button" class="btn-secondary" style="font-size:9px;padding:1px 6px;margin-right:6px" onclick="wrapAuthorInstitution('edit-authors')" data-tooltip="Wrap the selected name (or the whole field, if one author) in braces">{ } institution</button>
+        Institution as author (university, government, commission, society): wrap the whole name in braces, e.g. <b>{Truth and Reconciliation Commission of Canada}</b>.
+        Without braces it is read as a person, so citations print "Saskatchewan, U. of." and an "and" inside the name splits it in two. People stay <b>Surname, Given</b>; separate authors with <b>;</b>
+      </div></div>
     <div class="edit-field" style="display:flex;gap:12px">
       <div style="flex:1"><label>Year</label><input id="edit-year" type="text"></div>
       <div style="flex:2"><label>Type</label>

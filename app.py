@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.21.1204-1617
+Marginalia — app.py  v1.8.21.1204-1633
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,15 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.21.1204-1633 patch (from the first live audit):
+  - "other" placeholder in DOI/URL flagged as placeholder, not as a bad URL
+  - "citation fields blank" replaces the "enrichment failed?" label
+  - "no keywords" is info-level: own filter chip, no badge colour
+  - BibTeX author split on " and " never splits inside braces
+  - Surname-Initials names ("Henning G") hinted in audit, exported correctly
+  - Pasted-citation titles flagged; dupe check reads surnames in either order
+  - Authors field explains the { } institution convention, with a wrap button
 
 v1.8.21 changes:
   - Edit modal type-wipe fixed: full type list, unlisted values kept, server
@@ -112,7 +121,7 @@ HISTORY_DIR = CANONICAL_DIR / "history"
 HISTORY_DIR.mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.21.1204-1617"
+APP_VERSION = "1.8.21.1204-1633"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -477,6 +486,57 @@ def _normalise_author_tokens(raw: str) -> str:
     for t in _split_authors(raw):
         toks.append("{" + _institution_name(t) + "}" if _is_institution_token(t) else t)
     return "; ".join(toks)
+
+
+def _split_bib_and(raw: str) -> list:
+    """Split a BibTeX author field on " and ", never inside braces.
+
+    v1.8.21.1: "{Truth and Reconciliation Commission of Canada} and Doe, J"
+    must stay one institution plus one person. A plain split(" and ") broke
+    institution names that contain "and".
+    """
+    out, depth, cur, i, s = [], 0, [], 0, raw or ""
+    while i < len(s):
+        ch = s[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        if depth == 0 and s[i:i+5].lower() == " and ":
+            out.append("".join(cur).strip()); cur = []; i += 5; continue
+        cur.append(ch); i += 1
+    out.append("".join(cur).strip())
+    return [a for a in out if a]
+
+
+# "Henning G", "Zhang JY": surname then initials, no comma (PubMed style)
+_SURNAME_INITIALS_RE = re.compile(r"^([A-Za-zÀ-ÿ'\-]+(?: [A-Za-zÀ-ÿ'\-]+)?) ([A-Z]{1,3})\.?$")
+
+_URL_PLACEHOLDERS = {"other", "none", "n/a", "na", "null", "-", "–", "unknown"}
+
+
+def _first_surname(authors: str) -> str:
+    """Lowercase ASCII surname of the first author, whatever order it is written in.
+
+    "Beghetto, Ronald A." / "R. A. Beghetto" / "Beghetto RA" → "beghetto";
+    "{University of X}" → "university of x". Used by dupe detection
+    (v1.8.21.1; 1.8.20 took text before the first comma, so
+    "Silvia Federici" never matched "Federici, S.").
+    """
+    toks = _split_authors(authors or "")
+    if not toks:
+        return ""
+    t = toks[0].strip()
+    if _is_institution_token(t):
+        name = _institution_name(t)
+    elif "," in t:
+        name = t.split(",")[0]
+    elif _SURNAME_INITIALS_RE.match(t):
+        name = _SURNAME_INITIALS_RE.match(t).group(1)
+    else:
+        name = t.split()[-1] if t.split() else t
+    name = _ascii_slug(_strip_latex(name)).lower()
+    return re.sub(r"[^a-z0-9 \-]", "", name).strip()
 
 
 _INSTITUTION_WORDS = re.compile(
@@ -1025,7 +1085,7 @@ def parse_bibtex_import(text: str) -> list:
     records = []
     for entry in _entries:
         authors_raw = entry.get("author", "")
-        authors = "; ".join(a.strip() for a in authors_raw.split(" and ")) if authors_raw else ""
+        authors = "; ".join(_split_bib_and(authors_raw)) if authors_raw else ""
         authors = _normalise_author_tokens(authors)
         _stype, _genre = _bib_entry_type(entry.get("ENTRYTYPE", ""))
         abstract   = strip_jats(entry.get("abstract", "").strip())
@@ -1096,7 +1156,7 @@ def _parse_bibtex_minimal(text: str) -> list:
             m2 = re.search(rf'\b{name}\s*=\s*"([^"]*)"', entry, re.IGNORECASE | re.DOTALL)
             return re.sub(r'\s+', ' ', m2.group(1).strip()) if m2 else ""
         authors_raw = field("author")
-        authors = "; ".join(a.strip() for a in authors_raw.split(" and ")) if authors_raw else ""
+        authors = "; ".join(_split_bib_and(authors_raw)) if authors_raw else ""
         authors = _normalise_author_tokens(authors)
         _etype = re.match(r'@(\w+)\{', entry)
         _stype, _genre = _bib_entry_type(_etype.group(1) if _etype else "")
@@ -1293,7 +1353,7 @@ def _is_likely_duplicate(rec: dict, existing_refs: list):
     # may hold https://doi.org/... forms; a raw compare would miss them.
     rec_doi = _norm_doi(rec_doi) or rec_doi
     rec_year  = str(rec.get("year") or "").strip()
-    rec_auth  = rec.get("authors", "Unknown").split(";")[0].split(",")[0].strip().lower()
+    rec_auth  = _first_surname(rec.get("authors", "") or "Unknown")
     rec_tok   = _slug_tokens(rec.get("title", ""))
     # First-5 substantive words for tighter subtitle matching
     import re as _re_dup
@@ -1308,7 +1368,7 @@ def _is_likely_duplicate(rec: dict, existing_refs: list):
         if rec_doi and ex_doi and rec_doi == ex_doi:
             return ex
         ex_year = str(ex.get("year") or "").strip()
-        ex_auth = ex.get("authors", "Unknown").split(";")[0].split(",")[0].strip().lower()
+        ex_auth = _first_surname(ex.get("authors", "") or "Unknown")
         if ex_year == rec_year and ex_auth == rec_auth:
             ex_tok = _slug_tokens(ex.get("title", ""))
             ex_f5  = _first5(ex.get("title", ""))
@@ -1451,6 +1511,11 @@ def _audit_ref(ref: dict) -> list:
         flag("id", "noise", f"suspiciously short id: \"{ref_id}\"")
 
     # ── url_doi ───────────────────────────────────────────────────────────────
+    if url_doi and url_doi.lower() in _URL_PLACEHOLDERS:
+        # v1.8.21.1: an old import wrote placeholders such as "other" into
+        # this field. Flag it and treat the field as empty from here on.
+        flag("url_doi", "warning", f"review: placeholder \"{url_doi}\" in DOI/URL field — clear it")
+        url_doi = ""
     if url_doi and url_doi not in {"", "none", "n/a"}:
         if _BRACE_RE.search(url_doi):
             flag("url_doi", "noise", "contains BibTeX braces in DOI/URL")
@@ -1481,11 +1546,14 @@ def _audit_ref(ref: dict) -> list:
     # present but every CrossRef-filled field is blank.
     if doi_bare and stype in scholarly and not any(
             (ref.get(f) or "").strip() for f in ("journal", "publisher", "volume", "pages")):
-        flag("url_doi", "warning", "enrichment failed? DOI present but journal, publisher, volume and pages are blank — try Re-fetch from DOI")
+        flag("url_doi", "warning", "citation fields blank: DOI present but journal, publisher, volume and pages are empty (never enriched, or enrichment failed) — use Re-fetch from DOI")
 
     # Keywords (block H). Proposed keywords do not count.
     if not (ref.get("keywords") or "").strip():
-        flag("keywords", "warning", "no keywords")
+        # "info": listed in the audit and the "no keywords" filter chip, but
+        # does not colour the ref's audit badge (v1.8.21.1; at warning it
+        # flagged 166 refs for keywords alone and drowned out real issues).
+        flag("keywords", "info", "no keywords")
 
     # URL cleanliness (block I2). DOIs are judged by _norm_doi, not here.
     if url_doi and not doi_bare and url_doi.lower() not in {"none", "n/a"}:
@@ -1504,6 +1572,18 @@ def _audit_ref(ref: dict) -> list:
         if not _is_institution_token(tok) and "," not in tok and _INSTITUTION_WORDS.search(tok):
             flag("authors", "warning", f"review: \"{tok[:50]}\" looks institutional — wrap it in {{ }} so it is not split into a person's name")
             break
+
+    # Surname-initials without a comma ("Henning G"): exports would make
+    # "G" the family name. Hint only; the CSL exporter also handles it.
+    for tok in _split_authors(authors):
+        if not _is_institution_token(tok) and "," not in tok and _SURNAME_INITIALS_RE.match(tok):
+            m = _SURNAME_INITIALS_RE.match(tok)
+            flag("authors", "warning", f"review: \"{tok}\" looks like Surname Initials — write it as \"{m.group(1)}, {'. '.join(m.group(2))}.\"")
+            break
+
+    # Title holding a whole pasted citation: "Ong, W.J. (1982). Orality and Literacy. Methuen."
+    if title and re.match(r"^[^()]{1,80}\(\d{4}[a-z]?\)\.\s", title):
+        flag("title", "warning", "review: title looks like a pasted citation (author and year inside the title)")
 
     # Report / thesis (block I3)
     if stype == "report" and not (ref.get("issue") or "").strip():
@@ -2984,6 +3064,9 @@ def export_csl_json():
                     # {University of Saskatchewan} → one literal name, never
                     # split into family/given (Dec 3 rendering bug).
                     author_list.append({"literal": _institution_name(raw)})
+                elif "," not in raw and _SURNAME_INITIALS_RE.match(raw):
+                    _m = _SURNAME_INITIALS_RE.match(raw)
+                    author_list.append({"family": _m.group(1), "given": ". ".join(_m.group(2)) + "."})
                 elif "," in raw:
                     family, given = raw.split(",", 1)
                     author_list.append({"family": family.strip(), "given": given.strip()})
@@ -3101,7 +3184,7 @@ def export_incomplete_check():
     used, and listed three truncated titles with no way to open them.
 
     Returns counts by reason and the full list of flagged refs as
-    {filename, title, reasons}. Reasons: "no DOI", "enrichment failed",
+    {filename, title, reasons}. Reasons: "no DOI", "citation fields blank",
     "other" (any other critical/warning audit issue). "No keywords" is not
     counted here: keywords do not affect export.
     """
@@ -3122,7 +3205,7 @@ def export_incomplete_check():
                 continue
             if r == "no DOI":
                 key = "no_doi"
-            elif r.startswith("enrichment failed"):
+            elif r.startswith("citation fields blank"):
                 key = "enrichment_failed"
             else:
                 key = "other"

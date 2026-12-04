@@ -840,7 +840,7 @@ function populateIngestProjectSelect(projects) {
 // filter chip text (e.g. "verified (42)") and the reading-filter row counts.
 function updateFilterLabels() {
   const counts = { all: allRefs.length, verified: 0, located: 0, surfaced: 0, imported: 0 };
-  const readingCounts = { unread: 0, skimmed: 0, read: 0, 'deeply-read': 0, 'needs-review': 0, 'has-link': 0, 'secondary': 0 };
+  const readingCounts = { unread: 0, skimmed: 0, read: 0, 'deeply-read': 0, 'needs-review': 0, 'has-link': 0, 'secondary': 0, 'no-keywords': 0 };
   allRefs.forEach(r => {
     const s = r.verification_status || 'surfaced';
     if (counts[s] !== undefined) counts[s]++;
@@ -849,6 +849,7 @@ function updateFilterLabels() {
     if (r.needs_review === 'true' || r.needs_review === true) readingCounts['needs-review']++;
     if (r.url_doi && r.url_doi.trim() && r.url_doi.trim().toLowerCase() !== 'none') readingCounts['has-link']++;
     if (String(r.secondary_citation || '').toLowerCase() === 'true') readingCounts['secondary']++;
+    if (!(r.keywords || '').trim()) readingCounts['no-keywords']++;
   });
   const btn_all = document.getElementById('filter-all');
   if (btn_all) btn_all.textContent = 'all (' + counts.all + ')';
@@ -858,11 +859,11 @@ function updateFilterLabels() {
     btn.textContent = s + (counts[s] ? ' (' + counts[s] + ')' : '');
   });
   // Reading filter counts
-  const readingMap = { 'unread': 'reading-unread', 'skimmed': 'reading-skimmed', 'read': 'reading-read', 'deeply-read': 'reading-deeply', 'needs-review': 'reading-needs-review', 'has-link': 'reading-has-link', 'secondary': 'reading-secondary' };
+  const readingMap = { 'unread': 'reading-unread', 'skimmed': 'reading-skimmed', 'read': 'reading-read', 'deeply-read': 'reading-deeply', 'needs-review': 'reading-needs-review', 'has-link': 'reading-has-link', 'secondary': 'reading-secondary', 'no-keywords': 'reading-no-keywords' };
   Object.entries(readingMap).forEach(([key, id]) => {
     const btn = document.getElementById(id);
     if (!btn) return;
-    const label = key === 'needs-review' ? '⚠ needs review' : key === 'deeply-read' ? 'deeply read' : key === 'has-link' ? '🔗 has link' : key === 'secondary' ? '↪ secondary' : key;
+    const label = key === 'needs-review' ? '⚠ needs review' : key === 'deeply-read' ? 'deeply read' : key === 'has-link' ? '🔗 has link' : key === 'secondary' ? '↪ secondary' : key === 'no-keywords' ? '∅ no keywords' : key;
     btn.textContent = label + (readingCounts[key] ? ' (' + readingCounts[key] + ')' : '');
   });
 }
@@ -907,6 +908,8 @@ function renderRefs() {
           ((r.reading_status === 'unread' || !r.reading_status) && r.verification_status === 'imported');
       } else if (activeReadingFilter === 'has-link') {
         matchReading = !!(r.url_doi && r.url_doi.trim() && r.url_doi.trim().toLowerCase() !== 'none');
+      } else if (activeReadingFilter === 'no-keywords') {
+        matchReading = !(r.keywords || '').trim();
       } else if (activeReadingFilter === 'secondary') {
         matchReading = String(r.secondary_citation || '').toLowerCase() === 'true';
       } else {
@@ -1461,11 +1464,13 @@ async function runLibraryAudit() {
       const crit  = _auditData.filter(r => r.worst === 'critical').length;
       const warn  = _auditData.filter(r => r.worst === 'warning').length;
       const noise = _auditData.filter(r => r.worst === 'noise').length;
+      const info  = _auditData.filter(r => r.worst === 'info').length;
       summary.innerHTML = total === 0
         ? '<span style="color:var(--accent)">&#10003; Clean</span>'
         : '<span style="color:#c84b4b">' + crit + ' crit</span> · ' +
           '<span style="color:#c9a832">' + warn + ' warn</span> · ' +
-          '<span style="color:var(--muted)">' + noise + ' noise</span>';
+          '<span style="color:var(--muted)">' + noise + ' noise</span>' +
+          (info ? ' · <span style="color:var(--muted)">' + info + ' info only (no keywords)</span>' : '');
       renderAuditTable();
     }
   } catch(e) {
@@ -1490,8 +1495,8 @@ function renderAuditTable() {
     return;
   }
 
-  const sevColor = { critical: '#c84b4b', warning: '#c9a832', noise: 'var(--muted)' };
-  const sevIcon  = { critical: '✖', warning: '⚠', noise: '•' };
+  const sevColor = { critical: '#c84b4b', warning: '#c9a832', noise: 'var(--muted)', info: 'var(--muted)' };
+  const sevIcon  = { critical: '✖', warning: '⚠', noise: '•', info: 'ℹ' };
 
   let html = '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-family:monospace;font-size:11px">';
   html += '<thead><tr style="border-bottom:1px solid var(--border);color:var(--muted);text-transform:uppercase;font-size:9px;letter-spacing:.06em">';
@@ -1659,6 +1664,34 @@ function setSelectSafe(id, value, fallback) {
     el.appendChild(opt);
   }
   el.value = v;
+}
+
+// v1.8.21.1: institutional authors. Wraps the selected text (or the whole
+// field when it holds one author) in { } so exports treat it as one name:
+// {University of Saskatchewan} renders as "University of Saskatchewan",
+// not "Saskatchewan, U. of." Existing braces are not doubled.
+function wrapAuthorInstitution(inputId) {
+  const el = document.getElementById(inputId);
+  if (!el) return;
+  const v = el.value;
+  let start = el.selectionStart, end = el.selectionEnd;
+  if (start === end) {
+    if (v.includes(';')) {
+      alert('Several authors are listed. Select the institution name first, then click { } again.');
+      return;
+    }
+    start = 0; end = v.length;
+  }
+  let sel = v.slice(start, end).trim().replace(/^\{+|\}+$/g, '').trim();
+  if (!sel) return;
+  // keep the surrounding text, trim spaces next to the selection
+  const before = v.slice(0, start).replace(/\s+$/, '');
+  const after  = v.slice(end).replace(/^\s+/, '');
+  const sepB = before && !before.endsWith(';') ? ' ' : (before ? ' ' : '');
+  const sepA = after && !after.startsWith(';') ? ' ' : '';
+  el.value = before + sepB + '{' + sel + '}' + sepA + after;
+  el.value = el.value.replace(/^\s+/, '');
+  el.focus();
 }
 
 // v1.8.21: genre is shown for theses and reports; Issue reads "Report no."
@@ -5703,7 +5736,7 @@ async function checkExportIncomplete() {
       const c = data.counts || {};
       const parts = [];
       if (c.no_doi)            parts.push(c.no_doi + ' no DOI');
-      if (c.enrichment_failed) parts.push(c.enrichment_failed + ' enrichment failed');
+      if (c.enrichment_failed) parts.push(c.enrichment_failed + ' DOI but citation fields blank');
       if (c.other)             parts.push(c.other + ' other issues');
       bannerEl.innerHTML = '';
       const txt = document.createElement('span');
