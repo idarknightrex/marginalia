@@ -945,6 +945,7 @@ function renderRefs() {
   }
 
   document.getElementById('ref-count').textContent = filtered.length + ' of ' + allRefs.length + ' sources';
+  window._shownRefs = filtered; updateFixShownBtn();
   if (!filtered.length) {
     list.innerHTML = '<div style="text-align:center;padding:40px;color:var(--muted);font-family:monospace;font-size:12px">No references match</div>';
     return;
@@ -1109,6 +1110,15 @@ function renderRefs() {
     actions.appendChild(launchBtn);
     actions.appendChild(viewBtn);
     actions.appendChild(annotateBtn);
+    // v1.8.24: Fix proposes changes for this ref's audit issues; saves nothing by itself
+    if (_refNeedsFix(ref)) {
+      const fixBtn = document.createElement('button');
+      fixBtn.className = 'ref-action';
+      fixBtn.textContent = '🔧 Fix';
+      fixBtn.title = 'Propose fixes for this reference (sources and cleanups). Nothing is saved until you apply.';
+      fixBtn.onclick = () => openFix(ref._filename || '');
+      actions.appendChild(fixBtn);
+    }
     // DOI/URL button — only shown when url_doi is populated and not literal "None"
     if (ref.url_doi && ref.url_doi.trim() && ref.url_doi.trim().toLowerCase() !== 'none') {
       const doi = ref.url_doi.trim();
@@ -1610,7 +1620,7 @@ function showImportResult(el, data) {
 
 
 // ── Add Reference Panel ───────────────────────────────────────────────────
-function openAddPanel()  { document.getElementById('add-ref-panel').classList.add('open'); updateTypeFields('ref'); fillCiteKeySuggestions(); }
+function openAddPanel()  { document.getElementById('add-ref-panel').classList.add('open'); updateTypeFields('ref'); fillCiteKeySuggestions(); attachRefPicker('ref-cited-via'); }
 function closeAddPanel() { document.getElementById('add-ref-panel').classList.remove('open'); }
 function updateStatus() {
   document.getElementById('ref-status').value =
@@ -1634,6 +1644,7 @@ async function saveReference() {
     accessed: document.getElementById('ref-accessed')?.value || '',
     secondary_citation: document.getElementById('ref-secondary')?.checked ? 'true' : '',
     cited_via: document.getElementById('ref-cited-via')?.value.trim() || '',
+    isbn: document.getElementById('ref-isbn')?.value.trim() || '',
   };
   // Typed by the researcher: human tier (provenance tiers, Dec 2)
   if ((data.themes || '').trim()) data.keywords_source = 'human';
@@ -1738,6 +1749,8 @@ function updateTypeFields(prefix) {
   const type = document.getElementById(prefix + '-type')?.value || '';
   const row  = document.getElementById(prefix + '-genre-row');
   if (row) row.style.display = (type === 'thesis' || type === 'report') ? '' : 'none';
+  const ir = document.getElementById(prefix + '-isbn-row');
+  if (ir) ir.style.display = (type === 'book' || type === 'chapter' || (document.getElementById(prefix + '-isbn')?.value || '')) ? '' : 'none';
   const acc = document.getElementById(prefix + '-accessed-row');
   if (acc) acc.style.display = (type === 'web' || (document.getElementById(prefix + '-accessed')?.value || '')) ? '' : 'none';
   const lbl = document.getElementById(prefix + '-issue-label');
@@ -1772,7 +1785,11 @@ function openEditModal(ref, runAnnotate) {
   document.getElementById('edit-pages').value              = ref.pages || '';
   document.getElementById('edit-publisher').value          = ref.publisher || '';
   document.getElementById('edit-keywords').value           = ref.keywords || '';
+  const _isbnEl = document.getElementById('edit-isbn'); if (_isbnEl) _isbnEl.value = ref.isbn || '';
+  const _isbnBox = document.getElementById('edit-isbn-results'); if (_isbnBox) { _isbnBox.innerHTML = ''; _isbnBox.style.display = 'none'; }
   setKeywordsHint(ref.source_type);
+  const _rfs = document.getElementById('edit-doi-refetch-status');
+  if (_rfs) { _rfs.style.color = 'var(--muted)'; _rfs.textContent = 'fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex)'; }
   setSelectSafe('edit-status',  ref.verification_status, 'surfaced');
   setSelectSafe('edit-holding', ref.physical_holding,    'none');
   document.getElementById('edit-genre').value              = ref.genre || '';
@@ -1788,6 +1805,7 @@ function openEditModal(ref, runAnnotate) {
   document.getElementById('edit-cited-via').value          = ref.cited_via || '';
   updateTypeFields('edit');
   fillCiteKeySuggestions();
+  attachRefPicker('edit-cited-via');
   document.getElementById('edit-holding-location').value   = ref.holding_location || '';
 
   const connVal = ref.connections || '';
@@ -1849,6 +1867,7 @@ async function saveEdit() {
     secondary_citation: document.getElementById('edit-secondary').checked ? 'true' : '',
     doi_none:           document.getElementById('edit-doi-none').checked ? 'true' : '',
     cited_via:          document.getElementById('edit-cited-via').value.trim(),
+    isbn:               (document.getElementById('edit-isbn')?.value || '').trim(),
   };
   // Belt and braces for the type-wipe bug: never send an empty type.
   if (!payload.source_type) delete payload.source_type;
@@ -2107,7 +2126,7 @@ async function doiRefetch(filename) {
     status.style.color = '#c94242';
     status.textContent = 'Error: ' + e.message;
   }
-  btn.textContent = '🔄 Re-fetch from DOI'; btn.disabled = false;
+  btn.textContent = '🔄 Enrich from DOI'; btn.disabled = false;
 }
 
 // ── annotateRef ──────────────────────────────────────────────────────────────
@@ -6008,9 +6027,9 @@ function setKeywordsHint(sourceType) {
   const hasDoi = /10\.\d{4,9}\//.test(doiEl.value || '');
   const book = type === 'book' || type === 'chapter';
   kw.placeholder = hasDoi
-    ? 'Empty — click 🔄 Re-fetch from DOI above to fill from OpenAlex, or type your own (comma separated)'
+    ? 'Empty — click 🔄 Enrich from DOI above to fill from OpenAlex, or type your own (comma separated)'
     : book
-      ? 'Empty — no DOI to fetch from. Type keywords, comma separated (book subject lookup by ISBN is coming)'
+      ? 'Empty — books: set the ISBN (Find ISBN), then 🔧 Fix on the card offers library subject headings. Or type keywords, comma separated'
       : 'Empty — no DOI to fetch from. Type keywords (comma separated), or set a DOI first with Find DOI';
   if (!doiEl._kwHint) { doiEl._kwHint = true; doiEl.addEventListener('input', () => setKeywordsHint()); }
   const typeEl = document.getElementById('edit-type');
@@ -6109,3 +6128,341 @@ function jumpToCiteKey(key) {
     setTimeout(() => { card.style.outline = ''; }, 2000);
   }
 }
+
+// ── v1.8.24: Fix panel, holding pen review, Find ISBN, Cited via picker ──────
+// Raj, Dec 4: "never a write on its own" and "UI hidden in layers without
+// explanation is not good". Fix proposes; nothing is saved until Apply ticked.
+// All text from sources goes in via textContent (security audit).
+
+function _el(tag, css, text) {
+  const e = document.createElement(tag);
+  if (css) e.style.cssText = css;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function _overlay(id, title) {
+  let ov = document.getElementById(id);
+  if (ov) ov.remove();
+  ov = _el('div', 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:3000;display:flex;align-items:flex-start;justify-content:center;overflow-y:auto;padding:40px 12px');
+  ov.id = id;
+  const box = _el('div', 'background:var(--surface, var(--bg));color:var(--text);border:1px solid var(--border);border-radius:6px;max-width:780px;width:100%;padding:16px 18px;font-size:12px');
+  const head = _el('div', 'display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px');
+  head.appendChild(_el('div', 'font-weight:bold;font-size:14px', title));
+  const x = _el('button', 'font-size:12px', '×'); x.className = 'btn-secondary';
+  x.onclick = () => ov.remove();
+  head.appendChild(x);
+  box.appendChild(head);
+  ov.appendChild(box);
+  document.body.appendChild(ov);
+  return box;
+}
+
+function _refLabel(r) {
+  const a = String(r.authors || '').split(';')[0].replace(/[{}]/g, '').split(',')[0].trim();
+  return (a || 'Anon.') + ' ' + (r.year || 'n.d.') + ' — ' + String(r.title || '').slice(0, 90);
+}
+
+const _FIX_KIND_HELP = {
+  set: 'Ticked changes are saved when you click Apply ticked.',
+  choose: 'Tick the terms to keep as keywords.',
+  pick: 'Choose one.',
+};
+
+// Renders one pen entry (proposals for one ref) into `host`. Returns a
+// function that applies the ticked proposals.
+function renderFixEntry(entry, host, onDone) {
+  host.innerHTML = '';
+  const props = entry.proposals || [];
+  const writable = props.filter(p => ['set', 'choose', 'pick'].includes(p.kind));
+  if (!props.length) {
+    host.appendChild(_el('div', 'color:var(--muted);padding:6px 0', 'Nothing to fix here that Fix knows how to propose.'));
+    return null;
+  }
+  const state = {};
+  props.forEach(p => {
+    const row = _el('div', 'padding:7px 0;border-bottom:1px solid var(--border)');
+    const top = _el('div', 'display:flex;gap:8px;align-items:flex-start');
+    const label = _el('div', 'flex:1');
+    const fieldName = p.field === '_library' ? 'library' : p.field;
+    label.appendChild(_el('span', 'font-family:monospace;font-size:10px;color:var(--muted);margin-right:6px', fieldName));
+    const src = _el('span', 'font-size:9px;border:1px solid var(--border);border-radius:3px;padding:0 4px;color:var(--muted)', p.source || '');
+    if (p.kind === 'set') {
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!p.ticked;
+      state[p.id] = { cb };
+      top.appendChild(cb);
+      const diff = _el('div', 'margin-top:2px');
+      diff.appendChild(_el('div', 'color:#c94242;text-decoration:line-through;word-break:break-word', p.current ? p.current.slice(0, 400) : '(empty)'));
+      diff.appendChild(_el('div', 'color:var(--verified, #2e8b57);word-break:break-word', p.proposed ? p.proposed.slice(0, 400) : '(cleared)'));
+      label.appendChild(src); label.appendChild(diff);
+    } else if (p.kind === 'choose') {
+      const chips = _el('div', 'display:flex;flex-wrap:wrap;gap:4px;margin-top:4px');
+      state[p.id] = { chips: [] };
+      (p.candidates || []).forEach(c => {
+        const lab = _el('label', 'border:1px solid var(--border);border-radius:10px;padding:1px 7px;cursor:pointer;font-size:11px' + (c.in_library ? ';border-color:var(--verified, #2e8b57)' : ''));
+        const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!c.ticked; cb.style.marginRight = '4px';
+        lab.appendChild(cb); lab.appendChild(document.createTextNode(c.value));
+        if (c.in_library) lab.title = 'Already a keyword in your library';
+        state[p.id].chips.push({ cb, value: c.value });
+        chips.appendChild(lab);
+      });
+      label.appendChild(src); label.appendChild(chips);
+    } else if (p.kind === 'pick') {
+      const sel = document.createElement('select'); sel.style.cssText = 'font-size:11px;margin-left:6px';
+      sel.appendChild(_el('option', '', '— leave as is —')).value = '';
+      (p.candidates || []).forEach(v => { const o = _el('option', '', v); o.value = v; sel.appendChild(o); });
+      state[p.id] = { sel };
+      label.appendChild(src); label.appendChild(sel);
+    } else if (p.kind === 'action') {
+      label.appendChild(_el('span', 'color:var(--text)', p.note || ''));
+      const btns = _el('div', 'margin-top:4px;display:flex;gap:6px;flex-wrap:wrap');
+      if (p.proposed === 'find_doi') {
+        const b = _el('button', 'font-size:10px', 'Find DOI'); b.className = 'btn-secondary';
+        b.onclick = () => { const r = (allRefs || []).find(x => x._filename === entry.ref); if (r) { document.getElementById('fix-overlay')?.remove(); document.getElementById('pen-overlay')?.remove(); openEditModal(r); setTimeout(() => findDoi(entry.ref), 200); } };
+        const n = _el('button', 'font-size:10px', 'No DOI exists for this work'); n.className = 'btn-secondary';
+        n.onclick = async () => { n.disabled = true; await fetch('/api/references/' + encodeURIComponent(entry.ref), { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ doi_none: 'true', _source: 'researcher' }) }); n.textContent = '✓ marked'; };
+        btns.appendChild(b); btns.appendChild(n);
+      } else if (p.proposed === 'find_url') {
+        const r0 = (allRefs || []).find(x => x._filename === entry.ref) || entry;
+        const q = [String(r0.title || ''), String(r0.authors || '').split(';')[0].replace(/[{}]/g, ''), r0.year || ''].join(' ');
+        const s = _el('button', 'font-size:10px', '🔎 Search the web'); s.className = 'btn-secondary';
+        s.title = 'Opens a DuckDuckGo search for this title in a new tab';
+        s.onclick = () => window.open('https://duckduckgo.com/?q=' + encodeURIComponent(q), '_blank', 'noopener');
+        const inp = _el('input', 'flex:1;min-width:220px;font-size:11px'); inp.type = 'url'; inp.placeholder = 'paste the page address (https://…)';
+        const sv = _el('button', 'font-size:10px', 'Save URL'); sv.className = 'btn-primary';
+        const msg = _el('span', 'font-size:10px;color:var(--muted)');
+        sv.onclick = async () => {
+          const u = inp.value.trim();
+          if (!/^https?:\/\/\S+\.\S+/.test(u)) { msg.style.color = '#c94242'; msg.textContent = 'Needs a full address starting with https://'; return; }
+          sv.disabled = true; sv.textContent = 'Saving…';
+          const r = await (await fetch('/api/references/' + encodeURIComponent(entry.ref), { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ url_doi: u, _source: 'researcher' }) })).json();
+          if (r.error) { msg.style.color = '#c94242'; msg.textContent = r.error; sv.disabled = false; sv.textContent = 'Save URL'; return; }
+          const e2 = await (await fetch('/api/fix/' + encodeURIComponent(entry.ref), { method: 'POST' })).json(); renderFixEntry(e2, host, onDone);
+        };
+        btns.appendChild(s); btns.appendChild(inp); btns.appendChild(sv); btns.appendChild(msg);
+      } else if (p.proposed === 'find_isbn') {
+        const b = _el('button', 'font-size:10px', 'Find ISBN'); b.className = 'btn-secondary';
+        const res = _el('div', 'margin-top:6px');
+        b.onclick = () => findIsbn(entry.ref, res, async () => { const e2 = await (await fetch('/api/fix/' + encodeURIComponent(entry.ref), { method: 'POST' })).json(); renderFixEntry(e2, host, onDone); });
+        btns.appendChild(b); label.appendChild(btns); label.appendChild(res);
+      }
+      if (!label.contains(btns)) label.appendChild(btns);
+    } else {
+      label.appendChild(_el('span', 'color:var(--muted)', 'ℹ ' + (p.note || '')));
+    }
+    if (p.note && p.kind !== 'action' && p.kind !== 'info') label.appendChild(_el('div', 'font-size:10px;color:var(--muted);margin-top:2px', p.note));
+    top.appendChild(label);
+    if (['set', 'choose', 'pick'].includes(p.kind)) {
+      const rj = _el('button', 'font-size:10px', 'Reject'); rj.className = 'btn-secondary';
+      rj.title = 'Drop this change; Fix will not offer it again';
+      rj.onclick = async () => {
+        await fetch('/api/pen/reject', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ ref: entry.ref, ids: [p.id] }) });
+        row.remove(); refreshPenCount();
+      };
+      top.appendChild(rj);
+    }
+    row.appendChild(top);
+    host.appendChild(row);
+  });
+  if (!writable.length) return null;
+  const apply = async (btn) => {
+    const accept = [];
+    writable.forEach(p => {
+      const s = state[p.id]; if (!s || !document.body.contains(s.cb || (s.chips && s.chips[0] && s.chips[0].cb) || s.sel)) return;
+      if (p.kind === 'set' && s.cb.checked) accept.push({ id: p.id });
+      if (p.kind === 'choose') { const v = s.chips.filter(c => c.cb.checked).map(c => c.value); if (v.length) accept.push({ id: p.id, values: v }); }
+      if (p.kind === 'pick' && s.sel.value) accept.push({ id: p.id, values: [s.sel.value] });
+    });
+    if (!accept.length) { if (btn) btn.textContent = 'Nothing ticked'; return false; }
+    if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+    const r = await (await fetch('/api/pen/apply', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ ref: entry.ref, accept }) })).json();
+    if (r.error) { alert('Not saved: ' + r.error); if (btn) { btn.disabled = false; btn.textContent = 'Apply ticked'; } return false; }
+    if (onDone) await onDone(r);
+    return true;
+  };
+  return apply;
+}
+
+async function openFix(filename) {
+  const ref = (allRefs || []).find(r => r._filename === filename) || { title: filename };
+  const box = _overlay('fix-overlay', '🔧 Fix — ' + _refLabel(ref));
+  box.appendChild(_el('div', 'color:var(--muted);font-size:11px;margin-bottom:8px',
+    'Proposed changes for this reference. Nothing is saved until you click Apply ticked. Changes from a source (CrossRef, OpenAlex, Open Library) and simple cleanups come ticked; guesses come unticked. Every applied change goes into the edit history with its source.'));
+  const host = _el('div', '', 'Checking sources…');
+  box.appendChild(host);
+  let entry;
+  try { entry = await (await fetch('/api/fix/' + encodeURIComponent(filename), { method: 'POST' })).json(); }
+  catch (e) { host.textContent = 'Error: ' + e.message; return; }
+  if (entry.error) { host.textContent = entry.error; return; }
+  const foot = _el('div', 'margin-top:10px;display:flex;gap:8px;justify-content:flex-end');
+  const done = async () => { document.getElementById('fix-overlay')?.remove(); await loadReferences(); refreshPenCount(); };
+  const apply = renderFixEntry(entry, host, done);
+  if (apply) {
+    const b = _el('button', 'font-size:11px', 'Apply ticked'); b.className = 'btn-primary';
+    b.onclick = () => apply(b);
+    foot.appendChild(b);
+  }
+  box.appendChild(foot);
+}
+
+// Holding pen: every ref with proposals waiting, from batch Fix or a closed panel.
+async function openPen() {
+  const box = _overlay('pen-overlay', '🔧 Review proposed fixes');
+  const host = _el('div', '', 'Loading…'); box.appendChild(host);
+  const d = await (await fetch('/api/pen')).json();
+  host.innerHTML = '';
+  if (!d.items || !d.items.length) { host.appendChild(_el('div', 'color:var(--muted)', 'Nothing waiting for review.')); return; }
+  host.appendChild(_el('div', 'color:var(--muted);font-size:11px;margin-bottom:8px',
+    d.count + ' proposed changes on ' + d.refs + ' references. Nothing is saved until you apply. Ticked = from a source or a simple cleanup; unticked = a guess to check.'));
+  const applies = [];
+  d.items.forEach(entry => {
+    const card = _el('div', 'border:1px solid var(--border);border-radius:4px;padding:8px;margin-bottom:10px');
+    card.appendChild(_el('div', 'font-weight:bold;margin-bottom:4px', _refLabel(entry)));
+    const inner = _el('div'); card.appendChild(inner);
+    const apply = renderFixEntry(entry, inner, async () => { card.remove(); refreshPenCount(); });
+    if (apply) {
+      const b = _el('button', 'font-size:10px;margin-top:6px', 'Apply ticked'); b.className = 'btn-primary';
+      b.onclick = () => apply(b);
+      card.appendChild(b);
+      applies.push(apply);
+    }
+    host.appendChild(card);
+  });
+  if (applies.length > 1) {
+    const all = _el('button', 'font-size:11px;margin-bottom:10px', 'Apply ticked on all ' + applies.length + ' references'); all.className = 'btn-primary';
+    all.onclick = async () => { all.disabled = true; all.textContent = 'Saving…'; for (const a of applies) { await a(null); } all.textContent = '✓ Done'; await loadReferences(); refreshPenCount(); };
+    host.insertBefore(all, host.firstChild.nextSibling);
+  }
+}
+
+async function refreshPenCount() {
+  const b = document.getElementById('pen-btn'); if (!b) return;
+  try {
+    const d = await (await fetch('/api/pen')).json();
+    b.style.display = d.count ? '' : 'none';
+    b.textContent = '🔧 Review (' + d.count + ')';
+  } catch (e) {}
+}
+
+// Batch: run Fix over the references currently shown (after filters).
+function _refNeedsFix(r) {
+  let iss = r.audit_issues; try { if (typeof iss === 'string') iss = JSON.parse(iss); } catch (e) { iss = []; }
+  return (Array.isArray(iss) && iss.length > 0) || !String(r.keywords || '').trim();
+}
+function updateFixShownBtn() {
+  const b = document.getElementById('fix-shown-btn'); if (!b) return;
+  const n = (window._shownRefs || []).filter(_refNeedsFix).length;
+  b.style.display = n ? '' : 'none';
+  b.textContent = '🔧 Fix shown (' + n + ')';
+}
+async function fixShown() {
+  const files = (window._shownRefs || []).filter(_refNeedsFix).map(r => r._filename).slice(0, 500);
+  if (!files.length) return;
+  if (!confirm('Look up fixes for ' + files.length + ' references? This asks CrossRef, OpenAlex and Open Library and puts proposals in Review. Nothing in your library changes until you apply.')) return;
+  const b = document.getElementById('fix-shown-btn');
+  const r = await (await fetch('/api/fix/batch', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ files }) })).json();
+  if (r.error && !r.running) { alert(r.error); return; }
+  b.disabled = true;
+  const poll = setInterval(async () => {
+    const s = await (await fetch('/api/fix/batch')).json();
+    b.textContent = '🔧 Checking ' + s.done + ' / ' + s.total + '…';
+    if (!s.running) { clearInterval(poll); b.disabled = false; updateFixShownBtn(); await refreshPenCount(); openPen(); }
+  }, 1500);
+}
+
+// Find ISBN: work first, then the edition actually read.
+async function findIsbn(filename, box, onPicked) {
+  box.innerHTML = ''; box.style.display = '';
+  const st = _el('div', 'font-size:10px;color:var(--muted)', 'Searching Open Library…'); box.appendChild(st);
+  let d;
+  try { d = await (await fetch('/api/references/' + encodeURIComponent(filename) + '/isbn/search', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' })).json(); }
+  catch (e) { st.textContent = 'Error: ' + e.message; return; }
+  if (d.error) { st.textContent = d.error; return; }
+  const works = d.works || [];
+  st.textContent = works.length ? 'Step 1 of 2: pick the work.' : 'No match on Open Library for "' + (d.query_used || {}).title + '".';
+  works.forEach(w => {
+    const row = _el('div', 'padding:5px 0;border-bottom:1px solid var(--border)');
+    row.appendChild(_el('div', 'font-weight:bold', w.title));
+    row.appendChild(_el('div', 'font-size:10px;color:var(--muted)', [w.authors, w.year, w.editions + ' editions'].filter(Boolean).join(' · ')));
+    const b = _el('button', 'font-size:10px;margin-top:2px', 'Show editions'); b.className = 'btn-secondary';
+    b.onclick = async () => {
+      st.textContent = 'Loading editions…';
+      const e = await (await fetch('/api/openlibrary/editions/' + encodeURIComponent(w.work))).json();
+      box.innerHTML = '';
+      if (e.error) { box.appendChild(_el('div', 'color:#c94242', e.error)); return; }
+      box.appendChild(_el('div', 'font-size:10px;color:var(--muted);margin-bottom:4px', 'Step 2 of 2: pick the edition you read (its ISBN; page numbers follow the edition).'));
+      (e.editions || []).forEach(ed => {
+        const r2 = _el('div', 'padding:4px 0;border-bottom:1px solid var(--border);font-size:11px');
+        r2.appendChild(_el('div', '', [ed.title, ed.publishers, ed.date].filter(Boolean).join(' · ')));
+        r2.appendChild(_el('div', 'font-size:10px;color:var(--muted)', [ed.isbn || 'no ISBN', ed.languages, ed.format, ed.pages ? ed.pages + ' pp.' : '', ed.subjects ? ed.subjects + ' subjects' : ''].filter(Boolean).join(' · ')));
+        if (ed.isbn) {
+          const u = _el('button', 'font-size:10px;margin-top:2px', 'Use this ISBN'); u.className = 'btn-primary';
+          u.onclick = async () => {
+            u.disabled = true; u.textContent = 'Saving…';
+            const s = await (await fetch('/api/references/' + encodeURIComponent(filename), { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ isbn: ed.isbn, _source: 'Open Library' }) })).json();
+            if (s.error) { alert(s.error); u.disabled = false; u.textContent = 'Use this ISBN'; return; }
+            const f = document.getElementById('edit-isbn'); if (f && editingFilename === filename) f.value = ed.isbn;
+            box.innerHTML = ''; box.appendChild(_el('div', 'color:var(--verified, #2e8b57)', '✓ ISBN ' + ed.isbn + ' saved.'));
+            if (onPicked) await onPicked(ed.isbn);
+          };
+          r2.appendChild(u);
+        }
+        box.appendChild(r2);
+      });
+    };
+    row.appendChild(b);
+    box.appendChild(row);
+  });
+}
+
+// Cited via: search by author, year, title or key (the old browser list only
+// matched the start of the key, and Safari hid the author labels).
+function attachRefPicker(inputId) {
+  const input = document.getElementById(inputId);
+  if (!input) return;
+  input.removeAttribute('list');
+  const wrap = input.parentElement; wrap.style.position = 'relative';
+  let dd = document.getElementById(inputId + '-picker');
+  let st = document.getElementById(inputId + '-resolved');
+  if (!dd) {
+    dd = _el('div', 'position:absolute;left:0;right:0;z-index:50;background:var(--bg);border:1px solid var(--border);border-radius:4px;max-height:240px;overflow-y:auto;display:none;font-size:11px');
+    dd.id = inputId + '-picker';
+    st = _el('div', 'font-size:10px;color:var(--muted);margin-top:2px');
+    st.id = inputId + '-resolved';
+    input.insertAdjacentElement('afterend', st);
+    st.insertAdjacentElement('afterend', dd);
+    input.placeholder = 'type an author, year, title or key';
+    input.autocomplete = 'off';
+    input.addEventListener('input', () => { show(); resolve(); });
+    input.addEventListener('focus', show);
+    input.addEventListener('blur', () => setTimeout(() => { dd.style.display = 'none'; }, 200));
+  }
+  function show() {
+    const toks = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    dd.innerHTML = '';
+    if (!toks.length) { dd.style.display = 'none'; return; }
+    const hits = (allRefs || []).filter(r => r._filename !== editingFilename).filter(r => {
+      const hay = [r.authors, r.year, r.title, r.export_key, r.cite_key].join(' ').toLowerCase();
+      return toks.every(t => hay.includes(t));
+    }).slice(0, 10);
+    if (!hits.length) { dd.appendChild(_el('div', 'padding:4px 6px;color:var(--muted)', 'No reference matches')); }
+    hits.forEach(r => {
+      const o = _el('div', 'padding:4px 6px;cursor:pointer;border-bottom:1px solid var(--border)');
+      o.appendChild(_el('div', '', _refLabel(r)));
+      o.appendChild(_el('div', 'font-family:monospace;font-size:9px;color:var(--muted)', '@' + (r.export_key || r.cite_key || '') + (String(r.secondary_citation || '') === 'true' ? '  (also secondary)' : '')));
+      o.onmousedown = (e) => { e.preventDefault(); input.value = r.export_key || r.cite_key || ''; dd.style.display = 'none'; resolve(); };
+      dd.appendChild(o);
+    });
+    dd.style.display = '';
+  }
+  function resolve() {
+    const k = input.value.trim();
+    if (!k) { st.textContent = ''; return; }
+    const r = (allRefs || []).find(x => (x.export_key || '') === k || (x.cite_key || '') === k);
+    st.style.color = r ? 'var(--muted)' : '#c9a832';
+    st.textContent = r ? '→ ' + _refLabel(r) : (input === document.activeElement ? '' : '⚠ no reference has this key');
+  }
+  resolve();
+}
+
+setTimeout(refreshPenCount, 2500);

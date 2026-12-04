@@ -295,6 +295,8 @@
       <div><h1>References</h1><small id="ref-count">Loading...</small></div>
       <div style="display:flex;gap:6px;align-items:center">
         <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="toggleBibTexPanel()" data-tooltip="Export library as BibTeX or CSL JSON — live URLs for Zettlr">↓ Export</button>
+        <button class="btn-secondary" id="fix-shown-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="fixShown()" data-tooltip="Look up fixes for the references shown (after your filters) that have audit issues or no keywords. Proposals go to Review; nothing is saved until you apply.">🔧 Fix shown</button>
+        <button class="btn-secondary" id="pen-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="openPen()" data-tooltip="Proposed fixes waiting for you to apply or reject">🔧 Review</button>
         <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="openTrash()" data-tooltip="Deleted references and notes — restore or delete forever">🗑 Trash</button>
       </div>
     </div>
@@ -861,6 +863,7 @@
     <div id="ref-accessed-row" style="display:none"><div class="field-label">Accessed (date you viewed the page)</div><input class="field-input" id="ref-accessed" type="date"></div>
     <div id="ref-genre-row" style="display:none"><div class="field-label">Genre</div><input class="field-input" id="ref-genre" list="genre-suggestions" placeholder="Master's thesis, PhD thesis, Technical report…"></div>
     <div><div class="field-label">DOI / URL</div><input class="field-input" id="ref-doi" placeholder="10.xxxx/..."></div>
+    <div id="ref-isbn-row" style="display:none"><div class="field-label">ISBN (edition you read)</div><input class="field-input" id="ref-isbn" placeholder="978… — or leave empty and use Find ISBN in Edit later"></div>
     <div class="field-row">
       <div><label style="font-size:11px;cursor:pointer"><input type="checkbox" id="ref-secondary" style="margin-right:4px">Secondary citation (not read directly)</label></div>
       <div><div class="field-label">Cited via (cite key)</div><input class="field-input" id="ref-cited-via" list="cite-key-suggestions" placeholder="cite key of the source you read"></div>
@@ -916,6 +919,11 @@
       </div>
       <div id="edit-find-doi-results" style="display:none;margin-top:6px;border:1px solid var(--border);border-radius:4px;padding:8px;background:var(--bg);max-height:260px;overflow-y:auto"></div>
     </div>
+    <div class="edit-field" id="edit-isbn-row" style="display:none"><label>ISBN <span style="font-weight:normal;color:var(--muted);font-size:10px">— of the edition you read (page numbers follow the edition). Used for duplicate checks and book subject headings.</span></label>
+      <div style="display:flex;gap:6px;align-items:center"><input id="edit-isbn" type="text" placeholder="978… or 10 digits" style="flex:1">
+      <button class="btn-secondary" style="font-size:10px" onclick="findIsbn(editingFilename, document.getElementById('edit-isbn-results'))" data-tooltip="Search Open Library: pick the work, then the edition. Saves only the ISBN you pick.">Find ISBN</button></div>
+      <div id="edit-isbn-results" style="display:none;margin-top:6px;border:1px solid var(--border);border-radius:4px;padding:8px;background:var(--bg);max-height:280px;overflow-y:auto"></div>
+    </div>
     <div class="edit-field" style="display:flex;gap:12px;align-items:flex-end">
       <div style="flex:1"><label style="cursor:pointer"><input type="checkbox" id="edit-secondary" style="margin-right:4px">Secondary citation (not read directly)</label></div>
       <div style="flex:1"><label>Cited via <span style="font-weight:normal;color:var(--muted);font-size:10px">— cite key of the source you read</span></label><input id="edit-cited-via" type="text" list="cite-key-suggestions"></div>
@@ -933,9 +941,9 @@
       <div style="flex:2"><label>Publisher</label><input id="edit-publisher" type="text"></div>
     </div>
     <div class="edit-field">
-      <button class="btn-secondary" id="edit-doi-refetch-btn" style="font-size:10px" onclick="doiRefetch(editingFilename)" data-tooltip="Fills blank fields from the DOI: citation fields (journal, volume, issue, pages, publisher, year) from CrossRef, and keywords from OpenAlex when the keywords field is empty. Never changes a filled field unless Override existing is ticked.">&#x1F504; Re-fetch from DOI</button>
+      <button class="btn-secondary" id="edit-doi-refetch-btn" style="font-size:10px" onclick="doiRefetch(editingFilename)" data-tooltip="Fills blank fields from the DOI: citation fields (journal, volume, issue, pages, publisher, ISBN) from CrossRef, and keywords from OpenAlex when the keywords field is empty. Never changes a filled field unless Override existing is ticked.">&#x1F504; Enrich from DOI</button>
       <label style="font-size:10px;color:var(--muted);margin-left:8px;cursor:pointer"><input type="checkbox" id="edit-doi-refetch-force" style="margin-right:4px">Override existing</label>
-      <span id="edit-doi-refetch-status" style="font-size:10px;color:var(--muted);margin-left:8px"></span>
+      <span id="edit-doi-refetch-status" style="font-size:10px;color:var(--muted);margin-left:8px">fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex)</span>
     </div>
     <div class="edit-field" style="display:flex;gap:12px">
       <div style="flex:1"><label>Status</label>

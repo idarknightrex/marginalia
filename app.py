@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.23.1204-2148
+Marginalia — app.py  v1.8.24.1204-2217
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,48 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.24.1204-2217 patch:
+  - Web refs with no URL (Raj: "a problem"): Fix offers URLs found in the
+    ref's own notes as a pick, plus Search the web (DuckDuckGo, new tab)
+    and paste-and-save in the panel
+
+v1.8.24.1204-2215 patch:
+  - CrossRef entities decoded inside lookup_doi (title, journal, publisher),
+    so Enrich from DOI, Find DOI, DOI import and Fix can never write &amp;
+    back (Raj: "the doi button brings back &amp;"); Search Index abstracts
+    decoded too
+
+v1.8.24 changes (even: security audit):
+  - Fix button + holding pen. Per-issue fixers return proposals, never
+    edits (Raj: "never a write on its own"). Source data and rule cleanups
+    arrive ticked, guesses unticked, choices wait for a pick. Apply goes
+    through update_reference; history lines end "(Fix: <source>)".
+    Rejected proposals are remembered per ref. canonical/pen/ (backed up).
+    Card 🔧 Fix, header 🔧 Fix shown (batch over current filter) and
+    🔧 Review (N). Routes: /api/fix/<ref>, /api/fix/batch, /api/pen,
+    /api/pen/apply, /api/pen/reject
+  - Fixers: OpenAlex keywords; Open Library subject headings for books
+    (edition record ticked, work-level only library terms ticked); list-text
+    and ;-separated keywords to commas; CrossRef blank fields; URL cleanup,
+    "other" placeholder, https://; &amp; decoded (title, journal, publisher,
+    authors, annotation, abstract); JATS stripped; model preamble; pasted
+    citation split; author list splits; institution braces; "others";
+    legal cite key (unticked, Zettlr warning); thesis genre pick
+  - ISBN field: edit/add panels, import (BibTeX isbn, RIS SN, CSV, CrossRef),
+    export (biblatex isbn, CSL ISBN), same ISBN = duplicate, invalid ISBN
+    audit. Find ISBN: Open Library work, then edition
+  - Cited via: search picker (author, year, title or key) with the resolved
+    ref shown; the old datalist matched key prefixes only
+  - Audit: cite key year-segment and placeholder rules removed (Raj: a key
+    needs no year); a key containing a DIFFERENT year stays as review
+  - JATS and &amp; stripped at the source (CrossRef lookup, Re-fetch, create)
+  - Re-fetch from DOI renamed Enrich from DOI, with what it fills shown
+  - Security: newlines stripped from edit-route values (frontmatter key
+    forging); new routes path- or id-validated; Open Library ids regex-
+    checked; pen apply only writes server-stored proposals; all source text
+    rendered with textContent. Removed _write_delta_legacy_unused.
+    Unchanged: no authentication, listens on all interfaces
 
 v1.8.23.1204-2148 patch:
   - Blank keywords field says how to fill it (grey placeholder by DOI and
@@ -193,7 +235,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.23.1204-2148"
+APP_VERSION = "1.8.24.1204-2217"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -367,6 +409,10 @@ def write_canonical_reference(data: dict) -> Path:
         data["year"] = str(data["date"]).strip()[:4]
 
     # v1.8.22 (block E): new data arrives clean — entities decoded, "others" dropped.
+    # v1.8.24: machine text (annotation, abstract) loses JATS tags too.
+    for _f in ("annotation", "abstract"):
+        if isinstance(data.get(_f), str) and ("<jats:" in data[_f] or "&" in data[_f]):
+            data[_f] = _decode_entities(strip_jats(data[_f]) if "<jats:" in data[_f] else data[_f])
     for _f in ("title", "journal", "publisher", "authors"):
         if data.get(_f):
             data[_f] = _decode_entities(str(data[_f]))
@@ -384,7 +430,8 @@ def write_canonical_reference(data: dict) -> Path:
                    ("genre", str(data.get("genre") or "").strip()),
                    ("secondary_citation", "true" if str(data.get("secondary_citation") or "").strip().lower() in ("true", "1", "yes") else ""),
                    ("cited_via", str(data.get("cited_via") or "").strip()),
-                   ("accessed", _norm_date(str(data.get("accessed") or data.get("urldate") or "")))):
+                   ("accessed", _norm_date(str(data.get("accessed") or data.get("urldate") or ""))),
+                   ("isbn", _norm_isbn(data.get("isbn") or ""))):
         if _v:
             _extra_fm += f"{_k}: {_v}\n"
 
@@ -822,6 +869,23 @@ _KEY_BAD_CHARS = re.compile(r"[^A-Za-z0-9_:.#$%&+?<>~/\-]")
 _KEY_PLACEHOLDERS = re.compile(r"(None|Unknown|unknown|AuthorTBC|TBC|0000)")
 
 
+def _norm_isbn(raw: str) -> str:
+    """First valid ISBN-13 or ISBN-10 in raw, digits only (X kept), or "" (v1.8.24).
+
+    BibTeX isbn fields often hold several ("0415908078; 0415908086 (pbk)");
+    the first one with a valid checksum wins. ISSNs (8 digits) never pass.
+    """
+    for chunk in re.findall(r"[0-9Xx](?:-?[0-9Xx]){9,12}", str(raw or "")):
+        d = chunk.replace("-", "").upper()
+        if len(d) == 13 and d.isdigit():
+            if sum(int(c) * (1 if i % 2 == 0 else 3) for i, c in enumerate(d)) % 10 == 0:
+                return d
+        elif len(d) == 10 and d[:9].isdigit() and (d[9].isdigit() or d[9] == "X"):
+            if sum((10 - i) * (10 if c == "X" else int(c)) for i, c in enumerate(d)) % 11 == 0:
+                return d
+    return ""
+
+
 def _norm_date(raw: str) -> str:
     """Return YYYY-MM-DD (or YYYY-MM / YYYY) from common date strings, else ""."""
     t = (raw or "").strip()
@@ -925,8 +989,10 @@ def strip_jats(text: str) -> str:
     Publishers wrap abstracts in <jats:p>, <jats:italic> etc. which come
     through raw from Semantic Scholar and OpenAlex."""
     import re
+    # v1.8.24: a heading that only says "Abstract" is dropped with its tags.
+    text = re.sub(r'<jats:title>\s*abstract\s*</jats:title>', ' ', text, flags=re.IGNORECASE)
     # Remove all <jats:*> and </jats:*> tags
-    text = re.sub(r'</?jats:[^>]+>', '', text)
+    text = re.sub(r'</?jats:[^>]+>', ' ', text)
     # Remove any other XML/HTML tags that slip through
     text = re.sub(r'<[^>]+>', '', text)
     # Collapse multiple spaces/newlines
@@ -1311,6 +1377,7 @@ def parse_csv_import(text: str) -> list:
         "issue": ["issue", "number"],
         "pages": ["pages", "page"],
         "publisher": ["publisher"],
+        "isbn": ["isbn", "isbn13", "isbn10"],
         "verification_status": ["verification_status", "status"],
         "physical_holding": ["physical_holding", "holding"],
         "holding_location": ["holding_location", "location"],
@@ -1407,6 +1474,7 @@ def parse_bibtex_import(text: str) -> list:
             "pages":        entry.get("pages", "").replace("--", "–"),
             # Reports carry their issuer in `institution`, theses in `school`.
             "publisher":    entry.get("publisher", "") or entry.get("institution", "") or entry.get("school", ""),
+            "isbn":         _norm_isbn(entry.get("isbn", "")),
             "abstract":     abstract,
             "annotation":   annotation,
             "user_notes":   note,
@@ -1480,6 +1548,7 @@ def _parse_bibtex_minimal(text: str) -> list:
             "issue":        field("number"),
             "pages":        field("pages").replace("--", "–"),
             "publisher":    field("publisher") or field("institution") or field("school"),
+            "isbn":         _norm_isbn(field("isbn")),
             "abstract":     abstract,
             "annotation":   annotation,
             "user_notes":   note,
@@ -1536,6 +1605,7 @@ def parse_ris_import(text: str) -> list:
         elif tag == "SP": current["_sp"] = val
         elif tag == "EP": current["pages"] = current.get("_sp", "") + "–" + val if current.get("_sp") else val
         elif tag == "PB": current["publisher"] = val
+        elif tag == "SN" and _norm_isbn(val): current.setdefault("isbn", _norm_isbn(val))   # SN is ISSN for journals; only ISBNs pass
         elif tag == "AB": current["annotation"] = val
         elif tag == "KW": current["keywords"] = (current.get("keywords","") + ", " + val).strip(", ")
         elif tag == "N1": current["argument_connection"] = val
@@ -1574,20 +1644,25 @@ def lookup_doi(doi: str) -> dict:
         if abstract_raw:
             abstract_raw = strip_jats(abstract_raw)
         return {
-            "title": titles[0] if titles else "",
+            # v1.8.24 patch: CrossRef sends HTML entities (&amp;); decoded here,
+            # at the source, so no caller can write them back.
+            "title": _decode_entities(titles[0]) if titles else "",
             "authors": authors,
             "year": year,
             "source_type": type_map.get(msg.get("type",""), "other"),
             "url_doi": _norm_doi(doi),
-            "journal": containers[0] if containers else "",
+            "journal": _decode_entities(containers[0]) if containers else "",
             "volume": str(msg.get("volume", "") or ""),
             "issue": str(msg.get("issue", "") or ""),
             "pages": str(msg.get("page", "") or ""),
-            "publisher": str(msg.get("publisher", "") or ""),
+            "publisher": _decode_entities(str(msg.get("publisher", "") or "")),
+            "isbn": next((i for i in (_norm_isbn(x) for x in (msg.get("ISBN") or [])) if i), ""),
             "keywords": ", ".join(msg.get("subject", [])),
             # Source-supplied tier (Dec 2): tagged so it can be found later.
             "keywords_source": "crossref" if msg.get("subject") else "",
-            "annotation": abstract_raw,
+            # v1.8.24: CrossRef abstracts arrive as JATS XML with entities;
+            # stored as plain text so cards never show <jats:p>.
+            "annotation": _decode_entities(strip_jats(abstract_raw)) if abstract_raw else abstract_raw,
         }
     except Exception as e:
         return {"_error": str(e), "url_doi": doi}
@@ -1686,6 +1761,7 @@ def _dupe_features(ref: dict) -> dict:
         "title":  " ".join(words),
         "nwords": len(words),
         "vol":    (ref.get("volume") or "").strip().lower(),
+        "isbn":   _norm_isbn(ref.get("isbn") or ""),
     }
 
 
@@ -1700,6 +1776,10 @@ def _dupe_compare(a: dict, b: dict):
     # Distinct volumes of one work (Truth 2015 vols 5 and 6) are never duplicates.
     if a["vol"] and b["vol"] and a["vol"] != b["vol"]:
         return None
+    # v1.8.24: one ISBN is one edition. A different ISBN proves nothing
+    # (editions, hardcover/paperback), so it never blocks on its own.
+    if a.get("isbn") and a["isbn"] == b.get("isbn"):
+        return ("duplicate", "same ISBN")
     if a["doi"] and b["doi"] and a["doi"] == b["doi"]:
         if same_title:
             return ("duplicate", "DOI match")
@@ -1813,6 +1893,9 @@ def _audit_ref(ref: dict) -> list:
     stype   = (ref.get("source_type") or "").strip().lower()
     ref_id  = (ref.get("id") or "").strip()
     url_doi = (ref.get("url_doi") or "").strip()
+    _isbn_raw = (ref.get("isbn") or "").strip()
+    if _isbn_raw and not _norm_isbn(_isbn_raw):
+        flag("isbn", "warning", f"ISBN \"{_isbn_raw[:20]}\" is not a valid ISBN-10 or ISBN-13 (check digit fails)")
 
     # ── title ─────────────────────────────────────────────────────────────────
     if not title or title.startswith("<!--"):
@@ -1976,11 +2059,17 @@ def _audit_ref(ref: dict) -> list:
         legal = _legal_cite_key(ek)
         if legal != ek:
             flag("cite_key", "warning", f"cite key \"{ek}\" has characters Pandoc/Zettlr cannot read — suggested: \"{legal}\" (check your documents before changing it)")
-        if _KEY_PLACEHOLDERS.search(ek):
-            flag("cite_key", "warning", f"cite key \"{ek}\" contains a placeholder (None/Unknown/TBC/0000)")
+        # v1.8.24 (Raj: "why does a cite key need a year?"): it doesn't. A key
+        # is an identifier; Pandoc needs it legal and unique, nothing more.
+        # The year-segment and placeholder rules (v1.8.22) flagged ~25 keys
+        # whose only fix, renaming, breaks Zettlr documents. Removed.
+        # Kept (Raj, Dec 4): a key that CONTAINS a year different from the
+        # record's year. The key stays; the mismatch may mean the stored year
+        # is wrong (or online-first vs print year). A key with no year is fine.
         yr = str(ref.get("year") or "").strip()[:4]
-        if re.match(r"^\d{4}$", yr) and yr not in ek:
-            flag("cite_key", "warning", f"cite key \"{ek}\" has no year segment (year is {yr})")
+        key_years = re.findall(r"(?<!\d)(1[5-9]\d{2}|20\d{2})(?!\d)", ek)
+        if re.match(r"^\d{4}$", yr) and key_years and yr not in key_years:
+            flag("cite_key", "warning", f"review: year mismatch — the cite key says {key_years[0]}, the record says {yr}. Check which year is right; the key itself can stay as it is")
 
     # Report / thesis (block I3)
     if stype == "report" and not (ref.get("issue") or "").strip():
@@ -2891,10 +2980,13 @@ def update_reference(ref_filename):
     tracked = ["title","authors","year","source_type","url_doi","cite_key",
                "journal","volume","issue","pages","publisher",
                "physical_holding","holding_location","verification_status","reading_status","needs_review","keywords",
-               "genre","secondary_citation","cited_via","accessed","doi_none"]
+               "genre","secondary_citation","cited_via","accessed","doi_none","isbn"]
     for field in tracked:
         if field in data:
             val = str(data[field]).strip() if data[field] is not None else ""
+            # v1.8.24 security: frontmatter is one line per key; a newline in a
+            # value sent to this route would create forged keys.
+            val = re.sub(r"[\r\n]+", " ", val)
             if field == "keywords" and val:
                 val = normalise_keywords(val)
             if field == "source_type" and not val and (old_meta.get("source_type") or "").strip():
@@ -2927,13 +3019,25 @@ def update_reference(ref_filename):
                 val = "true" if val.lower() in ("true", "1", "yes") else ""
             if field == "accessed" and val:
                 val = _norm_date(val) or val
+            if field == "isbn" and val:
+                # An invalid ISBN is kept as typed; the audit flags it.
+                val = _norm_isbn(val) or val
             old_val = str(old_meta.get(field, "") or "").strip()
             if val != old_val:
                 history_entries.append(f"{field}: {_fm_value(old_val)} → {_fm_value(val)}")
             meta[field] = val
 
     # Keywords edited by hand become human-tier (provenance tiers, Dec 2).
-    if "keywords" in data and (meta.get("keywords") or "") != (old_meta.get("keywords") or ""):
+    # v1.8.24: a Fix proposal the researcher accepted keeps its source tier
+    # (openalex / openlibrary / file); only typed keywords become "human".
+    _fix_ks = re.sub(r"[^a-z\- ]", "", str(data.get("_keywords_source") or "").lower())[:30]
+    if "keywords" in data and (meta.get("keywords") or "") != (old_meta.get("keywords") or "") and _fix_ks:
+        if meta.get("keywords"):
+            history_entries.append(f"keywords_source: {_fm_value(old_meta.get('keywords_source',''))} → {_fm_value(_fix_ks)}")
+            meta["keywords_source"] = _fix_ks
+        else:
+            meta.pop("keywords_source", None)
+    elif "keywords" in data and (meta.get("keywords") or "") != (old_meta.get("keywords") or ""):
         if meta.get("keywords"):
             if (old_meta.get("keywords_source") or "") != "human":
                 history_entries.append(f"keywords_source: {_fm_value(old_meta.get('keywords_source',''))} → \"human\"")
@@ -2947,6 +3051,10 @@ def update_reference(ref_filename):
 
     meta["updated_at"] = datetime.now(timezone.utc).isoformat()
 
+    # v1.8.24: changes accepted from the Fix panel name their source.
+    _fix_src = re.sub(r"[\r\n\]\[]+", " ", str(data.get("_source") or "")).strip()[:60]
+    if _fix_src and history_entries:
+        history_entries = [e + f" (Fix: {_fix_src})" for e in history_entries]
     body = _append_edit_history(body, history_entries)
 
     # Refresh the stored audit flags so the library badge reflects this edit.
@@ -3416,6 +3524,8 @@ def export_bibtex():
                     fields.append(f"  {bib_field:<9} = {{{val}}}")
             if (ref.get("accessed") or "").strip():
                 fields.append(f"  urldate   = {{{ref['accessed'].strip()}}}")
+            if _norm_isbn(ref.get("isbn") or ""):
+                fields.append(f"  isbn      = {{{_norm_isbn(ref['isbn'])}}}")
             if genre and entry_type == "techreport":
                 fields.append(f"  type      = {{{genre}}}")
             via = (ref.get("cited_via","") or "").strip()
@@ -3525,6 +3635,8 @@ def export_csl_json():
                     _url = _clean_url(url_doi)   # output only; canonical untouched
                     if _url:
                         item["url"] = _url
+            if _norm_isbn(ref.get("isbn") or ""):
+                item["ISBN"] = _norm_isbn(ref["isbn"])
             _stype = (ref.get("source_type","") or "").lower()
             csl_field_map = {
                 "journal":   "container-title",
@@ -4716,7 +4828,7 @@ def enrich_confirm(ref_filename):
             k, v = line.split(": ", 1)
             meta[k.strip()] = v.strip()
 
-    abstract_section = build_tldr_section(strip_jats(candidate["abstract"]), candidate.get("tldr_source", ""))
+    abstract_section = build_tldr_section(_decode_entities(strip_jats(candidate["abstract"])), candidate.get("tldr_source", ""))
 
     # Cleanly replace JUST the Abstract section. Properly bounded this time:
     # find the Abstract marker, find the NEXT "## " heading after it
@@ -4807,14 +4919,15 @@ def enrich_doi_refetch(ref_filename):
 
     # Fields that update on force OR when blank
     refetch_fields = {
-        "title": result.get("title", ""),
+        "title": _decode_entities(result.get("title", "") or ""),
         "authors": result.get("authors", ""),
         "year": result.get("year", ""),
-        "journal": result.get("journal", ""),
+        "journal": _decode_entities(result.get("journal", "") or ""),
         "volume": result.get("volume", ""),
         "issue": result.get("issue", ""),
         "pages": result.get("pages", ""),
-        "publisher": result.get("publisher", ""),
+        "publisher": _decode_entities(result.get("publisher", "") or ""),
+        "isbn": result.get("isbn", ""),
         "keywords": normalise_keywords(result.get("keywords", "") or ""),
     }
     history_entries = []
@@ -5272,7 +5385,7 @@ _backup_state = {"mirror_at": None, "delta_at": None, "mirror_files": 0, "last_e
 
 def _backup_folders() -> list:
     return [REFERENCES_DIR, SESSIONS_DIR, NOTES_DIR, PROJECTS_DIR, WRITING_DIR,
-            HISTORY_DIR, TRASH_DIR, CAPTURES_DIR, ATTACH_DIR]
+            HISTORY_DIR, TRASH_DIR, CAPTURES_DIR, ATTACH_DIR, PEN_DIR]
 
 
 def _get_backup_marker():
@@ -5470,6 +5583,568 @@ def _text_is_junk(text: str) -> bool:
         return False
     wordish = sum(1 for t in toks if re.match(r"^[A-Za-zÀ-ÿ'\-]{2,}[.,;:!?)]?$", t))
     return wordish / len(toks) < 0.5
+
+
+# ─── Fix: fixers + holding pen (v1.8.24) ─────────────────────────────────────
+# Raj, Dec 4: "never a write on its own." Every fixer returns PROPOSALS; the
+# researcher ticks what to apply in the Fix panel, and accepted changes go
+# through update_reference (normal validation, edit history with the source).
+# Source data and rule cleanups arrive ticked; guesses arrive unticked; a
+# choice between candidates waits for a pick. Rejected proposals are
+# remembered per ref so a batch never offers the same change again.
+#
+# Proposal: {id, field, kind, current, proposed, source, ticked, note,
+#            candidates, keywords_source}
+#   kind "set"    write `proposed` into `field`
+#   kind "choose" keywords chips; the ticked candidates are joined
+#   kind "pick"   one of `candidates` (genre)
+#   kind "action" a button in the panel (find_doi, find_isbn, doi_none)
+#   kind "info"   something to do by hand; never written
+
+PEN_DIR = CANONICAL_DIR / "pen"
+PEN_DIR.mkdir(parents=True, exist_ok=True)
+_OL_HEADERS = {"User-Agent": f"Marginalia/{APP_VERSION} (research tool; mailto:research@marginalia.local)"}
+_OL_WORK_RE = re.compile(r"^OL\d{1,12}W$")
+
+
+def _ol_get(path: str, params: dict = None, timeout: int = 12) -> dict:
+    """GET an Open Library JSON path (redirects followed). Raises on failure."""
+    import urllib.request as _ur, urllib.parse as _up
+    url = "https://openlibrary.org" + path + ("?" + _up.urlencode(params) if params else "")
+    with _ur.urlopen(_ur.Request(url, headers=_OL_HEADERS), timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+_OL_JUNK_SUBJ = re.compile(
+    r"^(accessible book|protected daisy|in library|lending library|internet archive wishlist|"
+    r"reference|essays?|nonfiction|non-fiction|fiction|large type books|textbooks?|e-?books?|"
+    r"overdrive|open library staff picks|general|history and criticism|juvenile literature|"
+    r"long now manual for civilization|new york times (reviewed|bestseller).*)$", re.IGNORECASE)
+_OL_FOREIGN = re.compile(
+    r"[àâäçéèêëîïôöùûüÿßœæ]|\b(und|der|die|das|et|les|des|het|en|van|onderwijs|pedagogiek|"
+    r"erziehung|unterricht|pädagogik|denken)\b|\w{4,}ung\b|isches\b|ische[rn]?\b|isme\b|schaft\b",
+    re.IGNORECASE)
+
+
+def _ol_subjects_clean(subjects) -> list:
+    """Catalogue subject strings filtered by rules (no model).
+
+    Drops call numbers ("Lc196 .h66 1994", "370.11/5"), catch-alls
+    ("Reference", "Accessible book"), other-language duplicates, and
+    plural/singular repeats. LC subdivisions ("Critical thinking--Study and
+    teaching") are kept; keywords normalisation turns them into one term.
+    """
+    out, seen = [], set()
+    for s in subjects or []:
+        s = re.sub(r"\s+", " ", str(s.get("name") if isinstance(s, dict) else s)).strip().strip(".")
+        if not s or len(s) > 80 or _OL_JUNK_SUBJ.match(s):
+            continue
+        if re.search(r"\d{2,}[./]\d|\b[A-Z][a-z]?\d{2,}\b|^\d", s):
+            continue
+        if _OL_FOREIGN.search(s):
+            continue
+        key = re.sub(r"[^a-z]", "", s.lower()).rstrip("s")
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(s.replace("--", " — "))
+    return out[:30]
+
+
+def _ol_book_subjects(isbn: str) -> dict:
+    """{subjects, level, work, error} for an ISBN.
+
+    Edition record first: its subjects usually come from the library
+    catalogue record for that printing (the clean LC set). Work level is
+    the fallback: subjects merged from every edition and language.
+    """
+    d = _norm_isbn(isbn)
+    if not d:
+        return {"subjects": [], "level": "", "work": "", "error": "no valid ISBN"}
+    try:
+        ed = _ol_get(f"/isbn/{d}.json")
+    except Exception as e:
+        return {"subjects": [], "level": "", "work": "", "error": f"Open Library: {e}"}
+    works = [w.get("key", "") for w in (ed.get("works") or []) if isinstance(w, dict)]
+    wk = works[0] if works else ""
+    subj = _ol_subjects_clean(ed.get("subjects"))
+    if subj:
+        return {"subjects": subj, "level": "edition", "work": wk, "error": ""}
+    if re.match(r"^/works/OL\d{1,12}W$", wk):
+        try:
+            w = _ol_get(wk + ".json")
+            return {"subjects": _ol_subjects_clean(w.get("subjects")), "level": "work", "work": wk, "error": ""}
+        except Exception as e:
+            return {"subjects": [], "level": "", "work": wk, "error": f"Open Library: {e}"}
+    return {"subjects": [], "level": "", "work": wk, "error": ""}
+
+
+@app.route("/api/references/<ref_filename>/isbn/search", methods=["POST"])
+def isbn_search(ref_filename):
+    """Find ISBN, step 1: Open Library works matching title + first author.
+
+    Writes nothing. Search returns works (no ISBNs); the researcher picks
+    the work, then the edition (step 2), because the ISBN should be the
+    edition actually read (page numbers).
+    """
+    if "/" in ref_filename or "\\" in ref_filename or ".." in ref_filename:
+        return jsonify({"error": "Invalid filename"}), 400
+    ref = next((r for r in read_all_references() if r.get("_filename") == ref_filename), None)
+    if ref is None:
+        return jsonify({"error": "Reference not found"}), 404
+    data = request.json or {}
+    title = (data.get("title") or _decode_entities(ref.get("title", "")) or "").strip()[:200]
+    author = (data.get("author") if "author" in data else _first_surname(ref.get("authors", ""))) or ""
+    params = {"title": title, "limit": "8",
+              "fields": "key,title,author_name,first_publish_year,edition_count"}
+    if str(author).strip() and str(author).strip() != "Unknown":
+        params["author"] = str(author).strip()[:100]
+    try:
+        docs = _ol_get("/search.json", params).get("docs", [])
+    except Exception as e:
+        return jsonify({"error": f"Open Library search failed: {e}", "query_used": params}), 502
+    cands = []
+    for d in docs:
+        wid = str(d.get("key", "")).rsplit("/", 1)[-1]
+        if not _OL_WORK_RE.match(wid):
+            continue
+        cands.append({"work": wid, "title": d.get("title", ""),
+                      "authors": "; ".join((d.get("author_name") or [])[:4]),
+                      "year": str(d.get("first_publish_year") or ""),
+                      "editions": d.get("edition_count") or 0})
+    return jsonify({"query_used": {"title": title, "author": params.get("author", "")}, "works": cands})
+
+
+@app.route("/api/openlibrary/editions/<work_id>", methods=["GET"])
+def openlibrary_editions(work_id):
+    """Find ISBN, step 2: editions of one work with their ISBNs. Writes nothing."""
+    if not _OL_WORK_RE.match(work_id or ""):
+        return jsonify({"error": "Invalid work id"}), 400
+    try:
+        entries = _ol_get(f"/works/{work_id}/editions.json", {"limit": "60"}).get("entries", [])
+    except Exception as e:
+        return jsonify({"error": f"Open Library failed: {e}"}), 502
+    eds = []
+    for e in entries:
+        isbn = next((i for i in (_norm_isbn(x) for x in (e.get("isbn_13") or []) + (e.get("isbn_10") or [])) if i), "")
+        langs = [str(l.get("key", "")).rsplit("/", 1)[-1] for l in (e.get("languages") or []) if isinstance(l, dict)]
+        eds.append({"isbn": isbn, "title": e.get("title", ""), "publishers": "; ".join(e.get("publishers") or []),
+                    "date": str(e.get("publish_date") or ""), "languages": ", ".join(langs),
+                    "format": str(e.get("physical_format") or ""), "pages": e.get("number_of_pages") or "",
+                    "subjects": len(e.get("subjects") or [])})
+    # English editions with an ISBN first, then the rest; newest last.
+    eds.sort(key=lambda x: (not x["isbn"], "eng" not in x["languages"], x["date"][-4:]))
+    return jsonify({"work": work_id, "editions": eds})
+
+
+# ── Fixers ───────────────────────────────────────────────────────────────────
+
+_PASTED_CITE_RE = re.compile(r"^(?P<auth>.{2,120}?)\s*\((?P<year>\d{4}[a-z]?)\)\.?\s*(?P<title>.+?)(?:\.\s+(?P<rest>[^.]{2,120}?))?\.?\s*$")
+_PREAMBLE_RE = re.compile(r"^\s*(okay|ok|sure|certainly|here is|here's|below is)\b[^\n]{0,160}?(:\s*|\n+)(#+[^\n]*\n+)?", re.IGNORECASE)
+
+
+def _library_vocab() -> set:
+    vocab = set()
+    for r in _read_refs_light():
+        kw = (r.get("keywords") or "").strip()
+        if kw and not _keywords_junk(kw):
+            vocab.update(t.strip() for t in normalise_keywords(kw).split(",") if t.strip())
+    return vocab
+
+
+def _given_first_to_surname(tok: str) -> str:
+    """"R. Kelty" -> "Kelty, R."; "B. A. Bunten" -> "Bunten, B. A."."""
+    words = tok.split()
+    if len(words) >= 2 and all(re.match(r"^[A-Z]\.?$|^[A-Z]\.[A-Z]\.?$", w) for w in words[:-1]):
+        return f"{words[-1]}, {' '.join(w if w.endswith('.') else w + '.' for w in words[:-1])}"
+    return tok
+
+
+def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
+    """Proposals for one ref. Reads the ref; never writes anything."""
+    props = []
+    def add(field, kind, proposed="", source="rule", ticked=False, note="", candidates=None, keywords_source=""):
+        props.append({"id": f"{field}:{len(props)}", "field": field, "kind": kind,
+                      "current": str(ref.get(field, "") or "") if field and not field.startswith("_") else "",
+                      "proposed": proposed, "source": source, "ticked": bool(ticked), "note": note,
+                      "candidates": candidates or [], "keywords_source": keywords_source})
+
+    issues = ref.get("audit_issues") or []
+    if isinstance(issues, str):
+        try:
+            issues = json.loads(issues)
+        except Exception:
+            issues = []
+    reasons = [(i.get("field", ""), i.get("reason", "")) for i in issues if isinstance(i, dict)]
+    def has(sub, field=None):
+        return [r for f, r in reasons if sub in r and (field is None or f == field)]
+
+    stype = (ref.get("source_type") or "").strip().lower()
+    doi = _norm_doi(ref.get("url_doi") or "")
+    isbn = _norm_isbn(ref.get("isbn") or "")
+    book = stype in ("book", "chapter")
+    kw = (ref.get("keywords") or "").strip()
+    junk = _keywords_junk(kw)
+
+    # ── Keywords ────────────────────────────────────────────────────────────
+    blank_kw = not kw or junk.startswith("placeholder")
+    if junk.startswith("keywords stored as list text"):
+        items = re.findall(r"'([^']+)'|\"([^\"]+)\"", kw)
+        items = [a or b for a, b in items] or [x.strip(" []'\"") for x in kw.split(",")]
+        clean = ", ".join(x.strip() for x in items if x.strip())
+        if clean:
+            add("keywords", "set", clean, "rule: list text to commas", True,
+                "Same keywords, written as a comma list.", keywords_source=ref.get("keywords_source") or "file")
+    elif junk.startswith("keywords separated by ;"):
+        add("keywords", "set", ", ".join(x.strip() for x in kw.split(";") if x.strip()), "rule: ; to commas", True,
+            "Same keywords, commas instead of semicolons.", keywords_source=ref.get("keywords_source") or "file")
+    elif junk.startswith("a keyword longer than 60"):
+        add("keywords", "info", note="A keyword over 60 characters looks like a note. Move it by hand (Edit) so nothing you wrote is lost.")
+    if blank_kw:
+        filled = False
+        if doi and network:
+            oa = _fetch_openalex_keywords(doi)
+            if oa:
+                add("keywords", "set", oa, "OpenAlex", True,
+                    "OpenAlex keywords for this DOI (fixed vocabulary, matched to title and abstract).",
+                    keywords_source="openalex")
+                filled = True
+        if not filled and book and isbn and network:
+            res = _ol_book_subjects(isbn)
+            if res["subjects"]:
+                vocab = vocab if vocab is not None else _library_vocab()
+                cands = []
+                for s in res["subjects"]:
+                    in_lib = normalise_keywords(s) in vocab
+                    cands.append({"value": s, "ticked": res["level"] == "edition" or in_lib, "in_library": in_lib})
+                add("keywords", "choose", "", f"Open Library ({res['level']})", True,
+                    ("Library catalogue subject headings for this edition." if res["level"] == "edition" else
+                     "Subjects merged from every edition (noisier): only terms already in your library are ticked."),
+                    candidates=cands, keywords_source="openlibrary")
+                filled = True
+            elif res["error"]:
+                add("keywords", "info", note=f"Book subjects not fetched: {res['error']}")
+        if not filled:
+            if book and not isbn:
+                add("isbn", "action", "find_isbn", note="Find the ISBN of the edition you read; book subjects can then be fetched.")
+            elif not doi and stype != "web":
+                add("url_doi", "action", "find_doi", note="No DOI to fetch keywords from. Find a DOI, or type keywords in Edit.")
+            elif not doi:
+                add("keywords", "info", note="Web page: no DOI or catalogue to fetch keywords from. Type your own in Edit.")
+            elif junk.startswith("placeholder"):
+                add("keywords", "set", "", "rule: clear placeholder", True, f"\"{kw}\" is not a keyword.")
+            else:
+                add("keywords", "info", note="No keywords found at OpenAlex or Open Library. Type your own in Edit.")
+
+    # ── DOI / citation fields ──────────────────────────────────────────────
+    if has("citation fields blank") and doi and network:
+        res = lookup_doi(doi)
+        if res.get("_error"):
+            add("url_doi", "info", note=f"CrossRef lookup failed: {res['_error']}")
+        else:
+            for f in ("journal", "volume", "issue", "pages", "publisher", "isbn"):
+                new = str(res.get(f) or "").strip()
+                if new and not str(ref.get(f) or "").strip():
+                    add(f, "set", _decode_entities(new), "CrossRef", True)
+    if has("no DOI", "url_doi") and str(ref.get("doi_none") or "") != "true":
+        add("url_doi", "action", "find_doi", note="Search CrossRef for this work's DOI, or mark that none exists.")
+    for r in has("not a clean URL — suggested:"):
+        m = re.search(r'suggested: (\S+)', r)
+        if m:
+            add("url_doi", "set", m.group(1), "rule: URL cleaned", True)
+    if has("placeholder \"other\""):
+        add("url_doi", "set", "", "rule: clear placeholder", True, "\"other\" is not a DOI or URL.")
+    raw_url = (ref.get("url_doi") or "").strip()
+    if raw_url and not doi and not raw_url.startswith("http") and re.match(r"^[\w.-]+\.[a-z]{2,}(/\S*)?$", raw_url, re.I):
+        add("url_doi", "set", "https://" + raw_url, "rule: add https://", True)
+    if has("web source with no URL"):
+        # v1.8.24 patch (Raj: "type web without urls are a problem"). APA
+        # needs the URL for a web source. No index covers blogs, talks or
+        # institutional pages, so: URLs already in the ref's own text are
+        # offered as a pick, and the panel has search + paste-and-save.
+        _txt = " ".join(str(ref.get(k) or "") for k in ("annotation", "user_notes", "abstract", "argument_connection"))
+        _urls = []
+        for u in re.findall(r"https?://[^\s)\]>\"'<]+", _txt):
+            u = u.rstrip(".,;:")
+            if u not in _urls:
+                _urls.append(u)
+        if _urls:
+            add("url_doi", "pick", "", "your notes", False,
+                "Addresses found in this reference's own notes. Pick the page it cites.", candidates=_urls[:6])
+        add("url_doi", "action", "find_url",
+            note="Web source with no URL. Search for the page, then paste its address here.")
+    if has("site root"):
+        add("url_doi", "info", note="The URL is a site's home page, not the document. Paste the document's address in Edit.")
+
+    # ── Text cleanup ───────────────────────────────────────────────────────
+    for f in ("title", "journal", "publisher", "authors"):
+        v = str(ref.get(f) or "")
+        if re.search(r"&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-f]+);", v, re.I):
+            add(f, "set", _decode_entities(v), "rule: decode &amp;", True)
+    title = (ref.get("title") or "").strip()
+    if has("pasted citation"):
+        m = _PASTED_CITE_RE.match(title)
+        if m and m.group("title"):
+            _t, rest = m.group("title").strip(), (m.group("rest") or "").strip()
+            if not rest and ". " in _t:
+                _head, _tail = _t.rsplit(". ", 1)
+                if re.match(r"^[\w.-]+\.[a-z]{2,}(/\S*)?$", _tail.strip(), re.I):
+                    _t, rest = _head, _tail.strip()
+            add("title", "set", _t, "rule: split pasted citation", False,
+                "Guessed from the pattern Author (Year). Title. Publisher. Check it.")
+            if rest and re.match(r"^[\w.-]+\.[a-z]{2,}(/\S*)?$", rest, re.I) and not raw_url:
+                add("url_doi", "set", "https://" + rest.lstrip("/"), "rule: split pasted citation", False)
+            elif rest and not (ref.get("publisher") or "").strip():
+                add("publisher", "set", rest, "rule: split pasted citation", False)
+
+    # ── Authors ────────────────────────────────────────────────────────────
+    authors = (ref.get("authors") or "").strip()
+    toks = _split_authors(authors)
+    if authors and (authors.rstrip().endswith(";") or any(not t.strip() for t in authors.split(";"))):
+        add("authors", "set", "; ".join(t for t in toks if t.strip()), "rule: drop empty author", True)
+    if any(re.sub(r"[^a-z ]", "", t.lower()).strip() in {"others", "et al", "etal"} for t in toks):
+        add("authors", "set", _drop_non_authors(authors), "rule: remove \"others\"", True)
+    for t in toks:
+        if not t.startswith("{") and "," not in t and _INSTITUTION_WORDS.search(t) and has("looks institutional"):
+            add("authors", "set", "; ".join(("{" + x + "}") if x == t else x for x in toks),
+                "rule: institution in braces", True, "Braces keep an institution from being read as a person.")
+            break
+    probs = [(t, "" if (_INSTITUTION_WORDS.search(t) and "," not in t) else _author_list_problem(t)) for t in toks]
+    if any(p.startswith("several authors in one entry") or p.startswith("\"and\" inside") for _, p in probs):
+        fixed = []
+        for t, p in probs:
+            if p.startswith("\"and\" inside") and not _is_institution_token(t):
+                t = re.sub(r"\s+and\s+", ", ", t, flags=re.IGNORECASE)
+            fixed.extend(_export_author_tokens(t))
+        add("authors", "set", "; ".join(fixed), "rule: split author list", False, "Check the names before applying.")
+    if any(p.startswith("two given-name-first") for _, p in probs):
+        fixed = []
+        for t, p in probs:
+            fixed.extend([_given_first_to_surname(x.strip()) for x in t.split(",")] if p.startswith("two given-name-first") else [t])
+        add("authors", "set", "; ".join(fixed), "rule: Surname, Initials", False, "Check the names before applying.")
+    if any(p.endswith("probably split from the previous name") for _, p in probs):
+        add("authors", "info", note="An author entry is only initials; join it to the name before it in Edit.")
+
+    # ── Annotation (machine text) ─────────────────────────────────────────
+    ann = (ref.get("annotation") or "").strip()
+    _ent = re.compile(r"&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-f]+);", re.I)
+    if "<jats:" in ann or _ent.search(ann):
+        add("annotation", "set", _decode_entities(strip_jats(ann) if "<jats:" in ann else ann), "rule: remove JATS tags / decode &amp;", True,
+            "Same text without the publisher's XML tags and with &amp; written as &.")
+    abs_ = (ref.get("abstract") or "").strip()
+    if "<jats:" in abs_ or _ent.search(abs_):
+        add("abstract", "set", _decode_entities(strip_jats(abs_) if "<jats:" in abs_ else abs_), "rule: remove JATS tags / decode &amp;", True)
+    if ann and "<jats:" not in ann and _PREAMBLE_RE.match(ann):
+        add("annotation", "set", _PREAMBLE_RE.sub("", ann, count=1).strip(), "rule: remove model preamble", False,
+            "Removes the opening line the model wrote to you (\"Okay, here is…\").")
+
+    # ── Other things the audit lists ───────────────────────────────────────
+    for r in has("characters Pandoc/Zettlr cannot read"):
+        m = re.search(r'suggested: "([^"]+)"', r)
+        if m:
+            add("cite_key", "set", m.group(1), "rule: legal cite key", False,
+                "Renaming a key breaks documents that cite the old one. Change it in Zettlr first, then apply.")
+    for r in has("year mismatch"):
+        add("year", "info", note="The cite key and the record disagree on the year. If the record is wrong, change the year in Edit; the key can stay (renaming it breaks documents that cite it). Online-first and print years often differ by one.")
+    if has("thesis has no genre"):
+        add("genre", "pick", "", "rule", False, "Which kind of thesis?", candidates=["Master's thesis", "PhD thesis"])
+    for r in has("possible duplicate of"):
+        add("_library", "info", note=r.replace("review: ", ""))
+    if has("secondary citation with no cited_via"):
+        add("cited_via", "info", note="Secondary citation with no Cited via: set it in Edit, or untick Secondary if you read this source yourself.")
+    for r in has("is not a valid ISBN"):
+        add("isbn", "info", note=r)
+    if book and not isbn and not blank_kw:
+        add("isbn", "action", "find_isbn", note="No ISBN yet: find the edition you read (used for duplicate checks and book subjects).")
+    seen, out = set(), []
+    for p in props:
+        k = (p["field"], p["kind"], p["proposed"]) if p["kind"] in ("action", "info") and p["field"] != "_library" else p["id"]
+        if k not in seen:
+            seen.add(k)
+            out.append(p)
+    return out
+
+
+# ── Holding pen storage ──────────────────────────────────────────────────────
+
+def _pen_path(ref_filename: str):
+    if not ref_filename or "/" in ref_filename or "\\" in ref_filename or ".." in ref_filename or not ref_filename.endswith(".md"):
+        return None
+    p = (PEN_DIR / (ref_filename[:-3] + ".json")).resolve()
+    return p if PEN_DIR.resolve() in p.parents else None
+
+
+def _pen_load(ref_filename: str) -> dict:
+    p = _pen_path(ref_filename)
+    if p and p.exists():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"ref": ref_filename, "proposals": [], "rejected": []}
+
+
+def _pen_save(entry: dict):
+    p = _pen_path(entry.get("ref", ""))
+    if not p:
+        return
+    if not entry.get("proposals") and not entry.get("rejected"):
+        p.unlink(missing_ok=True)
+        return
+    entry["updated_at"] = datetime.now(timezone.utc).isoformat()
+    p.write_text(json.dumps(entry, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _fix_ref(ref: dict, vocab: set = None) -> dict:
+    """Run fixers for one ref and store the result in the pen (writes the pen only)."""
+    entry = _pen_load(ref["_filename"])
+    rejected = {(x.get("field"), x.get("proposed")) for x in entry.get("rejected", [])}
+    props = [p for p in _run_fixers(ref, vocab) if (p["field"], p["proposed"]) not in rejected or p["kind"] in ("action", "info")]
+    entry.update({"ref": ref["_filename"], "proposals": props,
+                  "title": ref.get("title", ""), "authors": ref.get("authors", ""), "year": str(ref.get("year") or "")})
+    _pen_save(entry)
+    return entry
+
+
+def _pending(entry: dict) -> int:
+    return sum(1 for p in entry.get("proposals", []) if p.get("kind") in ("set", "choose", "pick"))
+
+
+@app.route("/api/fix/<ref_filename>", methods=["POST"])
+def fix_ref(ref_filename):
+    """Run the fixers for one ref. Writes proposals to the pen, never the ref."""
+    if not _pen_path(ref_filename):
+        return jsonify({"error": "Invalid filename"}), 400
+    ref = next((r for r in read_all_references() if r.get("_filename") == ref_filename), None)
+    if ref is None:
+        return jsonify({"error": "Reference not found"}), 404
+    return jsonify(_fix_ref(ref))
+
+
+@app.route("/api/pen", methods=["GET"])
+def pen_list():
+    items = []
+    for p in sorted(PEN_DIR.glob("*.json")):
+        try:
+            e = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not (REFERENCES_DIR / e.get("ref", "")).exists():
+            continue
+        if e.get("proposals"):
+            e["pending"] = _pending(e)
+            items.append(e)
+    items.sort(key=lambda e: (-e["pending"], e.get("title", "").lower()))
+    return jsonify({"items": items, "count": sum(e["pending"] for e in items), "refs": len(items)})
+
+
+@app.route("/api/pen/apply", methods=["POST"])
+def pen_apply():
+    """Apply the proposals the researcher ticked. The only write path from Fix.
+
+    Body: {ref, accept: [{id, values?: [..]}]}. Changes are grouped by source
+    and saved through update_reference, so validation and edit history are
+    the same as the edit panel, with "(Fix: <source>)" on each history line.
+    """
+    data = request.json or {}
+    ref_filename = data.get("ref", "")
+    if not _pen_path(ref_filename) or not (REFERENCES_DIR / ref_filename).exists():
+        return jsonify({"error": "Reference not found"}), 404
+    entry = _pen_load(ref_filename)
+    by_id = {p["id"]: p for p in entry.get("proposals", [])}
+    groups, fields_seen, applied = {}, set(), []
+    for a in data.get("accept") or []:
+        p = by_id.get(a.get("id"))
+        if not p or p["kind"] not in ("set", "choose", "pick"):
+            continue
+        if p["field"] in fields_seen:
+            return jsonify({"error": f"two changes to {p['field']} ticked; untick one"}), 409
+        fields_seen.add(p["field"])
+        if p["kind"] == "set":
+            val = p["proposed"]
+        elif p["kind"] == "choose":
+            allowed = {c["value"] for c in p["candidates"]}
+            vals = [v for v in (a.get("values") or []) if v in allowed]
+            if not vals:
+                continue
+            val = ", ".join(vals)
+        else:
+            val = (a.get("values") or [""])[0]
+            if val not in p["candidates"]:
+                continue
+        g = groups.setdefault(p["source"], {"_source": p["source"]})
+        g[p["field"]] = val
+        if p["field"] == "keywords" and p.get("keywords_source"):
+            g["_keywords_source"] = p["keywords_source"]
+        applied.append(p["id"])
+    if not groups:
+        return jsonify({"error": "nothing ticked"}), 400
+    for payload in groups.values():
+        with app.test_request_context(json=payload):
+            resp = update_reference(ref_filename)
+        code = resp[1] if isinstance(resp, tuple) else 200
+        if code != 200:
+            return jsonify({"error": "save failed", "detail": (resp[0] if isinstance(resp, tuple) else resp).get_json()}), code
+    entry["proposals"] = [p for p in entry["proposals"] if p["id"] not in applied]
+    _pen_save(entry)
+    return jsonify({"status": "applied", "applied": applied, "remaining": _pending(entry)})
+
+
+@app.route("/api/pen/reject", methods=["POST"])
+def pen_reject():
+    """Drop proposals; remembered so the same change is not offered again."""
+    data = request.json or {}
+    ref_filename = data.get("ref", "")
+    if not _pen_path(ref_filename):
+        return jsonify({"error": "Invalid filename"}), 400
+    entry = _pen_load(ref_filename)
+    ids = set(data.get("ids") or [])
+    for p in entry.get("proposals", []):
+        if p["id"] in ids and p["kind"] in ("set", "choose", "pick"):
+            entry.setdefault("rejected", []).append({"field": p["field"], "proposed": p["proposed"],
+                                                     "at": datetime.now(timezone.utc).isoformat()})
+    entry["proposals"] = [p for p in entry.get("proposals", []) if p["id"] not in ids]
+    _pen_save(entry)
+    return jsonify({"status": "rejected", "remaining": _pending(entry)})
+
+
+_fix_batch = {"running": False, "done": 0, "total": 0, "errors": [], "started_at": "", "finished_at": ""}
+
+
+def _fix_batch_worker(files: list):
+    import time as _t
+    try:
+        refs = {r["_filename"]: r for r in read_all_references()}
+        vocab = _library_vocab()
+        for f in files:
+            r = refs.get(f)
+            if r is not None:
+                try:
+                    _fix_ref(r, vocab)
+                except Exception as e:
+                    _fix_batch["errors"].append(f"{f}: {e}")
+                _t.sleep(0.15)   # polite to OpenAlex / CrossRef / Open Library
+            _fix_batch["done"] += 1
+    finally:
+        _fix_batch["running"] = False
+        _fix_batch["finished_at"] = datetime.now(timezone.utc).isoformat()
+
+
+@app.route("/api/fix/batch", methods=["POST", "GET"])
+def fix_batch():
+    """POST {files}: run fixers over many refs in the background (pen only).
+    GET: progress."""
+    if request.method == "GET":
+        return jsonify(_fix_batch)
+    if _fix_batch["running"]:
+        return jsonify({"error": "a batch is already running", **_fix_batch}), 409
+    files = [f for f in (request.json or {}).get("files") or [] if _pen_path(f)][:500]
+    if not files:
+        return jsonify({"error": "no refs"}), 400
+    _fix_batch.update({"running": True, "done": 0, "total": len(files), "errors": [],
+                       "started_at": datetime.now(timezone.utc).isoformat(), "finished_at": ""})
+    threading.Thread(target=_fix_batch_worker, args=(files,), name="marginalia-fix", daemon=True).start()
+    return jsonify(_fix_batch)
 
 
 # ─── Trash (v1.8.22) ──────────────────────────────────────────────────────────
@@ -5670,42 +6345,6 @@ def save_delta():
         return jsonify(res)
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
-
-
-def _write_delta_legacy_unused():
-    """Pre-1.8.23 body kept only so the diff stays readable; never called."""
-    import zipfile
-    now       = datetime.now(timezone.utc)
-    ts        = now.strftime("%Y%m%d-%H%M")
-    zipname   = f"marginalia-delta-{ts}.zip"
-    zippath   = BACKUP_DIR / zipname
-    since_ts  = None
-    try:
-        since_dt = datetime.fromisoformat(since_ts.replace("Z", "+00:00")) if since_ts else None
-        changed  = []
-        for folder in _backup_folders():
-            if folder.exists():
-                for f in folder.rglob("*"):
-                    if f.is_file():
-                        if since_dt is None or datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc) > since_dt:
-                            changed.append(f)
-
-        if not changed:
-            return jsonify({"ok": True, "message": "No changes since last save", "files": 0})
-
-        with zipfile.ZipFile(zippath, "w", zipfile.ZIP_DEFLATED) as zf:
-            for f in changed:
-                zf.write(f, f.relative_to(CANONICAL_DIR))
-
-        return jsonify({
-            "ok":      True,
-            "message": f"Delta saved: {zipname} ({len(changed)} files)",
-            "files":   len(changed),
-            "path":    str(zippath),
-            "saved_at": now.isoformat(),
-        })
-    except Exception as e:
-        return jsonify({"ok": False, "message": f"Delta failed: {e}"}), 500
 
 
 @app.route("/assets/<path:filename>")
