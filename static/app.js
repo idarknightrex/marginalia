@@ -1772,6 +1772,7 @@ function openEditModal(ref, runAnnotate) {
   document.getElementById('edit-pages').value              = ref.pages || '';
   document.getElementById('edit-publisher').value          = ref.publisher || '';
   document.getElementById('edit-keywords').value           = ref.keywords || '';
+  setKeywordsHint(ref.source_type);
   setSelectSafe('edit-status',  ref.verification_status, 'surfaced');
   setSelectSafe('edit-holding', ref.physical_holding,    'none');
   document.getElementById('edit-genre').value              = ref.genre || '';
@@ -5997,6 +5998,25 @@ async function openTrash() {
   document.body.appendChild(overlay);
 }
 
+// ── v1.8.23.x: blank keywords say how to fill them ───────────────────────────
+// The grey placeholder is the instructions: what fills this field for this ref.
+function setKeywordsHint(sourceType) {
+  const kw = document.getElementById('edit-keywords');
+  const doiEl = document.getElementById('edit-doi');
+  if (!kw || !doiEl) return;
+  const type = sourceType || (document.getElementById('edit-type') || {}).value || '';
+  const hasDoi = /10\.\d{4,9}\//.test(doiEl.value || '');
+  const book = type === 'book' || type === 'chapter';
+  kw.placeholder = hasDoi
+    ? 'Empty — click 🔄 Re-fetch from DOI above to fill from OpenAlex, or type your own (comma separated)'
+    : book
+      ? 'Empty — no DOI to fetch from. Type keywords, comma separated (book subject lookup by ISBN is coming)'
+      : 'Empty — no DOI to fetch from. Type keywords (comma separated), or set a DOI first with Find DOI';
+  if (!doiEl._kwHint) { doiEl._kwHint = true; doiEl.addEventListener('input', () => setKeywordsHint()); }
+  const typeEl = document.getElementById('edit-type');
+  if (typeEl && !typeEl._kwHint) { typeEl._kwHint = true; typeEl.addEventListener('change', () => setKeywordsHint()); }
+}
+
 // ── v1.8.23: attach an original to a note ────────────────────────────────────
 function attachNoteOriginal(filename, btn) {
   const inp = document.createElement('input');
@@ -6046,9 +6066,11 @@ setTimeout(refreshBackupStatus, 3000);
 // Follows cited_via to the first ref actually read; that ref's key is the one
 // cited (secondary refs are not in the export, so their own keys would fail).
 function apaAsCitedIn(ref) {
-  const byKey = k => (allRefs || []).find(r => (r.export_key || '') === k || (r.cite_key || '') === k);
-  let via = byKey(ref.cited_via || ''), guard = 0;
-  while (via && String(via.secondary_citation || '').toLowerCase() === 'true' && guard++ < 20) via = byKey(via.cited_via || '');
+  // v1.8.23.x: an empty cited_via must match nothing (it used to match the
+  // first ref with no stored cite_key, e.g. "@A._2026_natural-intelligence-").
+  const byKey = k => k ? (allRefs || []).find(r => (r.export_key || '') === k || (r.cite_key || '') === k) : null;
+  let via = byKey(String(ref.cited_via || '').trim()), guard = 0;
+  while (via && String(via.secondary_citation || '').toLowerCase() === 'true' && guard++ < 20) via = byKey(String(via.cited_via || '').trim());
   if (!via || !via.export_key) return null;
   const toks = (ref.authors || '').split(';').map(t => t.trim()).filter(Boolean);
   const sur = t => t.startsWith('{') ? t.replace(/[{}]/g, '') : (t.includes(',') ? t.split(',')[0].trim() : t.split(/\s+/).pop());

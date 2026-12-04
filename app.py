@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.23.1204-2134
+Marginalia — app.py  v1.8.23.1204-2148
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,17 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.23.1204-2148 patch:
+  - Blank keywords field says how to fill it (grey placeholder by DOI and
+    type: Re-fetch from DOI / type your own / Find DOI first); Add Reference
+    keywords placeholder explains the OpenAlex fetch on save; Re-fetch
+    tooltip now names OpenAlex keywords (Raj: no UI hidden in layers)
+
+v1.8.23.1204-2146 patch:
+  - Ref card: a secondary ref with empty cited_via no longer copies an
+    "as cited in" pointing at an unrelated ref (empty key matched the
+    first ref with no stored cite_key)
 
 v1.8.23.1204-2134 patch:
   - Re-fetch from DOI also asks OpenAlex for keywords when keywords are
@@ -182,7 +193,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.23.1204-2134"
+APP_VERSION = "1.8.23.1204-2148"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.

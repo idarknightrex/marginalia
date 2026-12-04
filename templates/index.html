@@ -874,7 +874,7 @@
       </div>
       <div><div class="field-label">Status</div><input class="field-input" id="ref-status" value="surfaced" readonly style="opacity:.7"></div>
     </div>
-    <div><div class="field-label">Themes — comma separated</div><input class="field-input" id="ref-themes" placeholder="embodied-learning, anxiety"></div>
+    <div><div class="field-label">Themes — comma separated</div><input class="field-input" id="ref-themes" placeholder="comma separated — or leave empty: with a DOI, keywords are fetched from OpenAlex on save"></div>
     <div><div class="field-label">Annotation</div><textarea class="field-textarea" id="ref-annotation" placeholder="What does this source argue?"></textarea></div>
     <div><div class="field-label">Argument Connection</div><textarea class="field-textarea" id="ref-argument" placeholder="project-slug | how this source supports or challenges your argument&#10;writing-slug | specific relevance to this piece&#10;(slug must match a project or writing element)"></textarea></div>
   </div>
@@ -933,7 +933,7 @@
       <div style="flex:2"><label>Publisher</label><input id="edit-publisher" type="text"></div>
     </div>
     <div class="edit-field">
-      <button class="btn-secondary" id="edit-doi-refetch-btn" style="font-size:10px" onclick="doiRefetch(editingFilename)" data-tooltip="Re-query CrossRef to fill missing citation fields (journal, volume, issue, pages, publisher) and correct year">&#x1F504; Re-fetch from DOI</button>
+      <button class="btn-secondary" id="edit-doi-refetch-btn" style="font-size:10px" onclick="doiRefetch(editingFilename)" data-tooltip="Fills blank fields from the DOI: citation fields (journal, volume, issue, pages, publisher, year) from CrossRef, and keywords from OpenAlex when the keywords field is empty. Never changes a filled field unless Override existing is ticked.">&#x1F504; Re-fetch from DOI</button>
       <label style="font-size:10px;color:var(--muted);margin-left:8px;cursor:pointer"><input type="checkbox" id="edit-doi-refetch-force" style="margin-right:4px">Override existing</label>
       <span id="edit-doi-refetch-status" style="font-size:10px;color:var(--muted);margin-left:8px"></span>
     </div>
