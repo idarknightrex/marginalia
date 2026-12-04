@@ -1021,6 +1021,7 @@ function renderRefs() {
       badgeGroup.appendChild(secEl);
     }
     // Audit badge
+    let cardAuditReasons = null;
     const aw = (ref.audit_worst || '').trim();
     if (aw && aw !== 'clean') {
       const AUDIT_COLORS = { critical: '#c0392b', warning: '#c9a832', noise: '#888' };
@@ -1035,8 +1036,18 @@ function renderRefs() {
         : 'Audit: ' + aw;
       awEl.onclick = (e) => { e.stopPropagation(); setAuditFilter(document.getElementById('audit-filter-' + aw)); };
       badgeGroup.appendChild(awEl);
+      // v1.8.22 patch: reasons shown on the card, not only in a hover tooltip
+      // (no hover on a tablet). Critical and warning only; info stays quiet.
+      const shown = awIssues.filter(i => i.severity === 'critical' || i.severity === 'warning');
+      if (shown.length) {
+        cardAuditReasons = document.createElement('div');
+        cardAuditReasons.style.cssText = 'font-family:monospace;font-size:9px;color:' + (AUDIT_COLORS[aw] || '#888') + ';margin-top:4px;line-height:1.5';
+        const short = r => r.replace(/^review: /, '').split(' — ')[0];
+        cardAuditReasons.textContent = '◆ ' + shown.slice(0, 3).map(i => short(i.reason)).join(' · ') + (shown.length > 3 ? ' · +' + (shown.length - 3) + ' more (hover the badge)' : '');
+      }
     }
     topRow.appendChild(left);
+    if (cardAuditReasons) left.appendChild(cardAuditReasons);
     topRow.appendChild(badgeGroup);
     card.appendChild(topRow);
 
@@ -1763,6 +1774,9 @@ function openEditModal(ref, runAnnotate) {
   document.getElementById('edit-accessed').value           = /^\d{4}-\d{2}-\d{2}$/.test(_acc) ? _acc : '';
   document.getElementById('edit-accessed').title           = _acc ? 'Stored: ' + _acc : '';
   document.getElementById('edit-secondary').checked        = String(ref.secondary_citation || '').toLowerCase() === 'true';
+  document.getElementById('edit-doi-none').checked         = String(ref.doi_none || '').toLowerCase() === 'true';
+  document.getElementById('edit-find-doi-results').style.display = 'none';
+  document.getElementById('edit-find-doi-status').textContent = '';
   document.getElementById('edit-cited-via').value          = ref.cited_via || '';
   updateTypeFields('edit');
   fillCiteKeySuggestions();
@@ -1825,6 +1839,7 @@ async function saveEdit() {
     genre:              document.getElementById('edit-genre').value.trim(),
     accessed:           document.getElementById('edit-accessed').value.trim() || (/^\d{4}-\d{2}-\d{2}$/.test(editingAccessed) ? '' : editingAccessed),
     secondary_citation: document.getElementById('edit-secondary').checked ? 'true' : '',
+    doi_none:           document.getElementById('edit-doi-none').checked ? 'true' : '',
     cited_via:          document.getElementById('edit-cited-via').value.trim(),
   };
   // Belt and braces for the type-wipe bug: never send an empty type.
@@ -1994,6 +2009,57 @@ async function selectEnrichCandidate(idx, filename) {
   }
 }
 
+
+// ── Find DOI (v1.8.22 patch) ─────────────────────────────────────────────────
+// CrossRef bibliographic search; the researcher picks the match. "Use this
+// DOI" saves only the DOI through the normal edit route (normalised, logged
+// in history), then runs Re-fetch from DOI, which fills blank fields only.
+async function findDoi(filename) {
+  if (!filename) return;
+  const box = document.getElementById('edit-find-doi-results');
+  const status = document.getElementById('edit-find-doi-status');
+  status.style.color = 'var(--muted)'; status.textContent = 'Searching CrossRef…';
+  box.style.display = 'none'; box.innerHTML = '';
+  let data;
+  try {
+    data = await (await fetch('/api/references/' + encodeURIComponent(filename) + '/doi/search', {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({}) })).json();
+  } catch (e) { status.textContent = 'Error: ' + e.message; return; }
+  if (data.error) { status.style.color = '#c94242'; status.textContent = data.error; return; }
+  const c = data.candidates || [];
+  status.textContent = c.length ? 'Pick the work this reference is — or none.' : 'No CrossRef match. If none exists, tick "No DOI exists".';
+  if (!c.length) return;
+  const q = document.createElement('div');
+  q.style.cssText = 'font-family:monospace;font-size:9px;color:var(--muted);margin-bottom:6px';
+  q.textContent = 'Searched: ' + (data.query_used || '');
+  box.appendChild(q);
+  c.forEach(cand => {
+    const row = document.createElement('div');
+    row.style.cssText = 'padding:6px 0;border-bottom:1px solid var(--border);font-size:11px';
+    const t = document.createElement('div'); t.style.fontWeight = 'bold'; t.textContent = cand.title || '(no title)';
+    const m = document.createElement('div'); m.style.cssText = 'color:var(--muted);font-size:10px';
+    m.textContent = [cand.authors, cand.year, cand.container, cand.type].filter(Boolean).join(' · ');
+    const d = document.createElement('div'); d.style.cssText = 'font-family:monospace;font-size:10px;margin:2px 0';
+    d.textContent = cand.doi + '  (score ' + cand.score + ')' + (cand.in_library ? '  — already used by ' + cand.in_library : '');
+    const b = document.createElement('button');
+    b.className = 'btn-primary'; b.style.cssText = 'font-size:10px;padding:2px 8px'; b.textContent = 'Use this DOI';
+    b.onclick = async () => {
+      if (cand.in_library && !confirm('This DOI is already on ' + cand.in_library + '. Use it here too?')) return;
+      b.disabled = true; b.textContent = 'Saving…';
+      const r = await (await fetch('/api/references/' + encodeURIComponent(filename), {
+        method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ url_doi: cand.doi, doi_none: '' }) })).json();
+      if (r.error) { alert(r.error); b.disabled = false; b.textContent = 'Use this DOI'; return; }
+      document.getElementById('edit-doi').value = cand.doi;
+      document.getElementById('edit-doi-none').checked = false;
+      box.style.display = 'none';
+      status.style.color = 'var(--verified)'; status.textContent = '✓ DOI saved. Filling blank fields from CrossRef…';
+      await doiRefetch(filename);
+    };
+    row.appendChild(t); row.appendChild(m); row.appendChild(d); row.appendChild(b);
+    box.appendChild(row);
+  });
+  box.style.display = '';
+}
 
 // ── DOI re-fetch — backfill citation fields from CrossRef ────────────────────
 async function doiRefetch(filename) {

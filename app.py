@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.22.1204-2035
+Marginalia — app.py  v1.8.22.1204-2040
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,12 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.22.1204-2040 patch:
+  - Audit reasons shown on the ref card (not only in a hover tooltip)
+  - Find DOI: CrossRef bibliographic search, researcher picks, DOI saved
+    through the edit route then Re-fetch fills blank fields
+  - doi_none: "No DOI exists for this work" stops the no-DOI warning
 
 v1.8.22.1204-2035 patch:
   - File-name cite keys (no stored key) no longer flagged or highlighted;
@@ -153,7 +159,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.22.1204-2035"
+APP_VERSION = "1.8.22.1204-2040"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -1830,7 +1836,10 @@ def _audit_ref(ref: dict) -> list:
     scholarly = {"journal", "journal article", "chapter", "thesis", "report"}
 
     # No DOI (scholarly types only; web refs, trade books etc. are exempt)
-    if stype in scholarly and not doi_bare:
+    # doi_none: the researcher confirmed no DOI exists (old article, thesis,
+    # report). The warning stops; the confirmation shows in the edit panel.
+    doi_none = str(ref.get("doi_none") or "").strip().lower() == "true"
+    if stype in scholarly and not doi_bare and not doi_none:
         flag("url_doi", "warning", "no DOI")
 
     # Enrichment failed. 1.8.20 leaves no marker when a CrossRef lookup
@@ -2813,7 +2822,7 @@ def update_reference(ref_filename):
     tracked = ["title","authors","year","source_type","url_doi","cite_key",
                "journal","volume","issue","pages","publisher",
                "physical_holding","holding_location","verification_status","reading_status","needs_review","keywords",
-               "genre","secondary_citation","cited_via","accessed"]
+               "genre","secondary_citation","cited_via","accessed","doi_none"]
     for field in tracked:
         if field in data:
             val = str(data[field]).strip() if data[field] is not None else ""
@@ -2845,7 +2854,7 @@ def update_reference(ref_filename):
                 # unchanged stored value is left exactly as it was.
                 _d = _norm_doi(val)
                 val = _d or ((_clean_url(val) or val) if val.startswith("http") else val)
-            if field == "secondary_citation":
+            if field in ("secondary_citation", "doi_none"):
                 val = "true" if val.lower() in ("true", "1", "yes") else ""
             if field == "accessed" and val:
                 val = _norm_date(val) or val
@@ -4451,6 +4460,67 @@ def academic_leads():
 
     result = fetch_crossref_leads(doi=doi, existing_dois=existing_dois)
     return jsonify(result)
+
+
+@app.route("/api/references/<ref_filename>/doi/search", methods=["POST"])
+def doi_search(ref_filename):
+    """Find DOI candidates for a ref on CrossRef. Writes nothing (v1.8.22 patch).
+
+    Uses CrossRef's bibliographic query (title + first author + year). The
+    researcher picks a candidate; the client then saves it through the normal
+    edit route (DOI normalised, history logged) and runs Re-fetch from DOI.
+    Same human gate as Enrich from Index: a top hit can be the wrong work.
+
+    Body: query  str  optional override.
+    """
+    if "/" in ref_filename or "\\" in ref_filename or ".." in ref_filename:
+        return jsonify({"error": "Invalid filename"}), 400
+    filepath = (REFERENCES_DIR / ref_filename).resolve()
+    if REFERENCES_DIR.resolve() not in filepath.parents or not filepath.exists():
+        return jsonify({"error": "Reference not found"}), 404
+    ref = next((r for r in read_all_references() if r.get("_filename") == ref_filename), None)
+    if ref is None:
+        return jsonify({"error": "Reference not found"}), 404
+    data = request.json or {}
+    query = (data.get("query") or "").strip()
+    if not query:
+        query = " ".join(x for x in (_decode_entities(ref.get("title", "")), _first_surname(ref.get("authors", "")),
+                                    str(ref.get("year") or "")) if x)
+    import urllib.request as _ur, urllib.parse as _up
+    params = {"query.bibliographic": query[:300], "rows": "6", "mailto": "research@marginalia.local",
+              "select": "DOI,title,author,issued,container-title,type,score,publisher"}
+    try:
+        req = _ur.Request("https://api.crossref.org/works?" + _up.urlencode(params),
+                          headers={"User-Agent": f"Marginalia/{APP_VERSION} (mailto:research@marginalia.local)"})
+        with _ur.urlopen(req, timeout=12) as r:
+            items = json.loads(r.read()).get("message", {}).get("items", [])
+    except Exception as e:
+        return jsonify({"error": f"CrossRef search failed: {e}", "query_used": query}), 502
+    lib_dois = {_norm_doi(r.get("url_doi") or ""): r.get("_filename") for r in read_all_references()}
+    lib_dois.pop("", None)
+    cands = []
+    for it in items:
+        doi = _norm_doi(it.get("DOI", ""))
+        if not doi:
+            continue
+        yr = ""
+        try:
+            yr = str(it.get("issued", {}).get("date-parts", [[None]])[0][0] or "")
+        except Exception:
+            pass
+        auths = "; ".join(f"{a.get('family','')}, {a.get('given','')}".strip(", ")
+                          for a in (it.get("author") or [])[:4])
+        cands.append({
+            "doi": doi,
+            "title": _decode_entities((it.get("title") or [""])[0]),
+            "authors": auths + ("; …" if len(it.get("author") or []) > 4 else ""),
+            "year": yr,
+            "container": _decode_entities((it.get("container-title") or [""])[0]),
+            "type": it.get("type", ""),
+            "score": round(float(it.get("score") or 0), 1),
+            "in_library": lib_dois.get(doi, "") if lib_dois.get(doi) != ref_filename else "",
+        })
+    return jsonify({"query_used": query, "candidates": cands})
 
 
 @app.route("/api/references/<ref_filename>/enrich/search", methods=["POST"])

@@ -905,7 +905,14 @@
     </div>
     <div class="edit-field" id="edit-accessed-row" style="display:none"><label>Accessed <span style="font-weight:normal;color:var(--muted);font-size:10px">— date you viewed the page; exported as urldate / accessed for styles that print it</span></label><input id="edit-accessed" type="date"></div>
     <div class="edit-field" id="edit-genre-row" style="display:none"><label>Genre</label><input id="edit-genre" type="text" list="genre-suggestions" placeholder="Master's thesis, PhD thesis, Technical report…"></div>
-    <div class="edit-field"><label>DOI / URL</label><input id="edit-doi" type="text"></div>
+    <div class="edit-field"><label>DOI / URL</label><input id="edit-doi" type="text">
+      <div style="display:flex;gap:8px;align-items:center;margin-top:4px;flex-wrap:wrap">
+        <button type="button" class="btn-secondary" id="edit-find-doi-btn" style="font-size:10px" onclick="findDoi(editingFilename)" data-tooltip="Search CrossRef by title, author and year; you pick the match">🔎 Find DOI</button>
+        <label style="font-size:10px;color:var(--muted);cursor:pointer"><input type="checkbox" id="edit-doi-none" style="margin-right:4px">No DOI exists for this work (stops the "no DOI" warning)</label>
+        <span id="edit-find-doi-status" style="font-size:10px;color:var(--muted)"></span>
+      </div>
+      <div id="edit-find-doi-results" style="display:none;margin-top:6px;border:1px solid var(--border);border-radius:4px;padding:8px;background:var(--bg);max-height:260px;overflow-y:auto"></div>
+    </div>
     <div class="edit-field" style="display:flex;gap:12px;align-items:flex-end">
       <div style="flex:1"><label style="cursor:pointer"><input type="checkbox" id="edit-secondary" style="margin-right:4px">Secondary citation (not read directly)</label></div>
       <div style="flex:1"><label>Cited via <span style="font-weight:normal;color:var(--muted);font-size:10px">— cite key of the source you read</span></label><input id="edit-cited-via" type="text" list="cite-key-suggestions"></div>
