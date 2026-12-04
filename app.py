@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.23.1204-2122
+Marginalia — app.py  v1.8.23.1204-2134
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,11 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.23.1204-2134 patch:
+  - Re-fetch from DOI also asks OpenAlex for keywords when keywords are
+    blank (CrossRef subject is journal-level, usually empty); tagged
+    openalex, logged in edit history; only on the researcher's click
 
 v1.8.23 changes:
   - Backups run on the server: delta zip every 30 min of files changed since
@@ -177,7 +182,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.23.1204-2122"
+APP_VERSION = "1.8.23.1204-2134"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -4817,6 +4822,21 @@ def enrich_doi_refetch(ref_filename):
                     meta["keywords_source"] = "crossref"
                     if "keywords_source" not in meta_keys:
                         meta_keys.append("keywords_source")
+
+    # v1.8.23.x: CrossRef `subject` is journal-level and usually empty, so
+    # refs created before the v1.8.21 OpenAlex fallback never got keywords.
+    # Blank keywords only (junk lists are left for the Fix review); runs
+    # only on the researcher's Re-fetch click. Source tier, tagged.
+    if not meta.get("keywords", "").strip():
+        _oa = normalise_keywords(_fetch_openalex_keywords(doi) or "")
+        if _oa:
+            history_entries.append(f"keywords: \"\" → {_fm_value(_oa)} (OpenAlex re-fetch)")
+            meta["keywords"] = _oa
+            meta["keywords_source"] = "openalex"
+            for _k in ("keywords", "keywords_source"):
+                if _k not in meta_keys:
+                    meta_keys.append(_k)
+            updated_fields.append("keywords")
 
     # Fix url_doi if it was blank or mangled
     if result.get("url_doi") and (force or not meta.get("url_doi", "").strip()):
