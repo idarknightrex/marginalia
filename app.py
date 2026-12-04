@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.21.1204-1633
+Marginalia — app.py  v1.8.22.1204-1712
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,25 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.22 changes:
+  - Audit: unsplit author lists, junk keywords, "others" tokens, HTML
+    entities, web refs with no URL, cite key rules (illegal characters,
+    placeholders, missing year, no stored key, duplicate keys = critical)
+  - Dupe detection returns duplicate vs review: volume guard (Truth vols),
+    DOI match needs agreeing titles, same-URL tier, years-one-apart and
+    same-title-different-author as review
+  - Cite keys: new keys Pandoc-legal and unique; existing keys never changed
+    by the app; ref card shows the exported key (click to copy); clearing
+    the key in the edit panel regenerates it
+  - Web refs: accessed field, @online with url + urldate, CSL accessed,
+    biblatex date fallback for year
+  - Entities decoded on export and on create; "others" dropped on create;
+    exporters expand PubMed comma lists (output only)
+  - Trash: deleting a ref or note moves it to canonical/trash; restore;
+    explicit delete forever / empty
+  - Security audit: slug renames can no longer overwrite another file;
+    model output, session text and index results escaped before rendering
 
 v1.8.21.1204-1633 patch (from the first live audit):
   - "other" placeholder in DOI/URL flagged as placeholder, not as a bad URL
@@ -120,8 +139,17 @@ NOTES_DIR = APP_ROOT / "canonical" / "notes"
 HISTORY_DIR = CANONICAL_DIR / "history"
 HISTORY_DIR.mkdir(parents=True, exist_ok=True)
 
+# Trash (v1.8.22). Deleting a reference or a note moves it here instead of
+# unlinking it; restore moves it back; only an explicit "empty" removes it
+# for good. Outside REFERENCES_DIR / NOTES_DIR, so nothing in the trash is
+# read as live data. Name: <UTC timestamp>__<original filename>.
+TRASH_DIR = CANONICAL_DIR / "trash"
+_TRASH_KINDS = {"references": None, "notes": None}   # filled after NOTES_DIR is known
+for _k in _TRASH_KINDS:
+    (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
+
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.21.1204-1633"
+APP_VERSION = "1.8.22.1204-1712"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -206,6 +234,13 @@ def write_canonical_reference(data: dict) -> Path:
     """
     ref_id = data.get("id") or str(uuid.uuid4())
     data["id"] = ref_id
+    # v1.8.22: clean incoming text and fill year from a biblatex date BEFORE
+    # the file name and cite key are built from them.
+    for _f in ("title", "journal", "publisher", "authors"):
+        if data.get(_f):
+            data[_f] = _decode_entities(str(data[_f]))
+    if not str(data.get("year") or "").strip() and str(data.get("date") or "").strip()[:4].isdigit():
+        data["year"] = str(data["date"]).strip()[:4]
     _first_tok = (_split_authors(data.get("authors", "") or "") or ["Unknown"])[0]
     if _is_institution_token(_first_tok):
         # Institution as author: use the whole name (braces dropped), no comma split.
@@ -270,8 +305,16 @@ def write_canonical_reference(data: dict) -> Path:
             keywords = normalise_keywords(_oa)
             keywords_source = "openalex" if keywords else ""
 
+    # biblatex "date" fallback when year is missing (v1.8.22, block A).
+    if not str(data.get("year") or "").strip() and str(data.get("date") or "").strip()[:4].isdigit():
+        data["year"] = str(data["date"]).strip()[:4]
+
+    # v1.8.22 (block E): new data arrives clean — entities decoded, "others" dropped.
+    for _f in ("title", "journal", "publisher", "authors"):
+        if data.get(_f):
+            data[_f] = _decode_entities(str(data[_f]))
     # Institutional authors: collapse {{Name}} to {Name}.
-    data["authors"] = _normalise_author_tokens(data.get("authors", "") or "")
+    data["authors"] = _drop_non_authors(_normalise_author_tokens(data.get("authors", "") or ""))
     data["url_doi"] = _url_doi
     data["keywords"] = keywords
 
@@ -283,7 +326,8 @@ def write_canonical_reference(data: dict) -> Path:
                    ("keywords_proposed_source", keywords_proposed_source),
                    ("genre", str(data.get("genre") or "").strip()),
                    ("secondary_citation", "true" if str(data.get("secondary_citation") or "").strip().lower() in ("true", "1", "yes") else ""),
-                   ("cited_via", str(data.get("cited_via") or "").strip())):
+                   ("cited_via", str(data.get("cited_via") or "").strip()),
+                   ("accessed", _norm_date(str(data.get("accessed") or data.get("urldate") or "")))):
         if _v:
             _extra_fm += f"{_k}: {_v}\n"
 
@@ -297,14 +341,15 @@ def write_canonical_reference(data: dict) -> Path:
     # Cite key: use provided or auto-generate from author+year.
     # Always ASCII-normalise (strip LaTeX escapes then NFKD fold) so cite keys
     # are safe for BibTeX, Zettlr, Pandoc and filesystem paths.
+    # v1.8.22: every NEW key is Pandoc-legal and unique in the library.
+    # An imported key (BibTeX entry ID) is kept but made legal; a collision
+    # gets an a/b/c suffix instead of silently sharing a key.
+    _existing_keys = _existing_cite_keys()
     _cite_key = (data.get("cite_key") or "").strip()
     if _cite_key:
-        _cite_key = _ascii_slug(_strip_latex(_cite_key))
+        _cite_key = _unique_key(_legal_cite_key(_cite_key) or "unknown", _existing_keys)
     else:
-        _ck_author = first_author_ascii[:12] if first_author_ascii else "unknown"
-        _ck_year   = str(year)
-        _ck_title  = "".join(w[:3] for w in _strip_latex(data.get("title","")).lower().split()[:2] if w.isalpha())
-        _cite_key  = f"{_ck_author}{_ck_year}{_ck_title}"
+        _cite_key = _generate_cite_key(data.get("authors", ""), data.get("year", ""), data.get("title", ""), _existing_keys)
 
     # CrossRef-enriched bibliographic fields (may be blank for new refs)
     _journal   = str(data.get("journal")   or "").strip()
@@ -360,7 +405,7 @@ updated_at: {datetime.now(timezone.utc).isoformat()}
     if filepath.exists():
         # Append a short uuid fragment to avoid silent overwrite
         dedup_suffix = str(uuid.uuid4())[:6]
-        filename     = f"{first_author}_{year}_{title_slug}_{dedup_suffix}.md"
+        filename     = f"{first_author_ascii}_{year}_{title_slug}_{dedup_suffix}.md"
         filepath     = REFERENCES_DIR / filename
         import logging
         logging.warning(f"Duplicate reference detected — saving as {filename}")
@@ -539,6 +584,87 @@ def _first_surname(authors: str) -> str:
     return re.sub(r"[^a-z0-9 \-]", "", name).strip()
 
 
+_INITIALS_FIRST_RE = re.compile(r"^(?:[A-Z]\.\s*){1,3}[A-Za-zÀ-ÿ'\-]{2,}$")   # "R. Kelty", "B. A. Bunten"
+_ONLY_INITIALS_RE  = re.compile(r"^(?:[A-Z]\.?\s*){1,3}$")                     # "T." left over from a bad split
+_HTML_ENTITY_RE    = re.compile(r"&(?:amp|lt|gt|quot|apos|nbsp|#\d+|#x[0-9a-fA-F]+);")
+
+
+def _keywords_junk(kw: str) -> str:
+    """Return a reason if a keywords value is junk rather than keywords, else "".
+
+    v1.8.22: Python-list text (['a''b']), [] , "none", a pasted sentence, or
+    ";"-separated lists. Junk counts as no keywords for the audit and the
+    "no keywords" chip; nothing is rewritten.
+    """
+    k = (kw or "").strip()
+    if not k:
+        return ""
+    if k.lower() in {"none", "[]", "n/a", "null", "-"}:
+        return f"placeholder \"{k}\" instead of keywords"
+    if "[" in k or "]" in k or "''" in k:
+        return "keywords stored as list text (brackets/quotes), export prints them literally"
+    if ";" in k and "," not in k:
+        return "keywords separated by ; — export reads them as one keyword; use commas"
+    if any(len(part.strip()) > 60 for part in k.split(",")):
+        return "a keyword longer than 60 characters (pasted sentence?)"
+    return ""
+
+
+def _author_list_problem(tok: str) -> str:
+    """Reason if one author token holds several names (or a fragment), else "".
+
+    v1.8.22 (block D, pulled forward after the Dec 4 live audit): Henning G
+    and Zhang J (PubMed comma lists), Murray et al., R. Kelty / S. Clark
+    (given-first pairs), Hart; T. (split the wrong way).
+    """
+    t = tok.strip()
+    if not t or _is_institution_token(t):
+        return ""
+    if t.count(",") >= 2:
+        parts = [x.strip() for x in t.split(",") if x.strip()]
+        if all(_SURNAME_INITIALS_RE.match(x) for x in parts[:3]):
+            sugg = "; ".join(f"{m.group(1)}, {'. '.join(m.group(2))}." for m in
+                             (_SURNAME_INITIALS_RE.match(x) for x in parts[:3]))
+            return f"several authors in one entry (comma list) — write as \"{sugg}; …\""
+        return "several authors in one entry (comma list) — separate authors with ;"
+    if re.search(r"\s+and\s+", t, re.IGNORECASE):
+        return "\"and\" inside one author entry — separate authors with ;"
+    if t.count(",") == 1:
+        left, right = (x.strip() for x in t.split(","))
+        if _INITIALS_FIRST_RE.match(left) and _INITIALS_FIRST_RE.match(right):
+            return "two given-name-first authors in one entry — write as \"Surname, I.; Surname, I.\""
+    if _ONLY_INITIALS_RE.match(t):
+        return f"\"{t}\" is only initials — probably split from the previous name"
+    return ""
+
+
+def _export_author_tokens(authors: str) -> list:
+    """Author tokens for export (output only; canonical untouched).
+
+    Expands a PubMed comma list stored as one entry ("Henning G, de Oliveira
+    RR, ...") into separate "Surname, I." tokens, and turns a lone
+    "Surname Initials" token into "Surname, I." so both exporters read it
+    as a person with that surname.
+    """
+    out = []
+    for t in _split_authors(authors or ""):
+        if _is_institution_token(t):
+            out.append(t)
+            continue
+        parts = [x.strip() for x in t.split(",") if x.strip()]
+        if len(parts) >= 2 and all(_SURNAME_INITIALS_RE.match(x) for x in parts):
+            for x in parts:
+                m = _SURNAME_INITIALS_RE.match(x)
+                out.append(f"{m.group(1)}, {'. '.join(m.group(2))}.")
+            continue
+        if "," not in t and _SURNAME_INITIALS_RE.match(t):
+            m = _SURNAME_INITIALS_RE.match(t)
+            out.append(f"{m.group(1)}, {'. '.join(m.group(2))}.")
+            continue
+        out.append(t)
+    return out
+
+
 _INSTITUTION_WORDS = re.compile(
     r"\b(university|universit[eéà]|institute|institut|association|society|council|"
     r"ministry|government|department|commission|centre|center|foundation|board|"
@@ -627,6 +753,114 @@ def _save_history_sidecar(ref_filename: str, field: str, old_text: str, new_text
         encoding="utf-8",
     )
     return str(path.relative_to(CANONICAL_DIR))
+
+
+# ─── Cite keys (v1.8.22) ──────────────────────────────────────────────────────
+# Pandoc/Zettlr key charset: first char [A-Za-z0-9_], rest [A-Za-z0-9_:.#$%&+?<>~/-].
+# An apostrophe ends the key in Pandoc (Dall'Alba_2009_... breaks), so it is
+# not allowed. EXISTING keys are never rewritten by the app (external
+# dependency rule: Zettlr documents may cite them); the audit suggests a
+# legal form and the researcher changes it in the edit panel.
+_KEY_BAD_CHARS = re.compile(r"[^A-Za-z0-9_:.#$%&+?<>~/\-]")
+_KEY_PLACEHOLDERS = re.compile(r"(None|Unknown|unknown|AuthorTBC|TBC|0000)")
+
+
+def _norm_date(raw: str) -> str:
+    """Return YYYY-MM-DD (or YYYY-MM / YYYY) from common date strings, else ""."""
+    t = (raw or "").strip()
+    m = re.match(r"^(\d{4})(?:[-/.](\d{1,2})(?:[-/.](\d{1,2}))?)?", t)
+    if not m:
+        return ""
+    y, mo, d = m.group(1), m.group(2), m.group(3)
+    out = y
+    if mo:
+        out += f"-{int(mo):02d}"
+        if d:
+            out += f"-{int(d):02d}"
+    return out
+
+
+def _decode_entities(v):
+    """Decode HTML entities (&amp; → &) in a string; other types pass through."""
+    import html as _html
+    return _html.unescape(v) if isinstance(v, str) and "&" in v else v
+
+
+def _drop_non_authors(authors: str) -> str:
+    """Remove literal "others" / "et al" tokens that BibTeX "and others" leaves behind."""
+    toks = [t for t in _split_authors(authors or "")
+            if re.sub(r"[^a-z ]", "", t.lower()).strip() not in {"others", "et al", "etal"}]
+    return "; ".join(toks)
+
+
+def _legal_cite_key(raw: str) -> str:
+    """Fold to ASCII and drop every character Pandoc does not allow in a key."""
+    k = _ascii_slug(_strip_latex(raw or "")).replace(" ", "")
+    k = _KEY_BAD_CHARS.sub("", k)
+    k = re.sub(r"^[^A-Za-z0-9_]+", "", k)
+    return k
+
+
+def _export_cite_key(ref: dict) -> tuple:
+    """(key, source) exactly as both exporters write it.
+
+    source: "stored" (cite_key field) or "filename" (no cite_key: the file
+    name is the fallback). The normalisation is the one exports have used
+    since 1.8.17, unchanged, so no exported key changes in this build.
+    """
+    stored = (ref.get("cite_key") or "").strip()
+    slug = stored or ref.get("slug") or (ref.get("_filename", "") or "").replace(".md", "")
+    slug = _ascii_slug(_strip_latex(slug)).replace(" ", "")
+    slug = re.sub(r'_[0-9a-f]{6}$', '', slug)
+    return slug, ("stored" if stored else "filename")
+
+
+def _existing_cite_keys() -> set:
+    """Exported keys of every ref in the library (for collision checks)."""
+    return {_export_cite_key(r)[0] for r in _read_refs_light()}
+
+
+def _read_refs_light() -> list:
+    """Frontmatter-only read (cite_key and filename) for key collision checks."""
+    out = []
+    for fp in REFERENCES_DIR.glob("*.md"):
+        try:
+            head = fp.read_text(encoding="utf-8").split("---", 2)
+            ck = ""
+            if len(head) >= 3:
+                for line in head[1].splitlines():
+                    if line.startswith("cite_key: "):
+                        ck = line.split(": ", 1)[1].strip()
+                        break
+            out.append({"cite_key": ck, "_filename": fp.name})
+        except Exception:
+            pass
+    return out
+
+
+def _unique_key(key: str, existing: set) -> str:
+    """Append a, b, c … until key is not in existing."""
+    if key not in existing:
+        return key
+    for suffix in "abcdefghijklmnopqrstuvwxyz":
+        if key + suffix not in existing:
+            return key + suffix
+    return key + "_" + str(uuid.uuid4())[:4]
+
+
+def _generate_cite_key(authors: str, year: str, title: str, existing: set) -> str:
+    """Generate a new legal, unique key: Author(12) + year + 3+3 title letters.
+
+    Same shape as before v1.8.22; a missing year becomes "nd" (never "0000"
+    or an empty segment), and collisions get a/b/c suffixes.
+    """
+    tok = (_split_authors(authors or "") or ["unknown"])[0]
+    name = _institution_name(tok) if _is_institution_token(tok) else tok.split(",")[0]
+    author = _legal_cite_key(name.replace(" ", ""))[:12] or "unknown"
+    yr = str(year or "").strip()
+    yr = yr[:4] if re.match(r"^\d{4}", yr) else "nd"
+    words = [w for w in _strip_latex(title or "").lower().split()[:2] if w.isalpha()]
+    return _unique_key(_legal_cite_key(f"{author}{yr}{''.join(w[:3] for w in words)}"), existing)
 
 
 def strip_jats(text: str) -> str:
@@ -816,6 +1050,11 @@ def read_all_references() -> list:
                         legacy_themes = meta.get("themes", "") or extract_section(body, "Themes") or ""
                         meta["keywords"] = legacy_tags or legacy_themes
                     meta["keywords_list"] = [k.strip() for k in meta.get("keywords","").split(",") if k.strip()]
+                    meta["keywords_junk"] = bool(_keywords_junk(meta.get("keywords", "")))
+                    _ek, _es = _export_cite_key(meta)
+                    meta["export_key"] = _ek
+                    meta["export_key_source"] = _es
+                    meta["export_key_differs"] = bool(_es == "stored" and _ek != (meta.get("cite_key") or "").strip())
                     meta["conn_list"]  = [ln.strip() for ln in (meta["connections"] or "").splitlines() if ln.strip() and not ln.strip().startswith("<!--")]
                     status_hist = extract_section(body, "Status History")
                     if status_hist:
@@ -1023,6 +1262,7 @@ def parse_csv_import(text: str) -> list:
         "tags": ["tags", "keywords"],
         "themes": ["themes", "subject"],
         "connections": ["connections", "projects"],
+        "accessed": ["accessed", "urldate", "retrieved", "access_date", "accessed_date"],
     }
     for row in reader:
         if not any(row.values()):
@@ -1115,6 +1355,8 @@ def parse_bibtex_import(text: str) -> list:
             "user_notes":   note,
             "keywords":     _kw,
             "keywords_source": "file" if _kw else "",
+            "accessed":     entry.get("urldate", ""),
+            "date":         entry.get("date", ""),
             "needs_review": truncated,
         }
         # Preserve the BibTeX entry's own cite key so the researcher keeps
@@ -1186,6 +1428,8 @@ def _parse_bibtex_minimal(text: str) -> list:
             "user_notes":   note,
             "keywords":     _kw,
             "keywords_source": "file" if _kw else "",
+            "accessed":     field("urldate"),
+            "date":         field("date"),
             "needs_review": truncated,
         }
         # Extract cite key from @type{citekey, ...}
@@ -1238,6 +1482,7 @@ def parse_ris_import(text: str) -> list:
         elif tag == "AB": current["annotation"] = val
         elif tag == "KW": current["keywords"] = (current.get("keywords","") + ", " + val).strip(", ")
         elif tag == "N1": current["argument_connection"] = val
+        elif tag == "Y2": current["accessed"] = val
     return records
 
 
@@ -1333,48 +1578,92 @@ def _slug_tokens(title: str) -> set:
     import re
     return set(re.sub(r"[^a-z0-9 ]", "", title.lower()).split())
 
-def _is_likely_duplicate(rec: dict, existing_refs: list):
-    """Return the first existing ref that looks like a duplicate of rec, or None.
+_DOI_PLACEHOLDERS = {"", "none", "n/a", "-", "–", "na", "null", "other", "unknown"}
 
-    Match criteria (any one sufficient):
-      - Exact url_doi match (non-empty, ignoring DOI placeholders)
-      - Same first-author-surname + year + first 5 substantive title words match
 
-    The title check uses the first 5 alpha-only words (lowercased) rather than
-    a bag-of-words overlap, which catches subtitle variations that inflate the
-    token count (e.g. "Method X: A Review" vs "Method X: A Practical Guide"
-    would share 3 tokens under the old rule but differ on the first-5 check).
+def _norm_url_key(raw: str) -> str:
+    """URL compare key: cleaned, lowercase host, no scheme/www/trailing slash. "" for DOIs or site roots."""
+    from urllib.parse import urlparse
+    if _norm_doi(raw or ""):
+        return ""
+    u = _clean_url(raw or "")
+    if not u:
+        return ""
+    p = urlparse(u)
+    if p.path in ("", "/"):
+        return ""
+    host = p.netloc.lower()
+    host = host[4:] if host.startswith("www.") else host
+    return host + p.path.rstrip("/") + (("?" + p.query) if p.query else "")
+
+
+def _dupe_features(ref: dict) -> dict:
+    """Precomputed comparison features for one ref (v1.8.22)."""
+    raw_doi = (ref.get("url_doi") or "").strip().lower()
+    if raw_doi in _DOI_PLACEHOLDERS:
+        raw_doi = ""
+    title = ref.get("title", "") or ""
+    words = [re.sub(r"[^a-z0-9]", "", w) for w in title.lower().split()]
+    words = [w for w in words if w]
+    try:
+        year = int(str(ref.get("year") or "").strip()[:4])
+    except ValueError:
+        year = None
+    return {
+        "doi":    _norm_doi(raw_doi) or raw_doi,
+        "url":    _norm_url_key(ref.get("url_doi") or ""),
+        "year":   year,
+        "auth":   _first_surname(ref.get("authors", "") or "Unknown"),
+        "tok":    _slug_tokens(title),
+        "f5":     tuple(w for w in words[:5] if w.isalpha()),
+        "title":  " ".join(words),
+        "nwords": len(words),
+        "vol":    (ref.get("volume") or "").strip().lower(),
+    }
+
+
+def _dupe_compare(a: dict, b: dict):
+    """Compare two feature dicts. Returns None or (kind, reason).
+
+    kind "duplicate": blocks import, listed as "possible duplicate".
+    kind "review":    never blocks import; listed with "review:" so the
+                      researcher decides (v1.8.22, block C).
     """
-    _DOI_PLACEHOLDERS = {"", "none", "n/a", "-", "–", "na", "null", "other"}
-    rec_doi   = (rec.get("url_doi") or "").strip().lower()
-    if rec_doi in _DOI_PLACEHOLDERS:
-        rec_doi = ""
-    # v1.8.21: compare normalised DOIs. New refs store DOIs bare, older refs
-    # may hold https://doi.org/... forms; a raw compare would miss them.
-    rec_doi = _norm_doi(rec_doi) or rec_doi
-    rec_year  = str(rec.get("year") or "").strip()
-    rec_auth  = _first_surname(rec.get("authors", "") or "Unknown")
-    rec_tok   = _slug_tokens(rec.get("title", ""))
-    # First-5 substantive words for tighter subtitle matching
-    import re as _re_dup
-    _first5 = lambda t: tuple(_re_dup.sub(r"[^a-z0-9]", "", w) for w in t.lower().split()[:5] if w.isalpha())
-    rec_f5   = _first5(rec.get("title", ""))
+    same_title = bool(a["f5"] and a["f5"] == b["f5"]) or len(a["tok"] & b["tok"]) >= 3
+    # Distinct volumes of one work (Truth 2015 vols 5 and 6) are never duplicates.
+    if a["vol"] and b["vol"] and a["vol"] != b["vol"]:
+        return None
+    if a["doi"] and b["doi"] and a["doi"] == b["doi"]:
+        if same_title:
+            return ("duplicate", "DOI match")
+        return ("review", "shared DOI but different titles, probably a wrong DOI on one of them")
+    if a["url"] and b["url"] and a["url"] == b["url"]:
+        return ("duplicate", "same URL")
+    if a["auth"] and a["auth"] == b["auth"] and a["year"] is not None and b["year"] is not None:
+        if a["year"] == b["year"] and same_title:
+            return ("duplicate", "author+year+title overlap")
+        if abs(a["year"] - b["year"]) == 1 and a["f5"] and a["f5"] == b["f5"]:
+            return ("review", "same author and title, years one apart (preprint, edition or duplicate?)")
+    if a["nwords"] >= 4 and a["title"] == b["title"] and a["auth"] != b["auth"]:
+        # Same author, same title, different year = editions (Creswell 2013/2018): not flagged.
+        return ("review", "same title, different author")
+    return None
 
+
+def _is_likely_duplicate(rec: dict, existing_refs: list):
+    """Return the first existing ref that is a duplicate of rec, or None.
+
+    v1.8.22: delegates to _dupe_compare. Only "duplicate" matches count here
+    (they block import); "review" matches are surfaced by the audit only.
+    Match tiers: normalised DOI (titles must agree), same cleaned URL,
+    first-author surname (either name order) + year + title overlap.
+    Refs with different volume numbers never match.
+    """
+    fa = _dupe_features(rec)
     for ex in existing_refs:
-        ex_doi = (ex.get("url_doi") or "").strip().lower()
-        if ex_doi in _DOI_PLACEHOLDERS:
-            ex_doi = ""
-        ex_doi = _norm_doi(ex_doi) or ex_doi
-        if rec_doi and ex_doi and rec_doi == ex_doi:
+        res = _dupe_compare(fa, _dupe_features(ex))
+        if res and res[0] == "duplicate":
             return ex
-        ex_year = str(ex.get("year") or "").strip()
-        ex_auth = _first_surname(ex.get("authors", "") or "Unknown")
-        if ex_year == rec_year and ex_auth == rec_auth:
-            ex_tok = _slug_tokens(ex.get("title", ""))
-            ex_f5  = _first5(ex.get("title", ""))
-            # Match on first-5 title words OR 3+ overlapping tokens (backward compat)
-            if (rec_f5 and ex_f5 and rec_f5 == ex_f5) or len(rec_tok & ex_tok) >= 3:
-                return ex
     return None
 
 
@@ -1548,8 +1837,11 @@ def _audit_ref(ref: dict) -> list:
             (ref.get(f) or "").strip() for f in ("journal", "publisher", "volume", "pages")):
         flag("url_doi", "warning", "citation fields blank: DOI present but journal, publisher, volume and pages are empty (never enriched, or enrichment failed) — use Re-fetch from DOI")
 
-    # Keywords (block H). Proposed keywords do not count.
-    if not (ref.get("keywords") or "").strip():
+    # Keywords (block H). Proposed keywords do not count; junk counts as none.
+    _kw_junk = _keywords_junk(ref.get("keywords") or "")
+    if _kw_junk:
+        flag("keywords", "warning", f"junk keywords: {_kw_junk}")
+    if not (ref.get("keywords") or "").strip() or _kw_junk:
         # "info": listed in the audit and the "no keywords" filter chip, but
         # does not colour the ref's audit badge (v1.8.21.1; at warning it
         # flagged 166 refs for keywords alone and drowned out real issues).
@@ -1585,6 +1877,40 @@ def _audit_ref(ref: dict) -> list:
     if title and re.match(r"^[^()]{1,80}\(\d{4}[a-z]?\)\.\s", title):
         flag("title", "warning", "review: title looks like a pasted citation (author and year inside the title)")
 
+    # Author entries holding several names, initials fragments, "others"
+    for tok in _split_authors(authors):
+        prob = _author_list_problem(tok)
+        if prob:
+            flag("authors", "warning", f"review: \"{tok[:40]}\": {prob}")
+            break
+    for tok in _split_authors(authors):
+        if re.sub(r"[^a-z ]", "", tok.lower()).strip() in {"others", "et al", "etal"}:
+            flag("authors", "warning", f"\"{tok}\" is not an author — remove it (exports print it as a name)")
+            break
+
+    # HTML entities (block D/E). Exports decode them; canonical keeps the text.
+    for fld in ("title", "journal", "publisher"):
+        if _HTML_ENTITY_RE.search(ref.get(fld) or ""):
+            flag(fld, "warning", "contains an HTML entity such as &amp; — decoded on export; fix the stored text")
+
+    # Web refs need a URL
+    if stype == "web" and not _clean_url(url_doi):
+        flag("url_doi", "warning", "web source with no URL")
+
+    # Cite key (block B). Judged on the key as exported. Never rewritten here.
+    ek, esrc = _export_cite_key(ref)
+    if esrc == "filename" and ref.get("_filename"):
+        flag("cite_key", "warning", f"no stored cite key — exports under the file name \"{ek}\"; set a key in the edit panel")
+    if ek:
+        legal = _legal_cite_key(ek)
+        if legal != ek:
+            flag("cite_key", "warning", f"cite key \"{ek}\" has characters Pandoc/Zettlr cannot read — suggested: \"{legal}\" (check your documents before changing it)")
+        if _KEY_PLACEHOLDERS.search(ek):
+            flag("cite_key", "warning", f"cite key \"{ek}\" contains a placeholder (None/Unknown/TBC/0000)")
+        yr = str(ref.get("year") or "").strip()[:4]
+        if re.match(r"^\d{4}$", yr) and yr not in ek:
+            flag("cite_key", "warning", f"cite key \"{ek}\" has no year segment (year is {yr})")
+
     # Report / thesis (block I3)
     if stype == "report" and not (ref.get("issue") or "").strip():
         flag("issue", "warning", "review: report has no report number")
@@ -1611,10 +1937,23 @@ def _audit_cited_via(refs: list) -> dict:
     """
     by_key = {}
     for r in refs:
-        k = (r.get("cite_key") or "").strip()
-        if k:
-            by_key[k] = r
+        for k in ((r.get("cite_key") or "").strip(), _export_cite_key(r)[0]):
+            if k:
+                by_key[k] = r
     out = {}
+    # v1.8.22: duplicate exported keys. Zettlr resolves only one of them, so
+    # the other ref cannot be cited at all. Critical.
+    seen = {}
+    for r in refs:
+        ek = _export_cite_key(r)[0]
+        if ek:
+            seen.setdefault(ek, []).append(r.get("_filename", ""))
+    for ek, files in seen.items():
+        if len(files) > 1:
+            for f in files:
+                others = ", ".join(x for x in files if x != f)
+                out.setdefault(f, []).append({"field": "cite_key", "severity": "critical",
+                    "reason": f"cite key \"{ek}\" is shared with {others} — Zettlr can cite only one of them"})
     for r in refs:
         via = (r.get("cited_via") or "").strip()
         if not via:
@@ -1664,36 +2003,25 @@ def audit_references():
     # _is_likely_duplicate(rec, list) returns the first matching ref or None.
     # We call it with a single-element list so we get a precise pairwise signal.
     # Only flags pairs once; surfaces both members with a cross-reference.
-    seen_pairs = set()
+    feats = [_dupe_features(r) for r in all_refs]
     for i, ref_a in enumerate(all_refs):
         fa = ref_a.get("_filename", "")
-        for ref_b in all_refs[i + 1:]:
+        for j in range(i + 1, len(all_refs)):
+            ref_b = all_refs[j]
             fb = ref_b.get("_filename", "")
-            pair = tuple(sorted([fa, fb]))
-            if pair in seen_pairs:
+            res = _dupe_compare(feats[i], feats[j])
+            if res is None:
                 continue
-            match = _is_likely_duplicate(ref_a, [ref_b])
-            if match is not None:
-                seen_pairs.add(pair)
-                # Determine reason for display
-                _placeholders = {"", "none", "n/a", "-", "–", "na", "null", "other"}
-                doi_a = (ref_a.get("url_doi") or "").strip().lower()
-                doi_b = (ref_b.get("url_doi") or "").strip().lower()
-                if doi_a in _placeholders: doi_a = ""
-                if doi_b in _placeholders: doi_b = ""
-                doi_a = _norm_doi(doi_a) or doi_a
-                doi_b = _norm_doi(doi_b) or doi_b
-                reason = "DOI match" if (doi_a and doi_b and doi_a == doi_b) else "author+year+title overlap"
-                issue_map.setdefault(fa, []).append({
-                    "field":    "library",
-                    "severity": "warning",
-                    "reason":   f"possible duplicate of {fb} ({reason})",
-                })
-                issue_map.setdefault(fb, []).append({
-                    "field":    "library",
-                    "severity": "warning",
-                    "reason":   f"possible duplicate of {fa} ({reason})",
-                })
+            kind, reason = res
+            prefix = "possible duplicate" if kind == "duplicate" else "review: possible duplicate"
+            issue_map.setdefault(fa, []).append({
+                "field": "library", "severity": "warning",
+                "reason": f"{prefix} of {fb} ({reason})",
+            })
+            issue_map.setdefault(fb, []).append({
+                "field": "library", "severity": "warning",
+                "reason": f"{prefix} of {fa} ({reason})",
+            })
 
     # ── Build results ──────────────────────────────────────────────────────
     ref_by_fname = {r.get("_filename", ""): r for r in all_refs}
@@ -2480,7 +2808,7 @@ def update_reference(ref_filename):
     tracked = ["title","authors","year","source_type","url_doi","cite_key",
                "journal","volume","issue","pages","publisher",
                "physical_holding","holding_location","verification_status","reading_status","needs_review","keywords",
-               "genre","secondary_citation","cited_via"]
+               "genre","secondary_citation","cited_via","accessed"]
     for field in tracked:
         if field in data:
             val = str(data[field]).strip() if data[field] is not None else ""
@@ -2493,6 +2821,20 @@ def update_reference(ref_filename):
                 continue
             if field == "authors" and val:
                 val = _normalise_author_tokens(val)
+            if field == "cite_key":
+                _old_key = (old_meta.get("cite_key") or "").strip()
+                if val != _old_key:
+                    _others = _existing_cite_keys() - {_export_cite_key(dict(old_meta, _filename=ref_filename))[0]}
+                    if val:
+                        # A key typed by the researcher is made Pandoc-legal and unique.
+                        val = _unique_key(_legal_cite_key(val) or "unknown", _others)
+                    elif _old_key:
+                        # Cleared on purpose: generate a fresh key (what the panel promises).
+                        val = _generate_cite_key(data.get("authors", old_meta.get("authors", "")),
+                                                 data.get("year", old_meta.get("year", "")),
+                                                 data.get("title", old_meta.get("title", "")), _others)
+                    # Both empty: the ref keeps exporting under its file name, so a
+                    # key Zettlr may already use is never changed behind the scenes.
             if field == "url_doi" and val and val != (old_meta.get("url_doi") or "").strip():
                 # A NEW value is normalised (DOI bare, URL cleaned). An
                 # unchanged stored value is left exactly as it was.
@@ -2500,6 +2842,8 @@ def update_reference(ref_filename):
                 val = _d or ((_clean_url(val) or val) if val.startswith("http") else val)
             if field == "secondary_citation":
                 val = "true" if val.lower() in ("true", "1", "yes") else ""
+            if field == "accessed" and val:
+                val = _norm_date(val) or val
             old_val = str(old_meta.get(field, "") or "").strip()
             if val != old_val:
                 history_entries.append(f"{field}: {_fm_value(old_val)} → {_fm_value(val)}")
@@ -2552,8 +2896,9 @@ def delete_reference(ref_filename):
         return jsonify({"error": "Invalid path"}), 400
     if not filepath.exists():
         return jsonify({"error": "Reference not found"}), 404
-    filepath.unlink()
-    return jsonify({"status": "deleted", "filename": ref_filename})
+    # v1.8.22: move to trash instead of unlinking. "deleted" kept for the client.
+    trash_name = _move_to_trash(filepath, "references")
+    return jsonify({"status": "deleted", "trashed": True, "trash_name": trash_name, "filename": ref_filename})
 
 
 @app.route("/api/references/<ref_filename>/status", methods=["PATCH"])
@@ -2672,6 +3017,10 @@ def update_project(project_slug):
     if new_slug and new_slug != safe:
         meta["slug"] = new_slug
         new_filepath = PROJECTS_DIR / (new_slug + ".md")
+        if new_filepath.exists():
+            # v1.8.22 security audit: a rename onto an existing slug used to
+            # overwrite that file silently, then delete the original.
+            return jsonify({"error": f"Slug '{new_slug}' is already in use"}), 409
     else:
         new_filepath = filepath
     meta["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -2797,6 +3146,10 @@ def update_writing(writing_slug):
     if new_slug and new_slug != safe:
         meta["slug"] = new_slug
         new_filepath = WRITING_DIR / (new_slug + ".md")
+        if new_filepath.exists():
+            # v1.8.22 security audit: a rename onto an existing slug used to
+            # overwrite that file silently, then delete the original.
+            return jsonify({"error": f"Slug '{new_slug}' is already in use"}), 409
     else:
         new_filepath = filepath
     meta["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -2935,7 +3288,7 @@ def export_bibtex():
         "conference presentation": "inproceedings",
         "thesis": "phdthesis", "preprint": "misc", "essay": "misc",
         "keynote": "misc", "poster": "misc", "talk": "misc",
-        "other": "misc", "web": "misc", "report": "techreport",
+        "other": "misc", "web": "online", "report": "techreport",
         "dataset": "misc",
     }
 
@@ -2943,17 +3296,11 @@ def export_bibtex():
     all_refs = read_all_references()
     for ref in all_refs:
         try:
-            # Phase 1: parse cite key
-            slug = (ref.get("cite_key") or "").strip()
-            if not slug:
-                slug = ref.get("slug") or (ref.get("_filename","")).replace(".md","")
+            # Phase 1–2: cite key exactly as the ref card shows it (v1.8.22)
+            slug, _src = _export_cite_key(ref)
             if not slug:
                 errors.append(f"Skipped record with no cite key or filename")
                 continue
-            # Phase 2: validate and normalise
-            slug = _ascii_slug(_strip_latex(slug))
-            slug = slug.replace(" ", "")
-            slug = re.sub(r'_[0-9a-f]{6}$', '', slug)
             stype = (ref.get("source_type","") or "").lower()
             genre = (ref.get("genre","") or "").strip()
             entry_type = type_map.get(stype, "misc")
@@ -2962,9 +3309,9 @@ def export_bibtex():
             # Phase 3: serialize
             # Institutional authors keep their single brace pair inside the
             # braced field: author = {{University of Saskatchewan}}.
-            authors_bib = " and ".join(_split_authors(ref.get("authors","") or ""))
+            authors_bib = " and ".join(_export_author_tokens(ref.get("authors","") or ""))
             fields = [f"  author    = {{{authors_bib}}}",
-                      f"  title     = {{{ref.get('title','')}}}",
+                      f"  title     = {{{_decode_entities(ref.get('title',''))}}}",
                       f"  year      = {{{ref.get('year','')}}}"]
             if ref.get("url_doi"):
                 raw = ref["url_doi"].strip()
@@ -2978,9 +3325,11 @@ def export_bibtex():
             # Reports and theses name the issuer differently in BibTeX.
             pub_field = {"techreport": "institution", "mastersthesis": "school", "phdthesis": "school"}.get(entry_type, "publisher")
             for bib_field, ref_key in [("journal","journal"),("volume","volume"),("number","issue"),("pages","pages"),(pub_field,"publisher")]:
-                val = (ref.get(ref_key,"") or "").strip()
+                val = _decode_entities((ref.get(ref_key,"") or "").strip())
                 if val:
                     fields.append(f"  {bib_field:<9} = {{{val}}}")
+            if (ref.get("accessed") or "").strip():
+                fields.append(f"  urldate   = {{{ref['accessed'].strip()}}}")
             if genre and entry_type == "techreport":
                 fields.append(f"  type      = {{{genre}}}")
             via = (ref.get("cited_via","") or "").strip()
@@ -3041,22 +3390,16 @@ def export_csl_json():
     all_refs = read_all_references()
     for ref in all_refs:
         try:
-            # Phase 1: parse cite key
-            slug = (ref.get("cite_key") or "").strip()
-            if not slug:
-                slug = ref.get("slug") or ref.get("_filename","").replace(".md","")
+            # Phase 1–2: cite key exactly as the ref card shows it (v1.8.22)
+            slug, _src = _export_cite_key(ref)
             if not slug:
                 errors.append(f"Skipped record with no cite key or filename")
                 continue
-            # Phase 2: validate and normalise
-            slug = _ascii_slug(_strip_latex(slug))
-            slug = slug.replace(" ", "")
-            slug = re.sub(r'_[0-9a-f]{6}$', '', slug)
             csl_type = csl_type_map.get(ref.get("source_type","").lower(), "document")
 
             # Phase 3: serialize
             author_list = []
-            for raw in _split_authors(ref.get("authors","") or ""):
+            for raw in _export_author_tokens(ref.get("authors","") or ""):
                 raw = raw.strip()
                 if not raw:
                     continue
@@ -3077,7 +3420,7 @@ def export_csl_json():
                     else:
                         author_list.append({"literal": raw})
 
-            item = {"id": slug, "type": csl_type, "title": ref.get("title","") or slug}
+            item = {"id": slug, "type": csl_type, "title": _decode_entities(ref.get("title","")) or slug}
             if author_list:
                 item["author"] = author_list
             year = ref.get("year","").strip()
@@ -3106,11 +3449,14 @@ def export_csl_json():
                 # A report number is not an issue ("Issues UCB/EECS-…", Dec 3).
                 csl_field_map["issue"] = "number"
             for internal, csl_key in csl_field_map.items():
-                val = (ref.get(internal,"") or "").strip()
+                val = _decode_entities((ref.get(internal,"") or "").strip())
                 if val:
                     item[csl_key] = val
             if (ref.get("genre","") or "").strip():
                 item["genre"] = ref["genre"].strip()
+            _acc = _norm_date(ref.get("accessed","") or "")
+            if _acc:
+                item["accessed"] = {"date-parts": [[int(x) for x in _acc.split("-")]]}
             _via = (ref.get("cited_via","") or "").strip()
             if str(ref.get("secondary_citation","")).strip().lower() == "true" and _via:
                 item["note"] = f"as cited in {_via}"
@@ -3201,7 +3547,7 @@ def export_incomplete_check():
             if i.get("severity") not in ("critical", "warning"):
                 continue
             r = i.get("reason", "")
-            if r == "no keywords" or r.startswith("possible duplicate"):
+            if r == "no keywords" or "possible duplicate" in r:
                 continue
             if r == "no DOI":
                 key = "no_doi"
@@ -4721,10 +5067,115 @@ def delete_note(note_filename):
     if "/" in note_filename or "\\" in note_filename or ".." in note_filename:
         return jsonify({"error": "Invalid filename"}), 400
     filepath = (NOTES_DIR / note_filename).resolve()
+    if filepath.parent != NOTES_DIR.resolve():
+        return jsonify({"error": "Invalid path"}), 400
     if not filepath.exists():
         return jsonify({"error": "Note not found"}), 404
-    filepath.unlink()
-    return jsonify({"status": "deleted"})
+    # v1.8.22: move to trash instead of unlinking.
+    trash_name = _move_to_trash(filepath, "notes")
+    return jsonify({"status": "deleted", "trashed": True, "trash_name": trash_name})
+
+
+# ─── Trash (v1.8.22) ──────────────────────────────────────────────────────────
+
+def _trash_live_dir(kind: str):
+    return {"references": REFERENCES_DIR, "notes": NOTES_DIR}.get(kind)
+
+
+def _move_to_trash(filepath: Path, kind: str) -> str:
+    """Move a live file into TRASH_DIR/<kind>/ and return its trash name."""
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    name = f"{ts}__{filepath.name}"
+    dest = TRASH_DIR / kind / name
+    if dest.exists():
+        name = f"{ts}-{str(uuid.uuid4())[:4]}__{filepath.name}"
+        dest = TRASH_DIR / kind / name
+    filepath.rename(dest)
+    return name
+
+
+def _trash_path(kind: str, trash_name: str):
+    """Validated path of a trash item, or None (path traversal guarded)."""
+    if kind not in _TRASH_KINDS or not trash_name:
+        return None
+    if "/" in trash_name or "\\" in trash_name or ".." in trash_name or "__" not in trash_name:
+        return None
+    base = (TRASH_DIR / kind).resolve()
+    p = (base / trash_name).resolve()
+    if p.parent != base or not p.is_file():
+        return None
+    return p
+
+
+@app.route("/api/trash", methods=["GET"])
+def list_trash():
+    """List trashed references and notes, newest first."""
+    items = []
+    for kind in _TRASH_KINDS:
+        for fp in (TRASH_DIR / kind).glob("*__*"):
+            if not fp.is_file():
+                continue
+            ts, original = fp.name.split("__", 1)
+            title = ""
+            try:
+                for line in fp.read_text(encoding="utf-8").split("---", 2)[1].splitlines():
+                    if line.startswith("title: "):
+                        title = line.split(": ", 1)[1].strip()
+                        break
+            except Exception:
+                pass
+            items.append({"kind": kind, "trash_name": fp.name, "original": original,
+                          "deleted_at": ts, "title": title,
+                          "restorable": not (_trash_live_dir(kind) / original).exists()})
+    items.sort(key=lambda i: i["deleted_at"], reverse=True)
+    return jsonify({"items": items, "count": len(items)})
+
+
+@app.route("/api/trash/restore", methods=["POST"])
+def restore_trash():
+    """Move one trashed file back to its live folder under its original name.
+
+    Refuses (409) if a live file with that name exists now, rather than
+    overwriting it.
+    """
+    data = request.json or {}
+    kind = data.get("kind", "")
+    p = _trash_path(kind, data.get("trash_name", ""))
+    if p is None:
+        return jsonify({"error": "Not found in trash"}), 404
+    original = p.name.split("__", 1)[1]
+    dest = _trash_live_dir(kind) / original
+    if dest.exists():
+        return jsonify({"error": f"A {kind[:-1]} named {original} already exists; rename or trash it first"}), 409
+    p.rename(dest)
+    return jsonify({"status": "restored", "kind": kind, "filename": original})
+
+
+@app.route("/api/trash/empty", methods=["POST"])
+def empty_trash():
+    """Permanently delete trashed files: one (kind + trash_name) or all.
+
+    Requires {"confirm": true}. This is the only path in the app that
+    removes a reference or note for good.
+    """
+    data = request.json or {}
+    if data.get("confirm") is not True:
+        return jsonify({"error": "Confirmation required"}), 400
+    removed = 0
+    if data.get("trash_name"):
+        p = _trash_path(data.get("kind", ""), data.get("trash_name", ""))
+        if p is None:
+            return jsonify({"error": "Not found in trash"}), 404
+        p.unlink()
+        removed = 1
+    else:
+        for kind in _TRASH_KINDS:
+            for fp in (TRASH_DIR / kind).glob("*__*"):
+                if fp.is_file():
+                    fp.unlink()
+                    removed += 1
+    return jsonify({"status": "emptied", "removed": removed})
+
 
 
 @app.route("/api/broadcast", methods=["GET"])
@@ -4764,7 +5215,7 @@ def save_and_break():
     # Always write local snapshot — sessions, refs, notes, projects, writing, seeds
     try:
         with zipfile.ZipFile(zippath, "w", zipfile.ZIP_DEFLATED) as zf:
-            for folder in [REFERENCES_DIR, SESSIONS_DIR, NOTES_DIR, PROJECTS_DIR, WRITING_DIR, HISTORY_DIR]:
+            for folder in [REFERENCES_DIR, SESSIONS_DIR, NOTES_DIR, PROJECTS_DIR, WRITING_DIR, HISTORY_DIR, TRASH_DIR]:
                 if folder.exists():
                     for f in folder.rglob("*"):
                         if f.is_file():
@@ -4820,7 +5271,7 @@ def save_delta():
     try:
         since_dt = datetime.fromisoformat(since_ts.replace("Z", "+00:00")) if since_ts else None
         changed  = []
-        for folder in [REFERENCES_DIR, SESSIONS_DIR, NOTES_DIR, PROJECTS_DIR, WRITING_DIR, HISTORY_DIR]:
+        for folder in [REFERENCES_DIR, SESSIONS_DIR, NOTES_DIR, PROJECTS_DIR, WRITING_DIR, HISTORY_DIR, TRASH_DIR]:
             if folder.exists():
                 for f in folder.rglob("*"):
                     if f.is_file():

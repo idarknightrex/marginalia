@@ -295,6 +295,7 @@
       <div><h1>References</h1><small id="ref-count">Loading...</small></div>
       <div style="display:flex;gap:6px;align-items:center">
         <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="toggleBibTexPanel()" data-tooltip="Export library as BibTeX or CSL JSON — live URLs for Zettlr">↓ Export</button>
+        <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="openTrash()" data-tooltip="Deleted references and notes — restore or delete forever">🗑 Trash</button>
       </div>
     </div>
     <div id="bibtex-panel" style="display:none;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:10px 12px;margin-bottom:10px;font-family:monospace;font-size:11px">
@@ -854,6 +855,7 @@
         </select>
       </div>
     </div>
+    <div id="ref-accessed-row" style="display:none"><div class="field-label">Accessed (date you viewed the page)</div><input class="field-input" id="ref-accessed" type="date"></div>
     <div id="ref-genre-row" style="display:none"><div class="field-label">Genre</div><input class="field-input" id="ref-genre" list="genre-suggestions" placeholder="Master's thesis, PhD thesis, Technical report…"></div>
     <div><div class="field-label">DOI / URL</div><input class="field-input" id="ref-doi" placeholder="10.xxxx/..."></div>
     <div class="field-row">
@@ -901,6 +903,7 @@
         </select>
       </div>
     </div>
+    <div class="edit-field" id="edit-accessed-row" style="display:none"><label>Accessed <span style="font-weight:normal;color:var(--muted);font-size:10px">— date you viewed the page; exported as urldate / accessed for styles that print it</span></label><input id="edit-accessed" type="date"></div>
     <div class="edit-field" id="edit-genre-row" style="display:none"><label>Genre</label><input id="edit-genre" type="text" list="genre-suggestions" placeholder="Master's thesis, PhD thesis, Technical report…"></div>
     <div class="edit-field"><label>DOI / URL</label><input id="edit-doi" type="text"></div>
     <div class="edit-field" style="display:flex;gap:12px;align-items:flex-end">
@@ -909,7 +912,7 @@
     </div>
     <datalist id="genre-suggestions"><option value="Master's thesis"><option value="PhD thesis"><option value="Technical report"><option value="Working paper"></datalist>
     <datalist id="cite-key-suggestions"></datalist>
-    <div class="edit-field"><label>Cite Key <span style="font-weight:normal;color:var(--muted);font-size:10px">— auto-generated if blank; used for BibTeX export</span></label><input id="edit-cite-key" type="text" placeholder="e.g. Smith2021theo"></div>
+    <div class="edit-field"><label>Cite Key <span style="font-weight:normal;color:var(--muted);font-size:10px">— the key Zettlr/Pandoc cites. Clear it and save to generate a new one; a key you type is made Pandoc-legal (no apostrophes, spaces or accents). Changing a key breaks documents that already cite the old one.</span></label><input id="edit-cite-key" type="text" placeholder="e.g. Smith2021theo"></div>
     <div class="edit-field" style="display:flex;gap:12px">
       <div style="flex:3"><label>Journal / Venue</label><input id="edit-journal" type="text" placeholder="Journal or conference name"></div>
       <div style="flex:1"><label>Volume</label><input id="edit-volume" type="text"></div>

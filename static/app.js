@@ -849,7 +849,7 @@ function updateFilterLabels() {
     if (r.needs_review === 'true' || r.needs_review === true) readingCounts['needs-review']++;
     if (r.url_doi && r.url_doi.trim() && r.url_doi.trim().toLowerCase() !== 'none') readingCounts['has-link']++;
     if (String(r.secondary_citation || '').toLowerCase() === 'true') readingCounts['secondary']++;
-    if (!(r.keywords || '').trim()) readingCounts['no-keywords']++;
+    if (!(r.keywords || '').trim() || r.keywords_junk) readingCounts['no-keywords']++;
   });
   const btn_all = document.getElementById('filter-all');
   if (btn_all) btn_all.textContent = 'all (' + counts.all + ')';
@@ -909,7 +909,7 @@ function renderRefs() {
       } else if (activeReadingFilter === 'has-link') {
         matchReading = !!(r.url_doi && r.url_doi.trim() && r.url_doi.trim().toLowerCase() !== 'none');
       } else if (activeReadingFilter === 'no-keywords') {
-        matchReading = !(r.keywords || '').trim();
+        matchReading = !(r.keywords || '').trim() || !!r.keywords_junk;
       } else if (activeReadingFilter === 'secondary') {
         matchReading = String(r.secondary_citation || '').toLowerCase() === 'true';
       } else {
@@ -970,6 +970,27 @@ function renderRefs() {
     titleEl.textContent = (ref.title || '').replace(/<[^>]+>/g, '');
     left.appendChild(authorEl);
     left.appendChild(titleEl);
+    // v1.8.22: the cite key exactly as the exports write it; click to copy.
+    if (ref.export_key) {
+      const keyEl = document.createElement('div');
+      keyEl.className = 'ref-cite-key';
+      keyEl.style.cssText = 'font-family:monospace;font-size:10px;color:var(--muted);margin-top:3px;cursor:copy;user-select:all';
+      let label = '@' + ref.export_key;
+      let tip = 'Cite key as exported to Zettlr/Pandoc — click to copy';
+      if (ref.export_key_source === 'filename') {
+        label += '  (file-name fallback — no stored key)';
+        tip += '. This ref has no stored key, so the export uses its file name.';
+        keyEl.style.color = '#c9a832';
+      } else if (ref.export_key_differs) {
+        label += '  (stored as ' + (ref.cite_key || '') + ')';
+        tip += '. The stored key is folded to ASCII on export.';
+        keyEl.style.color = '#c9a832';
+      }
+      keyEl.textContent = label;
+      keyEl.title = tip;
+      keyEl.onclick = (e) => { e.stopPropagation(); copyCiteKey(ref.export_key, keyEl); };
+      left.appendChild(keyEl);
+    }
     const badgeGroup = document.createElement('div');
     badgeGroup.style.cssText = 'display:flex;flex-direction:column;align-items:flex-end;gap:3px;flex-shrink:0';
     const statusBadge = document.createElement('span');
@@ -1595,6 +1616,7 @@ async function saveReference() {
     argument_connection: document.getElementById('ref-argument').value,
     // v1.8.21
     genre: document.getElementById('ref-genre')?.value.trim() || '',
+    accessed: document.getElementById('ref-accessed')?.value || '',
     secondary_citation: document.getElementById('ref-secondary')?.checked ? 'true' : '',
     cited_via: document.getElementById('ref-cited-via')?.value.trim() || '',
   };
@@ -1636,7 +1658,7 @@ async function cycleRefStatus(filename, badge) {
 // ── Delete reference ──────────────────────────────────────────────────────
 async function deleteRef(filename, btn) {
   if (!filename) return;
-  if (!confirm('Delete this reference? This cannot be undone.')) return;
+  if (!confirm('Move this reference to the trash? You can restore it from 🗑 Trash.')) return;
   btn.textContent = 'Deleting…'; btn.disabled = true;
   try {
     const res  = await fetch('/api/references/' + encodeURIComponent(filename), { method: 'DELETE' });
@@ -1649,6 +1671,7 @@ async function deleteRef(filename, btn) {
 
 // ── Edit modal ────────────────────────────────────────────────────────────
 let editingFilename = null;
+let editingAccessed = '';   // v1.8.22: original accessed value, kept when it is a partial date the date input cannot show
 
 // v1.8.21: set a <select> without ever losing a stored value. If the value
 // is not among the options it is added as one, so saving sends it back
@@ -1700,6 +1723,8 @@ function updateTypeFields(prefix) {
   const type = document.getElementById(prefix + '-type')?.value || '';
   const row  = document.getElementById(prefix + '-genre-row');
   if (row) row.style.display = (type === 'thesis' || type === 'report') ? '' : 'none';
+  const acc = document.getElementById(prefix + '-accessed-row');
+  if (acc) acc.style.display = (type === 'web' || (document.getElementById(prefix + '-accessed')?.value || '')) ? '' : 'none';
   const lbl = document.getElementById(prefix + '-issue-label');
   if (lbl) lbl.textContent = type === 'report' ? 'Report no.' : 'Issue';
 }
@@ -1709,9 +1734,10 @@ function fillCiteKeySuggestions() {
   if (!dl) return;
   dl.innerHTML = '';
   (allRefs || []).forEach(r => {
-    if (!r.cite_key) return;
+    const k = r.export_key || r.cite_key;
+    if (!k) return;
     const o = document.createElement('option');
-    o.value = r.cite_key;
+    o.value = k;
     o.label = ((r.authors || '').slice(0, 30) + ' (' + (r.year || '') + ')');
     dl.appendChild(o);
   });
@@ -1734,6 +1760,11 @@ function openEditModal(ref, runAnnotate) {
   setSelectSafe('edit-status',  ref.verification_status, 'surfaced');
   setSelectSafe('edit-holding', ref.physical_holding,    'none');
   document.getElementById('edit-genre').value              = ref.genre || '';
+  // <input type=date> only accepts YYYY-MM-DD; a partial date stays visible in the tooltip
+  const _acc = (ref.accessed || '').trim();
+  editingAccessed = _acc;
+  document.getElementById('edit-accessed').value           = /^\d{4}-\d{2}-\d{2}$/.test(_acc) ? _acc : '';
+  document.getElementById('edit-accessed').title           = _acc ? 'Stored: ' + _acc : '';
   document.getElementById('edit-secondary').checked        = String(ref.secondary_citation || '').toLowerCase() === 'true';
   document.getElementById('edit-cited-via').value          = ref.cited_via || '';
   updateTypeFields('edit');
@@ -1795,6 +1826,7 @@ async function saveEdit() {
     pages:              document.getElementById('edit-pages').value.trim(),
     publisher:          document.getElementById('edit-publisher').value.trim(),
     genre:              document.getElementById('edit-genre').value.trim(),
+    accessed:           document.getElementById('edit-accessed').value.trim() || (/^\d{4}-\d{2}-\d{2}$/.test(editingAccessed) ? '' : editingAccessed),
     secondary_citation: document.getElementById('edit-secondary').checked ? 'true' : '',
     cited_via:          document.getElementById('edit-cited-via').value.trim(),
   };
@@ -2656,6 +2688,9 @@ function renderSynthesisMarkdown(text) {
   let html = '';
   let inList = false;
   for (let line of lines) {
+    // v1.8.22 security audit: escape model text before markdown is applied,
+    // so HTML in a response is shown, never executed.
+    line = escHtml(line);
     const trimmed = line.trim();
     if (!trimmed) {
       if (inList) { html += '</ul>'; inList = false; }
@@ -3380,11 +3415,11 @@ async function openSessionModal(filename, title) {
     lines.forEach(line => {
       if (line.startsWith('## Prompt') || line.startsWith('## Synthesis') || line.startsWith('## Notes')) {
         inSection = true;
-        display += '<div style="color:var(--accent);margin:8px 0 4px;text-transform:uppercase;font-size:10px;letter-spacing:.06em">' + line.replace('## ','') + '</div>';
+        display += '<div style="color:var(--accent);margin:8px 0 4px;text-transform:uppercase;font-size:10px;letter-spacing:.06em">' + escHtml(line.replace('## ','')) + '</div>';
       } else if (line.startsWith('## ') && inSection) {
         inSection = false;
       } else if (inSection && line.trim()) {
-        display += '<div style="color:var(--text);line-height:1.6;margin-bottom:2px">' + line + '</div>';
+        display += '<div style="color:var(--text);line-height:1.6;margin-bottom:2px">' + escHtml(line) + '</div>';
       }
     });
     body.innerHTML = display || '<div style="color:var(--muted)">No readable content found.</div>';
@@ -3993,7 +4028,8 @@ async function openRoseAuthorSearch(name, context, rowEl) {
     if (data.title) {
       const item = document.createElement('div');
       item.style.cssText = 'padding:3px 0;cursor:pointer;color:var(--text)';
-      item.innerHTML = `<span>${data.title.slice(0,60)}</span> <span style="color:var(--muted)">${data.year||''} · ${(data.authors||'').slice(0,30)}</span>`;
+      // v1.8.22 security audit: external index data is escaped, never inserted as HTML
+      item.innerHTML = `<span>${escHtml(data.title.slice(0,60))}</span> <span style="color:var(--muted)">${escHtml(String(data.year||''))} · ${escHtml((data.authors||'').slice(0,30))}</span>`;
       item.onclick = () => {
         showView('references', document.querySelector('.nav-btn[onclick*="references"]'));
         setTimeout(() => {
@@ -4040,11 +4076,11 @@ async function openRoseConceptSearch(concept, context, rowEl) {
       resultsEl.textContent = `No results for "${terms}".`;
       return;
     }
-    resultsEl.innerHTML = `<div style="color:var(--muted);margin-bottom:4px">Searched: <em>${terms}</em></div>`;
+    resultsEl.innerHTML = `<div style="color:var(--muted);margin-bottom:4px">Searched: <em>${escHtml(terms)}</em></div>`;
     works.forEach(w => {
       const item = document.createElement('div');
       item.style.cssText = 'padding:3px 0;border-bottom:1px solid var(--border);cursor:pointer';
-      item.innerHTML = `<span style="color:var(--text)">${(w.title||'').slice(0,60)}</span> <span style="color:var(--muted)">${w.year||''} · ${(w.authors||'').slice(0,30)}</span>`;
+      item.innerHTML = `<span style="color:var(--text)">${escHtml((w.title||'').slice(0,60))}</span> <span style="color:var(--muted)">${escHtml(String(w.year||''))} · ${escHtml((w.authors||'').slice(0,30))}</span>`;
       item.onclick = () => {
         showView('references', document.querySelector('.nav-btn[onclick*="references"]'));
         setTimeout(() => {
@@ -4767,7 +4803,7 @@ async function saveNoteEdit() {
 }
 async function deleteNote(filename, btn) {
   if (!filename) return;
-  if (!confirm('Delete this note? This cannot be undone.')) return;
+  if (!confirm('Move this note to the trash? You can restore it from 🗑 Trash in References.')) return;
   btn.textContent = 'Deleting\u2026'; btn.disabled = true;
   await fetch('/api/notes/' + encodeURIComponent(filename), { method: 'DELETE' });
   loadNotes();
@@ -5780,9 +5816,113 @@ function showExportFlagged(refs) {
   list?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
+// ── Trash (v1.8.22) ─────────────────────────────────────────────────────────
+// Deletes move refs and notes to canonical/trash/. This modal lists them,
+// restores them, and is the only place anything is removed for good.
+async function openTrash() {
+  document.getElementById('trash-modal')?.remove();
+  let data;
+  try { data = await (await fetch('/api/trash')).json(); }
+  catch (e) { alert('Could not load the trash: ' + e.message); return; }
+  const overlay = document.createElement('div');
+  overlay.id = 'trash-modal';
+  overlay.className = 'edit-modal-overlay';
+  overlay.style.display = 'flex';
+  overlay.onclick = () => overlay.remove();
+  const box = document.createElement('div');
+  box.className = 'edit-modal';
+  box.onclick = (e) => e.stopPropagation();
+  const h = document.createElement('h3');
+  h.textContent = '🗑 Trash (' + (data.count || 0) + ')';
+  box.appendChild(h);
+  const note = document.createElement('div');
+  note.style.cssText = 'font-family:monospace;font-size:10px;color:var(--muted);margin-bottom:10px';
+  note.textContent = 'Deleted references and notes wait here. Restore puts a file back under its original name. Delete forever cannot be undone.';
+  box.appendChild(note);
+  const list = document.createElement('div');
+  if (!data.items || !data.items.length) {
+    list.textContent = 'The trash is empty.';
+    list.style.cssText = 'font-family:monospace;font-size:11px;color:var(--muted);padding:10px 0';
+  }
+  (data.items || []).forEach(it => {
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);font-size:11px';
+    const info = document.createElement('div');
+    info.style.cssText = 'flex:1;min-width:0';
+    const t = document.createElement('div');
+    t.textContent = (it.kind === 'notes' ? '◆ ' : '◎ ') + (it.title || it.original);
+    const m = document.createElement('div');
+    m.style.cssText = 'font-family:monospace;font-size:9px;color:var(--muted)';
+    const d = it.deleted_at || '';
+    m.textContent = it.original + ' · deleted ' + d.slice(0,4) + '-' + d.slice(4,6) + '-' + d.slice(6,8) + ' ' + d.slice(9,11) + ':' + d.slice(11,13) + ' UTC' +
+      (it.restorable ? '' : ' · a live file with this name exists');
+    info.appendChild(t); info.appendChild(m);
+    const rb = document.createElement('button');
+    rb.className = 'btn-secondary'; rb.style.fontSize = '10px'; rb.textContent = 'Restore';
+    rb.disabled = !it.restorable;
+    rb.onclick = async () => {
+      const r = await (await fetch('/api/trash/restore', { method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ kind: it.kind, trash_name: it.trash_name }) })).json();
+      if (r.status !== 'restored') { alert(r.error || 'Restore failed'); return; }
+      if (it.kind === 'references') await loadReferences();
+      else if (typeof loadNotes === 'function') await loadNotes();
+      openTrash();
+    };
+    const db = document.createElement('button');
+    db.className = 'btn-secondary'; db.style.cssText = 'font-size:10px;color:#c0392b'; db.textContent = 'Delete forever';
+    db.onclick = async () => {
+      if (!confirm('Permanently delete "' + (it.title || it.original) + '"? This cannot be undone.')) return;
+      const r = await (await fetch('/api/trash/empty', { method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ kind: it.kind, trash_name: it.trash_name, confirm: true }) })).json();
+      if (r.status !== 'emptied') { alert(r.error || 'Delete failed'); return; }
+      openTrash();
+    };
+    row.appendChild(info); row.appendChild(rb); row.appendChild(db);
+    list.appendChild(row);
+  });
+  box.appendChild(list);
+  const foot = document.createElement('div');
+  foot.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:12px';
+  if (data.items && data.items.length) {
+    const eb = document.createElement('button');
+    eb.className = 'btn-secondary'; eb.style.color = '#c0392b'; eb.textContent = 'Empty trash';
+    eb.onclick = async () => {
+      if (!confirm('Permanently delete all ' + data.items.length + ' items in the trash? This cannot be undone.')) return;
+      const r = await (await fetch('/api/trash/empty', { method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ confirm: true }) })).json();
+      if (r.status !== 'emptied') { alert(r.error || 'Empty failed'); return; }
+      openTrash();
+    };
+    foot.appendChild(eb);
+  }
+  const cb = document.createElement('button');
+  cb.className = 'btn-primary'; cb.textContent = 'Close';
+  cb.onclick = () => overlay.remove();
+  foot.appendChild(cb);
+  box.appendChild(foot);
+  overlay.appendChild(box);
+  document.body.appendChild(overlay);
+}
+
+// v1.8.22: copy a cite key; falls back to a temporary textarea where the
+// Clipboard API is unavailable (plain http on the Tailscale address).
+function copyCiteKey(key, el) {
+  const done = () => { if (!el) return; const t = el.textContent; el.textContent = 'copied @' + key; setTimeout(() => { el.textContent = t; }, 1200); };
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(key).then(done).catch(() => fallback());
+  } else { fallback(); }
+  function fallback() {
+    const ta = document.createElement('textarea');
+    ta.value = key; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(); } catch (e) { prompt('Copy the cite key:', key); }
+    ta.remove();
+  }
+}
+
 // v1.8.21: follow a cited_via pointer to the ref that was actually read.
 function jumpToCiteKey(key) {
-  const target = (allRefs || []).find(r => (r.cite_key || '') === key);
+  const target = (allRefs || []).find(r => (r.cite_key || '') === key || (r.export_key || '') === key);
   if (!target) { alert('No ref with cite key "' + key + '" in the library.'); return; }
   let card = document.querySelector('.ref-card[data-filename="' + CSS.escape(target._filename) + '"]');
   if (!card) {
