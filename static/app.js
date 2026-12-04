@@ -4838,8 +4838,19 @@ function renderNotes() {
       ob.textContent = '\u{1F4CE} Original';
       ob.href = '/api/attachments/' + encodeURIComponent(note.original);
       ob.target = '_blank'; ob.rel = 'noopener';
-      ob.title = 'Open the stored original (add #page=N to the address for a page)';
+      ob.title = 'Open the stored original';
       actions.appendChild(ob);
+      // v1.8.25: jump to a scan page ("--- Page N ---" / "[scan p. N]" in the text)
+      const pages = [...new Set([...String(note.body || '').matchAll(/(?:-{2,}\s*Page\s+(\d{1,4})\s*-{2,}|\[scan p\. (\d{1,4})\])/gi)].map(m => m[1] || m[2]))];
+      if (pages.length > 1) {
+        const sel = document.createElement('select');
+        sel.className = 'ref-action'; sel.style.cssText = 'font-size:10px;padding:2px 4px';
+        sel.title = 'Open the original scan at this page';
+        const o0 = document.createElement('option'); o0.textContent = 'scan page…'; o0.value = ''; sel.appendChild(o0);
+        pages.forEach(n => { const o = document.createElement('option'); o.value = n; o.textContent = 'p. ' + n; sel.appendChild(o); });
+        sel.onchange = () => { if (sel.value) window.open('/api/attachments/' + encodeURIComponent(note.original) + '#page=' + sel.value, '_blank', 'noopener'); sel.value = ''; };
+        actions.appendChild(sel);
+      }
     } else {
       const ab = document.createElement('button');
       ab.className = 'ref-action';
@@ -4847,6 +4858,15 @@ function renderNotes() {
       ab.title = 'Attach the scan or photo this note was transcribed from';
       ab.onclick = () => attachNoteOriginal(note._filename, ab);
       actions.appendChild(ab);
+    }
+    // v1.8.25: capture cleanup (a new note; this one is never changed)
+    if (String(note.body || '').length > 200 && !note.cleaned_from) {
+      const cb = document.createElement('button');
+      cb.className = 'ref-action';
+      cb.textContent = '🧹 Clean up';
+      cb.title = 'Make a tidied copy of these notes (repeated pages, broken lines, misread names). This note is never changed.';
+      cb.onclick = () => openCleanup(note._filename);
+      actions.appendChild(cb);
     }
     actions.appendChild(deleteBtn);
     card.appendChild(actions);
@@ -6184,7 +6204,7 @@ function renderFixEntry(entry, host, onDone) {
     const row = _el('div', 'padding:7px 0;border-bottom:1px solid var(--border)');
     const top = _el('div', 'display:flex;gap:8px;align-items:flex-start');
     const label = _el('div', 'flex:1');
-    const fieldName = p.field === '_library' ? 'library' : p.field;
+    const fieldName = ({ _library: 'library', key_year_ok: 'year check', url_doi: 'DOI / URL' })[p.field] || p.field;
     label.appendChild(_el('span', 'font-family:monospace;font-size:10px;color:var(--muted);margin-right:6px', fieldName));
     const src = _el('span', 'font-size:9px;border:1px solid var(--border);border-radius:3px;padding:0 4px;color:var(--muted)', p.source || '');
     if (p.kind === 'set') {
@@ -6222,6 +6242,20 @@ function renderFixEntry(entry, host, onDone) {
         const n = _el('button', 'font-size:10px', 'No DOI exists for this work'); n.className = 'btn-secondary';
         n.onclick = async () => { n.disabled = true; await fetch('/api/references/' + encodeURIComponent(entry.ref), { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ doi_none: 'true', _source: 'researcher' }) }); n.textContent = '✓ marked'; };
         btns.appendChild(b); btns.appendChild(n);
+      } else if (p.proposed === 'suggest_keywords') {
+        const b = _el('button', 'font-size:10px', 'Suggest keywords (local model)'); b.className = 'btn-secondary';
+        const m = _el('span', 'font-size:10px;color:var(--muted)');
+        b.onclick = async () => {
+          b.disabled = true; b.textContent = 'Asking the local model…';
+          let e2;
+          try { e2 = await (await fetch('/api/fix/' + encodeURIComponent(entry.ref) + '/suggest-keywords', { method: 'POST' })).json(); }
+          catch (e) { e2 = { error: e.message }; }
+          if (e2.error) { m.style.color = '#c94242'; m.textContent = e2.error; b.disabled = false; b.textContent = 'Suggest keywords (local model)'; return; }
+          const again = renderFixEntry(e2, host, onDone);
+          const foot = document.querySelector('#fix-overlay .fix-foot');
+          if (again && foot) { foot.innerHTML = ''; const ap = _el('button', 'font-size:11px', 'Apply ticked'); ap.className = 'btn-primary'; ap.onclick = () => again(ap); foot.appendChild(ap); }
+        };
+        btns.appendChild(b); btns.appendChild(m);
       } else if (p.proposed === 'find_url') {
         const r0 = (allRefs || []).find(x => x._filename === entry.ref) || entry;
         const q = [String(r0.title || ''), String(r0.authors || '').split(';')[0].replace(/[{}]/g, ''), r0.year || ''].join(' ');
@@ -6275,8 +6309,18 @@ function renderFixEntry(entry, host, onDone) {
     });
     if (!accept.length) { if (btn) btn.textContent = 'Nothing ticked'; return false; }
     if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
-    const r = await (await fetch('/api/pen/apply', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ ref: entry.ref, accept }) })).json();
+    // v1.8.24 patch: every failure is shown (a non-JSON error page used to
+    // leave the button on "Saving…" with no message).
+    let r;
+    try {
+      const resp = await fetch('/api/pen/apply', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ ref: entry.ref, accept }) });
+      const txt = await resp.text();
+      try { r = JSON.parse(txt); } catch (e) { r = { error: 'server error ' + resp.status + ': ' + txt.replace(/<[^>]+>/g, ' ').slice(0, 200) }; }
+    } catch (e) { r = { error: 'could not reach the server: ' + e.message }; }
     if (r.error) { alert('Not saved: ' + r.error); if (btn) { btn.disabled = false; btn.textContent = 'Apply ticked'; } return false; }
+    if (r.unchanged && r.unchanged.length) {
+      alert('Saved, but these did not change as proposed:\n\n' + r.unchanged.map(u => u.field + '\n  wanted: ' + u.wanted + '\n  stored: ' + u.stored).join('\n\n') + '\n\nPlease send this to Claude.');
+    }
     if (onDone) await onDone(r);
     return true;
   };
@@ -6295,6 +6339,7 @@ async function openFix(filename) {
   catch (e) { host.textContent = 'Error: ' + e.message; return; }
   if (entry.error) { host.textContent = entry.error; return; }
   const foot = _el('div', 'margin-top:10px;display:flex;gap:8px;justify-content:flex-end');
+  foot.className = 'fix-foot';
   const done = async () => { document.getElementById('fix-overlay')?.remove(); await loadReferences(); refreshPenCount(); };
   const apply = renderFixEntry(entry, host, done);
   if (apply) {
@@ -6466,3 +6511,100 @@ function attachRefPicker(inputId) {
 }
 
 setTimeout(refreshPenCount, 2500);
+
+// ── v1.8.25: capture cleanup panel ───────────────────────────────────────────
+// Pass 1 (rules) and pass 2 (library names) run when the panel opens; pass 3
+// (local model) only when asked. Nothing is ticked: every name and word change
+// is the researcher's call. The result is a NEW note; the source never changes.
+async function openCleanup(filename) {
+  const note = (typeof allNotes !== 'undefined' ? allNotes : []).find(n => n._filename === filename) || {};
+  const box = _overlay('cleanup-overlay', '🧹 Clean up — ' + String(note.title || filename).replace(/^\[DRAFT\]\s*/, ''));
+  box.appendChild(_el('div', 'color:var(--muted);font-size:11px;margin-bottom:8px',
+    'Makes a tidied copy as a new note. This note is never changed. Rules handle repeated pages, broken lines, bullets and page anchors; name and word changes below are only applied if you tick them. The new note ends with a Cleanup record listing every change.'));
+  const host = _el('div', '', 'Running the rules…'); box.appendChild(host);
+  let e;
+  try { e = await (await fetch('/api/notes/' + encodeURIComponent(filename) + '/cleanup/preview', { method: 'POST' })).json(); }
+  catch (err) { host.textContent = 'Error: ' + err.message; return; }
+  if (e.error) { host.textContent = e.error; return; }
+  renderCleanup(filename, e, host);
+}
+
+function renderCleanup(filename, e, host) {
+  host.innerHTML = '';
+  const st = e.stats || {};
+  const rep = (st.repeated_pages_removed || []).map(r => 'p. ' + r.page + ' (= p. ' + r.repeats + ')').join(', ');
+  host.appendChild(_el('div', 'font-size:11px;margin-bottom:8px',
+    'Rules: ' + (st.scan_pages || 0) + ' scan pages · repeated pages removed: ' + (rep || 'none') + ' · ' +
+    (st.lines_joined || 0) + ' broken lines rejoined · ' + (st.bullets || 0) + ' bullets · ' +
+    (st.book_page_refs || 0) + ' book page refs marked [book p. N] · ' + (st.notebook_page_numbers || 0) + ' notebook page numbers kept [nb p. N]'));
+  const props = e.proposals || [];
+  const checks = [];
+  const names = props.filter(p => p.kind === 'name'), words = props.filter(p => p.kind === 'word');
+  function section(title, help, list) {
+    host.appendChild(_el('div', 'font-weight:bold;margin-top:8px', title));
+    host.appendChild(_el('div', 'font-size:10px;color:var(--muted);margin-bottom:4px', help));
+    if (!list.length) { host.appendChild(_el('div', 'font-size:11px;color:var(--muted)', 'none')); return; }
+    list.forEach(p => {
+      const row = _el('label', 'display:flex;gap:6px;align-items:baseline;padding:2px 0;font-size:11px;cursor:pointer');
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!p.ticked;
+      checks.push({ cb, id: p.id });
+      row.appendChild(cb);
+      row.appendChild(_el('span', 'color:#c94242;text-decoration:line-through', p.from));
+      row.appendChild(_el('span', '', '→'));
+      row.appendChild(_el('span', 'color:var(--verified, #2e8b57)', p.to + (p.kind === 'word' && !p.sure ? ' [?]' : '')));
+      const extra = p.kind === 'name' ? (p.count + '× · ' + (p.refs || []).join(', ') + ' · match ' + p.ratio) : (p.count + '× · ' + (p.sure ? '' : 'model unsure · ') + p.source);
+      row.appendChild(_el('span', 'color:var(--muted);font-size:10px', extra));
+      host.appendChild(row);
+    });
+  }
+  section('Names (library authors)', 'OCR spellings close to an author in your library. Tick the ones that are misreadings.', names);
+  if (names.length > 1) {
+    const all = _el('button', 'font-size:10px;margin:2px 0', 'Tick all names'); all.className = 'btn-secondary';
+    all.onclick = () => checks.filter(c => c.id.startsWith('name:')).forEach(c => c.cb.checked = true);
+    host.appendChild(all);
+  }
+  const m = e.model || {};
+  section('Word corrections (local model)',
+    m.state === 'done' ? (m.suggested + ' suggested by ' + m.model + '; ' + m.rejected + ' rejected for changing more than a word or two' + ((m.errors || []).length ? '; errors: ' + m.errors.join('; ') : '') + '. [?] = the model was unsure.')
+                       : 'Optional and slow (the local model reads every page). Suggestions that add or rewrite text are rejected automatically.', words);
+  if (m.state !== 'done') {
+    const mb = _el('button', 'font-size:10px;margin-top:4px', 'Ask the local model for word corrections'); mb.className = 'btn-secondary';
+    const mp = _el('span', 'font-size:10px;color:var(--muted);margin-left:6px');
+    mb.onclick = async () => {
+      mb.disabled = true;
+      const r = await (await fetch('/api/notes/' + encodeURIComponent(filename) + '/cleanup/model', { method: 'POST' })).json();
+      if (r.error) { mp.textContent = r.error; mb.disabled = false; return; }
+      const poll = setInterval(async () => {
+        const j = await (await fetch('/api/notes/' + encodeURIComponent(filename) + '/cleanup/model')).json();
+        mp.textContent = (j.model || '') + ': ' + (j.done || 0) + ' / ' + (j.total || '?') + ' sections…';
+        if (j.state === 'done' || j.state === 'error') {
+          clearInterval(poll);
+          if (j.state === 'error') { mp.textContent = 'Model error: ' + (j.error || ''); mb.disabled = false; return; }
+          const again = await (await fetch('/api/notes/' + encodeURIComponent(filename) + '/cleanup/preview-state')).json();
+          renderCleanup(filename, again, host);
+        }
+      }, 2000);
+    };
+    host.appendChild(mb); host.appendChild(mp);
+  }
+  host.appendChild(_el('div', 'font-weight:bold;margin-top:10px', 'Preview (rules applied; ticked changes are added when you create the note)'));
+  const pre = _el('div', 'white-space:pre-wrap;font-family:monospace;font-size:10px;max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:4px;padding:6px;background:var(--bg)', e.text || '');
+  host.appendChild(pre);
+  const foot = _el('div', 'margin-top:10px;display:flex;gap:8px;justify-content:flex-end;align-items:center');
+  const msg = _el('span', 'font-size:10px;color:var(--muted)');
+  const go = _el('button', 'font-size:11px', 'Create cleaned note'); go.className = 'btn-primary';
+  go.onclick = async () => {
+    go.disabled = true; go.textContent = 'Writing…';
+    const accept = checks.filter(c => c.cb.checked).map(c => c.id);
+    let r;
+    try { r = await (await fetch('/api/notes/' + encodeURIComponent(filename) + '/cleanup/apply', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ accept }) })).json(); }
+    catch (err) { r = { error: err.message }; }
+    if (r.error) { msg.style.color = '#c94242'; msg.textContent = r.error; go.disabled = false; go.textContent = 'Create cleaned note'; return; }
+    msg.style.color = 'var(--verified, #2e8b57)';
+    msg.textContent = '✓ Created ' + r.filename + ' (' + r.applied + ' name/word changes). The original note is unchanged.';
+    go.textContent = 'Done';
+    if (typeof loadNotes === 'function') loadNotes();
+  };
+  foot.appendChild(msg); foot.appendChild(go);
+  host.appendChild(foot);
+}

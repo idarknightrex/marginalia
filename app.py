@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.24.1204-2235
+Marginalia — app.py  v1.8.25.1204-2245
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,26 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.25 changes (odd: dead route audit, no new orphans):
+  - Capture cleanup ("tidy scanned notes"): 🧹 Clean up on note cards makes
+    a NEW note (cleaned_from, original copied, Cleanup record section); the
+    source note never changes. Pass 1 rules: repeated scan pages removed,
+    broken lines rejoined (incl. hyphenation), bullets, [scan p. N] and
+    [nb p. N] anchors, [book p. N] marks. Pass 2: OCR names close to a
+    library author surname (Battista -> Battiste), unticked, with the ref.
+    Pass 3 (optional, background): local model word corrections, unticked,
+    [?] if unsure; anything that adds or rewrites more than a word or two is
+    rejected. Routes /api/notes/<f>/cleanup/{preview,preview-state,model,apply}
+  - Year mismatch: Fix offers "change the year" or "keep it" (key_year_ok,
+    per-ref, stops the warning); alternatives grouped, both ticked = refused
+  - Suggest keywords (local model) in Fix: from title + abstract, prefers
+    library terms, nothing ticked; keywords_source "model" when accepted
+  - Scan page jump on notes with an original (select -> #page=N)
+  - _read_refs_light returns all frontmatter (was cite_key only: library
+    vocabulary and author lists were silently empty in 1.8.24)
+  - Fix apply verifies its writes; entities decoded until stable (from
+    1.8.24.1204-2243)
 
 v1.8.24.1204-2235 patch:
   - Name suffixes (Jr., Sr., II, III, IV): "Allen, J. L., Jr." is one
@@ -252,7 +272,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.24.1204-2235"
+APP_VERSION = "1.8.25.1204-2245"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -934,9 +954,22 @@ def _norm_date(raw: str) -> str:
 
 
 def _decode_entities(v):
-    """Decode HTML entities (&amp; → &) in a string; other types pass through."""
+    """Decode HTML entities (&amp; → &) in a string; other types pass through.
+
+    v1.8.24 patch: repeated until stable, because some records arrive
+    double-encoded (&amp;amp;), and one pass left "&amp;" behind.
+    """
     import html as _html
-    return _html.unescape(v) if isinstance(v, str) and "&" in v else v
+    if not isinstance(v, str):
+        return v
+    for _ in range(4):
+        if "&" not in v:
+            break
+        nv = _html.unescape(v)
+        if nv == v:
+            break
+        v = nv
+    return v
 
 
 def _drop_non_authors(authors: str) -> str:
@@ -974,18 +1007,24 @@ def _existing_cite_keys() -> set:
 
 
 def _read_refs_light() -> list:
-    """Frontmatter-only read (cite_key and filename) for key collision checks."""
+    """Frontmatter-only read (no body sections, no audit) of every ref.
+
+    v1.8.25: returns all frontmatter keys. It used to return only cite_key,
+    so the library-vocabulary check (v1.8.24 Fix) and the author list for
+    capture cleanup silently came up empty.
+    """
     out = []
     for fp in REFERENCES_DIR.glob("*.md"):
         try:
             head = fp.read_text(encoding="utf-8").split("---", 2)
-            ck = ""
+            meta = {"cite_key": ""}
             if len(head) >= 3:
                 for line in head[1].splitlines():
-                    if line.startswith("cite_key: "):
-                        ck = line.split(": ", 1)[1].strip()
-                        break
-            out.append({"cite_key": ck, "_filename": fp.name})
+                    if ": " in line:
+                        k, v = line.split(": ", 1)
+                        meta[k.strip()] = _unquote_fm(v.strip()) if "_unquote_fm" in globals() else v.strip()
+            meta["_filename"] = fp.name
+            out.append(meta)
         except Exception:
             pass
     return out
@@ -2172,7 +2211,7 @@ def _audit_ref(ref: dict) -> list:
         # is wrong (or online-first vs print year). A key with no year is fine.
         yr = str(ref.get("year") or "").strip()[:4]
         key_years = re.findall(r"(?<!\d)(1[5-9]\d{2}|20\d{2})(?!\d)", ek)
-        if re.match(r"^\d{4}$", yr) and key_years and yr not in key_years:
+        if re.match(r"^\d{4}$", yr) and key_years and yr not in key_years and str(ref.get("key_year_ok") or "") != "true":
             flag("cite_key", "warning", f"review: year mismatch — the cite key says {key_years[0]}, the record says {yr}. Check which year is right; the key itself can stay as it is")
 
     # Report / thesis (block I3)
@@ -3084,7 +3123,7 @@ def update_reference(ref_filename):
     tracked = ["title","authors","year","source_type","url_doi","cite_key",
                "journal","volume","issue","pages","publisher",
                "physical_holding","holding_location","verification_status","reading_status","needs_review","keywords",
-               "genre","secondary_citation","cited_via","accessed","doi_none","isbn"]
+               "genre","secondary_citation","cited_via","accessed","doi_none","isbn","key_year_ok"]
     for field in tracked:
         if field in data:
             val = str(data[field]).strip() if data[field] is not None else ""
@@ -3119,7 +3158,7 @@ def update_reference(ref_filename):
                 # unchanged stored value is left exactly as it was.
                 _d = _norm_doi(val)
                 val = _d or ((_clean_url(val) or val) if val.startswith("http") else val)
-            if field in ("secondary_citation", "doi_none"):
+            if field in ("secondary_citation", "doi_none", "key_year_ok"):
                 val = "true" if val.lower() in ("true", "1", "yes") else ""
             if field == "accessed" and val:
                 val = _norm_date(val) or val
@@ -5875,8 +5914,8 @@ def _given_first_to_surname(tok: str) -> str:
 def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
     """Proposals for one ref. Reads the ref; never writes anything."""
     props = []
-    def add(field, kind, proposed="", source="rule", ticked=False, note="", candidates=None, keywords_source=""):
-        props.append({"id": f"{field}:{len(props)}", "field": field, "kind": kind,
+    def add(field, kind, proposed="", source="rule", ticked=False, note="", candidates=None, keywords_source="", group=""):
+        props.append({"id": f"{field}:{len(props)}", "field": field, "kind": kind, "group": group,
                       "current": str(ref.get(field, "") or "") if field and not field.startswith("_") else "",
                       "proposed": proposed, "source": source, "ticked": bool(ticked), "note": note,
                       "candidates": candidates or [], "keywords_source": keywords_source})
@@ -5947,6 +5986,10 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
                 add("keywords", "set", "", "rule: clear placeholder", True, f"\"{kw}\" is not a keyword.")
             else:
                 add("keywords", "info", note="No keywords found at OpenAlex or Open Library. Type your own in Edit.")
+        _basis = (ref.get("abstract") or "").strip() or (ref.get("annotation") or "").strip()
+        if not filled and len(_basis) >= 150:
+            add("keywords", "action", "suggest_keywords",
+                note="Ask a local model for 3 to 6 keywords from the title and abstract (prefers terms already in your library; nothing ticked).")
 
     # ── DOI / citation fields ──────────────────────────────────────────────
     if has("citation fields blank") and doi and network:
@@ -6057,7 +6100,13 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
             add("cite_key", "set", m.group(1), "rule: legal cite key", False,
                 "Renaming a key breaks documents that cite the old one. Change it in Zettlr first, then apply.")
     for r in has("year mismatch"):
-        add("year", "info", note="The cite key and the record disagree on the year. If the record is wrong, change the year in Edit; the key can stay (renaming it breaks documents that cite it). Online-first and print years often differ by one.")
+        m = re.search(r"cite key says (\d{4}), the record says (\d{4})", r)
+        if m:
+            add("year", "set", m.group(1), "rule: year from cite key", False, group="year_mismatch", note=
+                f"Tick this if {m.group(1)} is the right year (the record is wrong). Online-first and print years often differ by one.")
+            add("key_year_ok", "set", "true", "researcher", False, group="year_mismatch", note=
+                f"Tick this instead if {m.group(2)} is right: the key keeps its year (renaming breaks documents) and this warning stops. Tick one, not both.")
+        break
     if has("thesis has no genre"):
         add("genre", "pick", "", "rule", False, "Which kind of thesis?", candidates=["Master's thesis", "PhD thesis"])
     for r in has("possible duplicate of"):
@@ -6171,7 +6220,11 @@ def pen_apply():
             continue
         if p["field"] in fields_seen:
             return jsonify({"error": f"two changes to {p['field']} ticked; untick one"}), 409
+        if p.get("group") and p["group"] in fields_seen:
+            return jsonify({"error": "two alternatives for the same issue are ticked (e.g. change the year AND keep it); untick one"}), 409
         fields_seen.add(p["field"])
+        if p.get("group"):
+            fields_seen.add(p["group"])
         if p["kind"] == "set":
             val = p["proposed"]
         elif p["kind"] == "choose":
@@ -6197,9 +6250,31 @@ def pen_apply():
         code = resp[1] if isinstance(resp, tuple) else 200
         if code != 200:
             return jsonify({"error": "save failed", "detail": (resp[0] if isinstance(resp, tuple) else resp).get_json()}), code
-    entry["proposals"] = [p for p in entry["proposals"] if p["id"] not in applied]
+    # v1.8.24 patch (Raj: "it did on one and not the other"): check the
+    # write instead of trusting it. Each applied field is re-read; a field
+    # that did not end up with the new value is reported, not hidden.
+    after = next((r for r in read_all_references() if r.get("_filename") == ref_filename), {}) or {}
+    unchanged = []
+    for g in groups.values():
+        for f, v in g.items():
+            if f.startswith("_"):
+                continue
+            want, got = str(v or "").strip(), str(after.get(f, "") or "").strip()
+            if f == "keywords":
+                want = normalise_keywords(want)
+            if f == "isbn":
+                want = _norm_isbn(want) or want
+            if f in ("annotation", "abstract") and not want:
+                continue
+            if want != got:
+                unchanged.append({"field": f, "wanted": want[:120], "stored": got[:120]})
+    # Alternatives for one issue (year mismatch: change the year OR keep it)
+    # leave together: applying one drops the others.
+    done_groups = {p.get("group") for p in entry["proposals"] if p["id"] in applied and p.get("group")}
+    entry["proposals"] = [p for p in entry["proposals"] if p["id"] not in applied and not (p.get("group") and p["group"] in done_groups)]
     _pen_save(entry)
-    return jsonify({"status": "applied", "applied": applied, "remaining": _pending(entry)})
+    return jsonify({"status": "applied" if not unchanged else "partly", "applied": applied,
+                    "unchanged": unchanged, "remaining": _pending(entry)})
 
 
 @app.route("/api/pen/reject", methods=["POST"])
@@ -6257,6 +6332,477 @@ def fix_batch():
                        "started_at": datetime.now(timezone.utc).isoformat(), "finished_at": ""})
     threading.Thread(target=_fix_batch_worker, args=(files,), name="marginalia-fix", daemon=True).start()
     return jsonify(_fix_batch)
+
+
+# ─── Capture cleanup (v1.8.25) ───────────────────────────────────────────────
+# "Tidy scanned notes" — an old hope (handoff item 3, Dec 4). The source note
+# (raw OCR) is NEVER modified; the result is a new note linked to it (and to
+# its original scan), with a Cleanup record section listing every change.
+#   Pass 1, rules, no model: repeated scan pages removed, broken lines
+#           rejoined, bullets normalised, scan pages and notebook page
+#           numbers kept as anchors, book page references marked.
+#   Pass 2, library as dictionary, no model: OCR'd names close to an author
+#           surname in the library are proposed (unticked) with the ref.
+#   Pass 3, local model, optional and slow: word-level OCR corrections,
+#           unticked, "[?]" when the model is unsure. A suggestion that adds
+#           or rewrites more than a word or two is rejected outright (the
+#           Gemini version added a Friston comparison and reading lists the
+#           researcher never wrote, and dropped his asides).
+
+import difflib as _difflib
+import unicodedata as _ud
+
+CLEAN_DIR = PEN_DIR / "notes"
+CLEAN_DIR.mkdir(parents=True, exist_ok=True)
+_SCAN_MARK = re.compile(r"^\s*(?:-{2,}\s*Page\s+(\d{1,4})\s*-{2,}|\[scan p\. (\d{1,4})\])\s*$", re.IGNORECASE)
+_BULLET = re.compile(r"^\s*(?:[-*•·◦▪→>]|\d{1,2}[.)]|[a-z][.)])\s+")
+_BOOK_PAGE = re.compile(r"(?<![\w\[])(?:pp?|pg)\.?\s?(\d{1,4}(?:\s?[-–]\s?\d{1,4})?)\b(?!\])")
+_NB_PAGE = re.compile(r"^\s*(\d{1,3})\s*$")
+_WORDS_CACHE = {}
+
+
+def _clean_path(note_filename: str):
+    if not note_filename or "/" in note_filename or "\\" in note_filename or ".." in note_filename or not note_filename.endswith(".md"):
+        return None
+    p = (CLEAN_DIR / (note_filename[:-3] + ".json")).resolve()
+    return p if CLEAN_DIR.resolve() in p.parents else None
+
+
+def _read_note(note_filename: str):
+    """(meta, body_text) of a note, or (None, None)."""
+    if not _clean_path(note_filename):
+        return None, None
+    fp = (NOTES_DIR / note_filename).resolve()
+    if NOTES_DIR.resolve() not in fp.parents or not fp.exists():
+        return None, None
+    parts = fp.read_text(encoding="utf-8").split("---", 2)
+    if len(parts) < 3:
+        return None, None
+    meta = {}
+    for line in parts[1].strip().splitlines():
+        if ": " in line:
+            k, v = line.split(": ", 1)
+            meta[k.strip()] = v.strip()
+    body = parts[2]
+    text = body.split("## What I'm sitting with", 1)[1].split("\n## ", 1)[0].strip() if "## What I'm sitting with" in body else body.strip()
+    return meta, text
+
+
+def _norm_cmp(t: str) -> str:
+    t = _ud.normalize("NFKD", t.lower())
+    return re.sub(r"[^a-z0-9]+", " ", "".join(c for c in t if not _ud.combining(c))).strip()
+
+
+def _cleanup_pass1(text: str) -> dict:
+    """Rules only. Returns {text, stats, pages}."""
+    pages, cur, cur_no = [], [], None
+    for line in text.splitlines():
+        m = _SCAN_MARK.match(line)
+        if m:
+            if cur or cur_no is not None:
+                pages.append((cur_no, "\n".join(cur)))
+            cur, cur_no = [], int(m.group(1) or m.group(2))
+        else:
+            cur.append(line)
+    pages.append((cur_no, "\n".join(cur)))
+    pages = [(n, t) for n, t in pages if t.strip() or n is not None]
+
+    # Repeated scan pages (the same notebook page photographed twice).
+    kept, repeats = [], []
+    norms = []
+    for n, t in pages:
+        nt = _norm_cmp(t)
+        dup = None
+        if len(nt) > 80:
+            for (kn, _), kt in zip(kept, norms):
+                sm = _difflib.SequenceMatcher(None, nt, kt, autojunk=False)
+                if sm.real_quick_ratio() >= 0.9 and sm.quick_ratio() >= 0.9 and sm.ratio() >= 0.9:
+                    dup = kn
+                    break
+        if dup is not None:
+            repeats.append({"page": n, "repeats": dup})
+        else:
+            kept.append((n, t))
+            norms.append(nt)
+
+    joined = bullets = book_refs = nb_pages = 0
+    out = []
+    for n, t in kept:
+        if n is not None:
+            out.append(f"[scan p. {n}]")
+        lines = [l.rstrip() for l in t.splitlines()]
+        para = []
+        def flush():
+            if para:
+                out.append(" ".join(para))
+                para.clear()
+        for idx, raw in enumerate(lines):
+            s = raw.strip()
+            if not s:
+                flush(); out.append("")
+                continue
+            m = _NB_PAGE.match(s)
+            if m and (idx <= 1 or idx >= len(lines) - 2):
+                flush(); out.append(f"[nb p. {m.group(1)}]"); nb_pages += 1
+                continue
+            if _BULLET.match(s):
+                flush()
+                para.append("- " + _BULLET.sub("", s, count=1).strip())
+                bullets += 1
+                continue
+            if para:
+                prev = para[-1]
+                if prev.endswith("-") and s[:1].islower():
+                    para[-1] = prev[:-1] + s; joined += 1
+                    continue
+                if not re.search(r"[.!?:;)\]\"”]$", prev) and (s[:1].islower() or s[:1] in "(,&"):
+                    para[-1] = prev + " " + s; joined += 1
+                    continue
+                flush()
+            para.append(s)
+        flush()
+        out.append("")
+    cleaned = "\n".join(out)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip() + "\n"
+    def _bp(m):
+        nonlocal book_refs
+        book_refs += 1
+        return f"[book p. {m.group(1).replace(' ', '')}]"
+    cleaned = _BOOK_PAGE.sub(_bp, cleaned)
+    return {"text": cleaned, "pages": [n for n, _ in kept if n is not None],
+            "stats": {"scan_pages": len(pages), "repeated_pages_removed": repeats, "lines_joined": joined,
+                      "bullets": bullets, "book_page_refs": book_refs, "notebook_page_numbers": nb_pages}}
+
+
+def _english_words() -> set:
+    if "w" not in _WORDS_CACHE:
+        ws = set()
+        for p in ("/usr/share/dict/words", "/usr/dict/words"):
+            try:
+                ws = {w.strip().lower() for w in open(p, encoding="utf-8", errors="ignore") if w.strip()}
+                break
+            except Exception:
+                continue
+        _WORDS_CACHE["w"] = ws
+    return _WORDS_CACHE["w"]
+
+
+def _author_vocab() -> dict:
+    """{normalised surname: {name, refs:[label]}} from every author in the library."""
+    voc = {}
+    for r in _read_refs_light():
+        for tok in _split_authors(r.get("authors", "") or ""):
+            if _is_institution_token(tok) or tok.startswith("{"):
+                continue
+            base = _split_suffix(tok)[0]
+            sur = base.split(",")[0].strip() if "," in base else (base.split()[-1] if base.split() else "")
+            sur = sur.strip(" .;")
+            key = _norm_cmp(sur).replace(" ", "")
+            if len(key) < 3:
+                continue
+            e = voc.setdefault(key, {"name": sur, "refs": []})
+            lab = f"{sur} {r.get('year', '')} @{_export_cite_key(r)[0]}"
+            if lab not in e["refs"] and len(e["refs"]) < 3:
+                e["refs"].append(lab)
+    return voc
+
+
+def _cleanup_pass2(text: str) -> list:
+    """Names in the notes that are close to (but not) a library author surname."""
+    voc = _author_vocab()
+    if not voc:
+        return []
+    keys = list(voc.keys())
+    eng = _english_words()
+    lower_words = set(re.findall(r"\b[a-z][a-z'’\-]{2,}\b", text))
+    seen, props = set(), []
+    for w in re.findall(r"\b[A-ZÀ-Ý][\wÀ-ÿ'’\-]{2,}\b", text):
+        if w in seen:
+            continue
+        seen.add(w)
+        k = _norm_cmp(w).replace(" ", "")
+        if len(k) < 4 or k in voc or w.lower() in lower_words or w.lower() in eng:
+            continue
+        m = _difflib.get_close_matches(k, keys, n=1, cutoff=0.78)
+        if not m:
+            continue
+        e = voc[m[0]]
+        if e["name"].lower() == w.lower():
+            continue
+        ratio = round(_difflib.SequenceMatcher(None, k, m[0]).ratio(), 2)
+        props.append({"id": f"name:{len(props)}", "kind": "name", "from": w, "to": e["name"], "ratio": ratio,
+                      "count": len(re.findall(r"(?<![\w-])" + re.escape(w) + r"(?![\w-])", text)),
+                      "refs": e["refs"], "ticked": False, "source": "library authors"})
+    props.sort(key=lambda p: -p["ratio"])
+    return props
+
+
+def _clean_load(note_filename: str) -> dict:
+    p = _clean_path(note_filename)
+    if p and p.exists():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def _clean_save(note_filename: str, entry: dict):
+    p = _clean_path(note_filename)
+    if p:
+        entry["updated_at"] = datetime.now(timezone.utc).isoformat()
+        p.write_text(json.dumps(entry, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+@app.route("/api/notes/<note_filename>/cleanup/preview", methods=["POST"])
+def cleanup_preview(note_filename):
+    """Passes 1 and 2 (rules and library names). Writes the review file only."""
+    meta, text = _read_note(note_filename)
+    if meta is None:
+        return jsonify({"error": "Note not found"}), 404
+    if len(text) < 40:
+        return jsonify({"error": "Nothing to clean: the note body is nearly empty"}), 400
+    p1 = _cleanup_pass1(text)
+    old = _clean_load(note_filename)
+    props = _cleanup_pass2(p1["text"])
+    model = {"state": "not run"}
+    if old.get("text") == p1["text"]:
+        # Same notes as last time: keep the (slow) model suggestions.
+        props += [p for p in old.get("proposals", []) if p.get("kind") == "word"]
+        model = old.get("model", model)
+    entry = {"note": note_filename, "title": meta.get("title", ""), "original": meta.get("original", ""),
+             "text": p1["text"], "stats": p1["stats"], "pages": p1["pages"], "proposals": props, "model": model}
+    _clean_save(note_filename, entry)
+    return jsonify(entry)
+
+
+@app.route("/api/notes/<note_filename>/cleanup/preview-state", methods=["GET"])
+def cleanup_preview_state(note_filename):
+    """The stored review (after the model pass), without re-running anything."""
+    if not _clean_path(note_filename):
+        return jsonify({"error": "Invalid filename"}), 400
+    e = _clean_load(note_filename)
+    return jsonify(e) if e else (jsonify({"error": "Run the preview first"}), 404)
+
+
+_CLEAN_PROMPT = """You are correcting OCR errors in a researcher's handwritten reading notes.
+Return ONLY a JSON array, nothing else. Each item: {{"from": "<text exactly as it appears>", "to": "<corrected text>", "sure": true or false}}.
+Rules:
+- Only fix words the OCR clearly misread: garbled letters, misspelled words, misread names.
+- Never rephrase, summarise, add, remove, reorder or explain anything. Never fix grammar or style.
+- "from" must be copied exactly from the notes, one to three words.
+- If you are not sure of the right word, set "sure": false.
+- If nothing needs fixing, return [].
+
+NOTES:
+{chunk}
+"""
+
+_clean_jobs = {}
+
+
+def _model_for_cleanup() -> str:
+    local_cfg = load_settings().get("models", {}).get("local", {})
+    return local_cfg.get("cleanup") or local_cfg.get("general") or "llama3.1:8b"
+
+
+def _valid_correction(c, chunk: str):
+    """A correction is kept only if it is a word-level change of text that is there."""
+    if not isinstance(c, dict):
+        return None
+    f, t = str(c.get("from") or "").strip(), str(c.get("to") or "").strip()
+    if not f or not t or f == t or "\n" in f or "\n" in t or len(f) > 60 or len(t) > 60:
+        return None
+    if f not in chunk:
+        return None
+    if len(t.split()) > len(f.split()) + 1 or len(f.split()) > 3:
+        return None
+    if _difflib.SequenceMatcher(None, f.lower(), t.lower()).ratio() < 0.45:
+        return None
+    return {"from": f, "to": t, "sure": bool(c.get("sure", True))}
+
+
+def _cleanup_model_worker(note_filename: str, model: str):
+    job = _clean_jobs[note_filename]
+    try:
+        entry = _clean_load(note_filename)
+        text = entry.get("text", "")
+        chunks, cur = [], ""
+        for para in text.split("\n\n"):
+            if len(cur) + len(para) > 1800 and cur:
+                chunks.append(cur); cur = ""
+            cur += para + "\n\n"
+        if cur.strip():
+            chunks.append(cur)
+        job.update({"total": len(chunks), "done": 0})
+        found, rejected = [], 0
+        for ch in chunks:
+            try:
+                raw = call_ollama(model, _CLEAN_PROMPT.format(chunk=ch), unload_after=False)
+                raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+                m = re.search(r"\[.*\]", raw, re.DOTALL)
+                items = json.loads(m.group(0)) if m else []
+            except Exception as e:
+                job.setdefault("errors", []).append(str(e)[:200])
+                items = []
+            for c in items if isinstance(items, list) else []:
+                v = _valid_correction(c, ch)
+                if v is None:
+                    rejected += 1
+                elif not any(x["from"] == v["from"] and x["to"] == v["to"] for x in found):
+                    found.append(v)
+            job["done"] += 1
+        entry = _clean_load(note_filename)
+        props = [p for p in entry.get("proposals", []) if p.get("kind") != "word"]
+        names_from = {p["from"] for p in props}
+        for v in found:
+            if v["from"] in names_from:
+                continue
+            props.append({"id": f"word:{len(props)}", "kind": "word", "from": v["from"], "to": v["to"],
+                          "sure": v["sure"], "ticked": False, "source": f"local model ({model})",
+                          "count": entry.get("text", "").count(v["from"])})
+        entry["proposals"] = props
+        entry["model"] = {"state": "done", "model": model, "suggested": len(found), "rejected": rejected,
+                          "errors": job.get("errors", [])[:5]}
+        _clean_save(note_filename, entry)
+        job["state"] = "done"
+    except Exception as e:
+        job.update({"state": "error", "error": str(e)[:300]})
+
+
+@app.route("/api/notes/<note_filename>/cleanup/model", methods=["POST", "GET"])
+def cleanup_model(note_filename):
+    """Pass 3 (local model). POST starts it in the background; GET is progress."""
+    if not _clean_path(note_filename):
+        return jsonify({"error": "Invalid filename"}), 400
+    if request.method == "GET":
+        return jsonify(_clean_jobs.get(note_filename, {"state": "not run"}))
+    if not _clean_load(note_filename).get("text"):
+        return jsonify({"error": "Run the preview first"}), 400
+    if any(j.get("state") == "running" for j in _clean_jobs.values()):
+        return jsonify({"error": "A model cleanup is already running"}), 409
+    model = _model_for_cleanup()
+    _clean_jobs[note_filename] = {"state": "running", "model": model, "done": 0, "total": 0}
+    threading.Thread(target=_cleanup_model_worker, args=(note_filename, model), name="marginalia-cleanup", daemon=True).start()
+    return jsonify(_clean_jobs[note_filename])
+
+
+@app.route("/api/notes/<note_filename>/cleanup/apply", methods=["POST"])
+def cleanup_apply(note_filename):
+    """Write the cleaned note. The source note is never touched.
+
+    Body: {accept: [proposal ids]}. Only proposals stored by the preview or
+    the model pass can be applied; the client cannot send replacement text.
+    """
+    meta, _ = _read_note(note_filename)
+    entry = _clean_load(note_filename)
+    if meta is None or not entry.get("text"):
+        return jsonify({"error": "Run the preview first"}), 400
+    accept = set((request.json or {}).get("accept") or [])
+    text = entry["text"]
+    applied = []
+    for p in entry.get("proposals", []):
+        if p["id"] not in accept:
+            continue
+        pat = re.compile(r"(?<![\w-])" + re.escape(p["from"]) + r"(?![\w-])")
+        to = p["to"] + ("" if p.get("sure", True) else " [?]")
+        text, n = pat.subn(lambda _m: to, text)
+        if n:
+            applied.append(f"- {p['from']} → {to} ({n}×, {p['source']})")
+    st = entry.get("stats", {})
+    rec = [f"Cleaned {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} from [[{note_filename}]]. The source note is unchanged.",
+           f"- Scan pages: {st.get('scan_pages', 0)}; repeated pages removed: " +
+           (", ".join(f"p. {r['page']} (= p. {r['repeats']})" for r in st.get("repeated_pages_removed", [])) or "none"),
+           f"- Broken lines rejoined: {st.get('lines_joined', 0)}; bullets normalised: {st.get('bullets', 0)}; "
+           f"book page references marked: {st.get('book_page_refs', 0)}; notebook page numbers kept: {st.get('notebook_page_numbers', 0)}",
+           "- Word and name changes accepted:" + ("" if applied else " none")] + applied
+    title = re.sub(r"^\[DRAFT\]\s*", "", meta.get("title", "") or "Note").strip() + " (cleaned)"
+    slug = "".join(c for c in "-".join(title.lower().split()[:5]) if c.isalnum() or c == "-")
+    ts = datetime.now(timezone.utc)
+    fname = f"note_{ts.strftime('%Y-%m-%d_%H-%M')}_{slug[:30]}.md"
+    if (NOTES_DIR / fname).exists():
+        fname = fname[:-3] + "_" + uuid.uuid4().hex[:4] + ".md"
+    orig = meta.get("original", "") if _attachment_path(meta.get("original", "")) else ""
+    content = f"""---
+id: {uuid.uuid4()}
+title: {title}
+source: {meta.get("source", "")}
+project: {meta.get("project", "")}
+writing: {meta.get("writing", "")}
+{("original: " + orig + chr(10)) if orig else ""}cleaned_from: {note_filename}
+status: active
+created_at: {ts.isoformat()}
+updated_at: {ts.isoformat()}
+---
+
+## What I'm sitting with
+{text.strip()}
+
+## Questions it raised
+<!-- Questions this reading or thought provoked -->
+
+## Connections I'm noticing
+<!-- Links to other ideas, sources, or threads -->
+
+## Cleanup record
+{chr(10).join(rec)}
+"""
+    (NOTES_DIR / fname).write_text(content, encoding="utf-8")
+    return jsonify({"status": "created", "filename": fname, "applied": len(applied)})
+
+
+# ── Model keyword suggestions (last resort; unticked) ────────────────────────
+
+@app.route("/api/fix/<ref_filename>/suggest-keywords", methods=["POST"])
+def fix_suggest_keywords(ref_filename):
+    """Local model proposes 3-6 keywords from title + abstract, preferring terms
+    already in the library. Goes to the pen unticked; never written directly."""
+    if not _pen_path(ref_filename):
+        return jsonify({"error": "Invalid filename"}), 400
+    ref = next((r for r in read_all_references() if r.get("_filename") == ref_filename), None)
+    if ref is None:
+        return jsonify({"error": "Reference not found"}), 404
+    basis = (ref.get("abstract") or "").strip() or (ref.get("annotation") or "").strip()
+    if len(basis) < 150:
+        return jsonify({"error": "Not enough to suggest from: this ref has no abstract. Add one (Search Index) or type keywords."}), 400
+    vocab = _library_vocab()
+    counts = {}
+    for r in _read_refs_light():
+        for t in normalise_keywords(r.get("keywords") or "").split(","):
+            t = t.strip()
+            if t and not _keywords_junk(r.get("keywords") or ""):
+                counts[t] = counts.get(t, 0) + 1
+    common = [t.replace("-", " ") for t, _ in sorted(counts.items(), key=lambda x: -x[1])[:150]]
+    model = _model_for_cleanup()
+    prompt = ("Suggest 3 to 6 keywords for this academic source. Prefer terms from the researcher's existing list "
+              "when they fit; add a new term only when none fits. Return ONLY a JSON array of strings.\n\n"
+              f"EXISTING LIST: {', '.join(common)}\n\nTITLE: {_decode_entities(ref.get('title', ''))}\n\n"
+              f"ABSTRACT: {basis[:2500]}\n")
+    try:
+        raw = re.sub(r"<think>.*?</think>", "", call_ollama(model, prompt), flags=re.DOTALL)
+        m = re.search(r"\[.*?\]", raw, re.DOTALL)
+        items = json.loads(m.group(0)) if m else []
+    except Exception as e:
+        return jsonify({"error": f"Local model failed: {e}"}), 502
+    cands, seen = [], set()
+    for it in items if isinstance(items, list) else []:
+        s = re.sub(r"\s+", " ", str(it)).strip(" .")
+        if not s or len(s) > 40 or len(s.split()) > 5 or s.lower() in seen:
+            continue
+        seen.add(s.lower())
+        cands.append({"value": s, "ticked": False, "in_library": normalise_keywords(s) in vocab})
+    if not cands:
+        return jsonify({"error": "The model returned no usable keywords."}), 502
+    entry = _pen_load(ref_filename)
+    entry.setdefault("ref", ref_filename)
+    entry["proposals"] = [p for p in entry.get("proposals", []) if not (p["field"] == "keywords" and p["kind"] in ("choose", "set"))]
+    entry["proposals"].append({"id": f"keywords:m{len(entry['proposals'])}", "field": "keywords", "kind": "choose",
+                               "current": ref.get("keywords", "") or "", "proposed": "", "source": f"local model ({model})",
+                               "ticked": False, "candidates": cands, "keywords_source": "model",
+                               "note": "Suggested by a local model from the title and abstract. Nothing is ticked: pick what fits. Green border = already a keyword in your library."})
+    entry.update({"title": ref.get("title", ""), "authors": ref.get("authors", ""), "year": str(ref.get("year") or "")})
+    _pen_save(entry)
+    return jsonify(entry)
 
 
 # ─── Trash (v1.8.22) ──────────────────────────────────────────────────────────
