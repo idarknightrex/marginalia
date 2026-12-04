@@ -983,9 +983,16 @@ function renderRefs() {
       } else if (ref.export_key_differs) {
         tip += '. Stored as ' + (ref.cite_key || '') + '; folded to ASCII on export.';
       }
+      // v1.8.23: a secondary ref is not exported; copy the APA "as cited in" form instead
+      let copyText = ref.export_key;
+      if (String(ref.secondary_citation || '').toLowerCase() === 'true') {
+        const apa = apaAsCitedIn(ref);
+        if (apa) { copyText = apa; label = apa; tip = 'Secondary citation — not in the export. Click to copy the APA "as cited in" form for Zettlr.'; }
+        else { label = '@' + ref.export_key + '  (secondary — set cited via to copy the APA form)'; }
+      }
       keyEl.textContent = label;
       keyEl.title = tip;
-      keyEl.onclick = (e) => { e.stopPropagation(); copyCiteKey(ref.export_key, keyEl); };
+      keyEl.onclick = (e) => { e.stopPropagation(); copyCiteKey(copyText, keyEl); };
       left.appendChild(keyEl);
     }
     const badgeGroup = document.createElement('div');
@@ -3265,7 +3272,7 @@ async function silentSave() {
   try {
     await fetch('/api/save-delta', {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ since: window._lastSnapshotAt || null })
+      body: JSON.stringify({})   // v1.8.23: the server tracks its own last-backup marker
     });
     window._lastDeltaAt = new Date().toISOString();
   } catch(e) {}
@@ -4631,7 +4638,7 @@ async function runCapture(file) {
       saveNoteBtn.className = 'btn-primary';
       saveNoteBtn.style.fontSize = '11px';
       saveNoteBtn.textContent = '\u9670 Save as Note';
-      saveNoteBtn.onclick = () => captureToNote(data.full_text || data.text, file.name, note);
+      saveNoteBtn.onclick = () => captureToNote(data.full_text || data.text, file.name, note, data.original || '');
 
       const saveRefBtn = document.createElement('button');
       saveRefBtn.className = 'btn-secondary';
@@ -4655,7 +4662,7 @@ async function runCapture(file) {
   label.textContent = 'Click to choose or drag and drop';
 }
 
-function captureToNote(text, filename, contextNote) {
+function captureToNote(text, filename, contextNote, original) {
   // Pre-fill note editor and switch to Notes tab.
   // Also auto-saves a draft immediately so OCR text is never lost
   // if the researcher navigates away before hitting Save.
@@ -4681,6 +4688,7 @@ function captureToNote(text, filename, contextNote) {
       title:   '[DRAFT] ' + title,
       body:    body,
       source:  filename,
+      original: original || '',   // v1.8.23: link the note to its stored scan
       project: (projectInput && activeProject !== 'all') ? activeProject : '',
       questions_raised: '',
       connections: '',
@@ -4803,6 +4811,23 @@ function renderNotes() {
     deleteBtn.textContent = '\u2715 Delete';
     deleteBtn.onclick = () => deleteNote(note._filename, deleteBtn);
     actions.appendChild(editBtn);
+    // v1.8.23: the original scan/photo behind an OCR note
+    if (note.original) {
+      const ob = document.createElement('a');
+      ob.className = 'ref-action';
+      ob.textContent = '\u{1F4CE} Original';
+      ob.href = '/api/attachments/' + encodeURIComponent(note.original);
+      ob.target = '_blank'; ob.rel = 'noopener';
+      ob.title = 'Open the stored original (add #page=N to the address for a page)';
+      actions.appendChild(ob);
+    } else {
+      const ab = document.createElement('button');
+      ab.className = 'ref-action';
+      ab.textContent = '\u{1F4CE} Attach original';
+      ab.title = 'Attach the scan or photo this note was transcribed from';
+      ab.onclick = () => attachNoteOriginal(note._filename, ab);
+      actions.appendChild(ab);
+    }
     actions.appendChild(deleteBtn);
     card.appendChild(actions);
     list.appendChild(card);
@@ -5831,6 +5856,11 @@ async function checkExportIncomplete() {
     const data = await res.json();
     const bannerEl = document.getElementById('export-incomplete-banner');
     if (!bannerEl) return;
+    const tog = document.getElementById('export-secondary-toggle');
+    if (tog) tog.checked = !!data.export_secondary;
+    const tl = document.getElementById('export-secondary-label');
+    if (tl) tl.textContent = 'Include secondary citations in export' +
+      (!data.export_secondary && data.secondary_excluded ? ' (' + data.secondary_excluded + ' left out now)' : '');
     if (data.flagged && data.flagged > 0) {
       const c = data.counts || {};
       const parts = [];
@@ -5967,10 +5997,69 @@ async function openTrash() {
   document.body.appendChild(overlay);
 }
 
+// ── v1.8.23: attach an original to a note ────────────────────────────────────
+function attachNoteOriginal(filename, btn) {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = '.pdf,.jpg,.jpeg,.png,.webp,.heic';
+  inp.onchange = async () => {
+    const f = inp.files && inp.files[0];
+    if (!f) return;
+    btn.disabled = true; btn.textContent = 'Uploading\u2026';
+    const fd = new FormData(); fd.append('file', f);
+    try {
+      const r = await (await fetch('/api/notes/' + encodeURIComponent(filename) + '/original', { method: 'POST', body: fd })).json();
+      if (r.status !== 'attached') throw new Error(r.error || 'failed');
+      if (typeof loadNotes === 'function') await loadNotes();
+    } catch (e) { alert('Attach failed: ' + e.message); btn.disabled = false; btn.textContent = '\u{1F4CE} Attach original'; }
+  };
+  inp.click();
+}
+
+// ── v1.8.23: export setting for secondary citations ──────────────────────────
+async function setExportSecondary(include) {
+  try {
+    await fetch('/api/settings/export-secondary', { method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ include: !!include }) });
+  } catch (e) {}
+  checkExportIncomplete();
+}
+
+// ── v1.8.23: backup status in the footer ─────────────────────────────────────
+async function refreshBackupStatus() {
+  const el = document.getElementById('backup-status');
+  if (!el) return;
+  try {
+    const d = await (await fetch('/api/backup/status')).json();
+    if (d.last_error) { el.textContent = '\u26A0 backup error'; el.title = d.last_error; el.style.color = '#c0392b'; return; }
+    if (!d.mirror_at) { el.textContent = 'mirror pending'; el.style.color = 'var(--muted)'; return; }
+    const mins = Math.round((Date.now() - Date.parse(d.mirror_at)) / 60000);
+    el.textContent = 'mirror ' + (mins < 1 ? 'just now' : mins + 'm ago');
+    el.style.color = mins > 20 ? '#c9a832' : 'var(--muted)';
+    el.title = 'Live mirror: ' + d.mirror_files + ' files in ' + d.backup_dir + '/live. Delta zips every 30 min.';
+  } catch (e) {}
+}
+setInterval(refreshBackupStatus, 120000);
+setTimeout(refreshBackupStatus, 3000);
+
+// ── v1.8.23: APA "as cited in" for secondary citations ───────────────────────
+// Follows cited_via to the first ref actually read; that ref's key is the one
+// cited (secondary refs are not in the export, so their own keys would fail).
+function apaAsCitedIn(ref) {
+  const byKey = k => (allRefs || []).find(r => (r.export_key || '') === k || (r.cite_key || '') === k);
+  let via = byKey(ref.cited_via || ''), guard = 0;
+  while (via && String(via.secondary_citation || '').toLowerCase() === 'true' && guard++ < 20) via = byKey(via.cited_via || '');
+  if (!via || !via.export_key) return null;
+  const toks = (ref.authors || '').split(';').map(t => t.trim()).filter(Boolean);
+  const sur = t => t.startsWith('{') ? t.replace(/[{}]/g, '') : (t.includes(',') ? t.split(',')[0].trim() : t.split(/\s+/).pop());
+  const names = toks.length === 0 ? 'Anon.' : toks.length === 1 ? sur(toks[0]) : toks.length === 2 ? sur(toks[0]) + ' & ' + sur(toks[1]) : sur(toks[0]) + ' et al.';
+  return '[' + names + ', ' + (ref.year || 'n.d.') + ', as cited in @' + via.export_key + ']';
+}
+
 // v1.8.22: copy a cite key; falls back to a temporary textarea where the
 // Clipboard API is unavailable (plain http on the Tailscale address).
 function copyCiteKey(key, el) {
-  const done = () => { if (!el) return; const t = el.textContent; el.textContent = 'copied @' + key; setTimeout(() => { el.textContent = t; }, 1200); };
+  const done = () => { if (!el) return; const t = el.textContent; el.textContent = 'copied ' + (key.startsWith('[') ? key : '@' + key); setTimeout(() => { el.textContent = t; }, 1200); };
   if (navigator.clipboard && window.isSecureContext) {
     navigator.clipboard.writeText(key).then(done).catch(() => fallback());
   } else { fallback(); }

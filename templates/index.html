@@ -299,6 +299,9 @@
       </div>
     </div>
     <div id="bibtex-panel" style="display:none;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:10px 12px;margin-bottom:10px;font-family:monospace;font-size:11px">
+      <label style="display:block;font-size:10px;color:var(--muted);margin-bottom:6px;cursor:pointer" title="APA: list only sources you read. Secondary citations stay in Marginalia (Intelligence, Writing) and are left out of the BibTeX/CSL export unless this is on.">
+        <input type="checkbox" id="export-secondary-toggle" onchange="setExportSecondary(this.checked)" style="margin-right:4px"><span id="export-secondary-label">Include secondary citations in export</span>
+      </label>
       <div id="export-incomplete-banner" style="display:none;background:#fff3cd;border:1px solid #ffc107;border-radius:3px;padding:7px 10px;margin-bottom:8px;font-size:10px;color:#856404;font-family:var(--font-ui)"></div>
       <div style="color:var(--muted);margin-bottom:8px;font-size:10px;text-transform:uppercase;letter-spacing:.06em">Export</div>
       <div style="margin-bottom:8px">
@@ -1175,6 +1178,7 @@
 <div id="status-bar">
   <span class="status-online">&#9679; Marginalia running</span>
   <span id="session-time">Session: 0m</span>
+  <span id="backup-status" title="Server-side backups: live mirror every 10 min, delta zip every 30 min"></span>
   <span id="utc-clock" style="font-family:monospace;font-size:9px;color:var(--muted)" title="Current UTC time">UTC --:--</span>
   <span class="status-cost" id="cost-display">Claude: $0.0000</span>
   <span class="status-project">v{{ app_version }} &middot; LLM</span>

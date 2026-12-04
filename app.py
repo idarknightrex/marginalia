@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.22.1204-2040
+Marginalia — app.py  v1.8.23.1204-2122
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,17 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.23 changes:
+  - Backups run on the server: delta zip every 30 min of files changed since
+    the last backup (marker file), live unzipped mirror (backup dir /live)
+    every 10 min; no longer depend on an open browser tab; footer status.
+    Captures and attachments now included (captures were never backed up)
+  - Secondary citations left out of BibTeX/CSL export by default (setting);
+    ref card copies the APA "as cited in" form; chain-never-read audit rule
+  - Attach original: OCR uploads kept in canonical/attachments with sha256;
+    notes link to their original; "Attach original" for existing notes
+  - Scanner junk text layers detected; such PDFs go to OCR
 
 v1.8.22.1204-2040 patch:
   - Audit reasons shown on the ref card (not only in a hover tooltip)
@@ -153,13 +164,20 @@ HISTORY_DIR.mkdir(parents=True, exist_ok=True)
 # unlinking it; restore moves it back; only an explicit "empty" removes it
 # for good. Outside REFERENCES_DIR / NOTES_DIR, so nothing in the trash is
 # read as live data. Name: <UTC timestamp>__<original filename>.
+# Attachments (v1.8.23): originals of scanned/multimodal ingests (notebook
+# PDFs, photos). Kept so every transcript can be checked against its page.
+# Never in git (canonical/ and *.pdf are gitignored); backed up by the
+# snapshot/delta zips and the live mirror.
+ATTACH_DIR = CANONICAL_DIR / "attachments"
+ATTACH_DIR.mkdir(parents=True, exist_ok=True)
+
 TRASH_DIR = CANONICAL_DIR / "trash"
 _TRASH_KINDS = {"references": None, "notes": None}   # filled after NOTES_DIR is known
 for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.22.1204-2040"
+APP_VERSION = "1.8.23.1204-2122"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -225,6 +243,19 @@ def load_settings():
 
 def save_settings(data):
     SETTINGS_PATH.write_text(json.dumps(data, indent=2))
+
+
+def _export_includes_secondary() -> bool:
+    """v1.8.23: secondary citations stay out of BibTeX/CSL exports unless
+    the researcher turns this on (APA: cite only what you read)."""
+    try:
+        return bool(load_settings().get("export_secondary", False))
+    except Exception:
+        return False
+
+
+def _is_secondary(ref: dict) -> bool:
+    return str(ref.get("secondary_citation") or "").strip().lower() == "true"
 
 # ─── Canonical file helpers ───────────────────────────────────────────────────
 def write_canonical_reference(data: dict) -> Path:
@@ -1563,6 +1594,16 @@ def index():
 def get_settings():
     return jsonify(load_settings())
 
+@app.route("/api/settings/export-secondary", methods=["POST"])
+def set_export_secondary():
+    """Merge one key into settings (the general POST replaces the whole file)."""
+    data = request.json or {}
+    st = load_settings() or {}
+    st["export_secondary"] = bool(data.get("include", False))
+    save_settings(st)
+    return jsonify({"status": "saved", "export_secondary": st["export_secondary"]})
+
+
 @app.route("/api/settings", methods=["POST"])
 def post_settings():
     save_settings(request.json)
@@ -1978,8 +2019,20 @@ def _audit_cited_via(refs: list) -> dict:
             out.setdefault(fname, []).append({"field": "cited_via", "severity": "warning",
                 "reason": f"review: cited_via \"{via}\" is not a cite key in the library"})
         elif str(target.get("secondary_citation") or "").strip().lower() == "true":
-            out.setdefault(fname, []).append({"field": "cited_via", "severity": "warning",
-                "reason": f"review: chain — \"{via}\" is itself a secondary citation"})
+            # v1.8.23: follow the chain; it must end at a source actually read.
+            seen, cur, ok = set(), target, False
+            while cur is not None and id(cur) not in seen and len(seen) < 20:
+                seen.add(id(cur))
+                if str(cur.get("secondary_citation") or "").strip().lower() != "true":
+                    ok = True
+                    break
+                cur = by_key.get((cur.get("cited_via") or "").strip())
+            if ok:
+                out.setdefault(fname, []).append({"field": "cited_via", "severity": "warning",
+                    "reason": f"review: chain — \"{via}\" is itself a secondary citation"})
+            else:
+                out.setdefault(fname, []).append({"field": "cited_via", "severity": "warning",
+                    "reason": "review: cited_via chain never reaches a source you read (all secondary, missing, or circular)"})
     return out
 
 
@@ -3308,7 +3361,10 @@ def export_bibtex():
 
     lines, errors = [], []
     all_refs = read_all_references()
+    _incl_secondary = _export_includes_secondary()
     for ref in all_refs:
+        if _is_secondary(ref) and not _incl_secondary:
+            continue   # v1.8.23: secondary citations not exported by default
         try:
             # Phase 1–2: cite key exactly as the ref card shows it (v1.8.22)
             slug, _src = _export_cite_key(ref)
@@ -3402,7 +3458,10 @@ def export_csl_json():
     }
     items, errors = [], []
     all_refs = read_all_references()
+    _incl_secondary = _export_includes_secondary()
     for ref in all_refs:
+        if _is_secondary(ref) and not _incl_secondary:
+            continue   # v1.8.23: secondary citations not exported by default
         try:
             # Phase 1–2: cite key exactly as the ref card shows it (v1.8.22)
             slug, _src = _export_cite_key(ref)
@@ -3551,7 +3610,12 @@ def export_incomplete_check():
     refs = read_all_references()
     counts = {"no_doi": 0, "enrichment_failed": 0, "other": 0}
     flagged = []
+    _incl_secondary = _export_includes_secondary()
+    secondary_excluded = 0
     for ref in refs:
+        if _is_secondary(ref) and not _incl_secondary:
+            secondary_excluded += 1
+            continue
         try:
             issues = json.loads(ref.get("audit_issues") or "[]")
         except Exception:
@@ -3584,6 +3648,8 @@ def export_incomplete_check():
         "counts":  counts,
         "refs":    flagged,
         "ok":      len(flagged) == 0,
+        "secondary_excluded": secondary_excluded,
+        "export_secondary": _incl_secondary,
     })
 
 
@@ -4837,6 +4903,9 @@ def scan_pdf_folder():
         except Exception as e:
             results["errors"].append(f"{pdf_path.name}: pdfplumber error — {e}")
 
+        if text_extracted and _text_is_junk(text_extracted):
+            # v1.8.23: scanner-embedded junk OCR is not text; send to OCR.
+            text_extracted = ""
         if not text_extracted:
             needs_ocr = True
             results["ocr_needed"].append(pdf_path.name)
@@ -4894,6 +4963,8 @@ def ocr_capture():
 
     filename  = file.filename.lower()
     file_data = file.read()
+    # v1.8.23: keep the original so the transcript can be checked against it.
+    original_name, original_sha = _save_attachment(file_data, file.filename)
     is_pdf    = filename.endswith(".pdf")
     is_image  = any(filename.endswith(ext) for ext in [".jpg", ".jpeg", ".png", ".webp", ".gif"])
 
@@ -4912,15 +4983,16 @@ def ocr_capture():
                     if t:
                         pages_text.append(t)
                 extracted = "\n".join(pages_text).strip()
-            if extracted:
-                # Typed PDF — no OCR needed
-                capture = _write_capture(extracted, file.filename, source_note, method="pdfplumber")
+            if extracted and not _text_is_junk(extracted):
+                # Typed PDF (v1.8.23: a junk scanner text layer falls through to OCR) — no OCR needed
+                capture = _write_capture(extracted, file.filename, source_note, method="pdfplumber", original=original_name, original_sha=original_sha)
                 return jsonify({
                     "status":   "extracted",
                     "method":   "pdfplumber",
                     "message":  f"Text extracted — {len(pdf.pages)} pages",
                     "text":     extracted[:1000],
                     "capture":  capture,
+                    "original": original_name,
                 })
         except Exception:
             pass  # fall through to Gemma
@@ -4984,7 +5056,7 @@ def ocr_capture():
             method_label = "gemma-ocr"
             page_count = 1
 
-        capture = _write_capture(ocr_text, file.filename, source_note, method=method_label)
+        capture = _write_capture(ocr_text, file.filename, source_note, method=method_label, original=original_name, original_sha=original_sha)
         return jsonify({
             "status":  "ocr_complete",
             "method":  method_label,
@@ -4992,6 +5064,7 @@ def ocr_capture():
             "text":    ocr_text[:1000],
             "full_text": ocr_text,
             "capture": capture,
+            "original": original_name,
         })
 
     except Exception as e:
@@ -4999,7 +5072,7 @@ def ocr_capture():
         return jsonify({"error": f"Gemma OCR failed: {e}", "detail": traceback.format_exc()}), 500
 
 
-def _write_capture(text: str, source_filename: str, note: str, method: str) -> str:
+def _write_capture(text: str, source_filename: str, note: str, method: str, original: str = "", original_sha: str = "") -> str:
     """Write a capture canonical file and return its filename."""
     capture_id = str(uuid.uuid4())
     timestamp  = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H-%M")
@@ -5010,6 +5083,8 @@ created_at: {datetime.now(timezone.utc).isoformat()}
 source_type: capture
 capture_method: {method}
 source_file: {source_filename}
+original: {original}
+original_sha256: {original_sha}
 status: raw-capture
 ---
 
@@ -5075,7 +5150,7 @@ title: {title}
 source: {data.get("source", "")}
 project: {data.get("project", "")}
 writing: {data.get("writing", "")}
-status: active
+{("original: " + data["original"].strip() + chr(10)) if _attachment_path(str(data.get("original") or "").strip()) else ""}status: active
 created_at: {datetime.now(timezone.utc).isoformat()}
 updated_at: {datetime.now(timezone.utc).isoformat()}
 ---
@@ -5149,6 +5224,221 @@ def delete_note(note_filename):
     # v1.8.22: move to trash instead of unlinking.
     trash_name = _move_to_trash(filepath, "notes")
     return jsonify({"status": "deleted", "trashed": True, "trash_name": trash_name})
+
+
+# ─── Backups: server-side delta + live mirror (v1.8.23) ──────────────────────
+# Up to 1.8.22 the browser drove backups (a 30-minute timer in an open,
+# visible tab) and each delta copied everything changed since the last
+# snapshot of that page load — a full library copy every 30 minutes until
+# the first Save & Take a Break. Now the server keeps a marker of its last
+# backup and runs on its own: a delta of files changed since the marker
+# every 30 minutes, and a live, unzipped mirror of canonical/ every 10.
+
+_BACKUP_MARKER = ".last_backup"
+_MIRROR_DIR_NAME = "live"
+_backup_state = {"mirror_at": None, "delta_at": None, "mirror_files": 0, "last_error": ""}
+
+
+def _backup_folders() -> list:
+    return [REFERENCES_DIR, SESSIONS_DIR, NOTES_DIR, PROJECTS_DIR, WRITING_DIR,
+            HISTORY_DIR, TRASH_DIR, CAPTURES_DIR, ATTACH_DIR]
+
+
+def _get_backup_marker():
+    p = BACKUP_DIR / _BACKUP_MARKER
+    try:
+        return datetime.fromisoformat(p.read_text().strip())
+    except Exception:
+        return None
+
+
+def _set_backup_marker(dt):
+    try:
+        (BACKUP_DIR / _BACKUP_MARKER).write_text(dt.isoformat())
+    except Exception:
+        pass
+
+
+def _write_delta() -> dict:
+    """Zip files changed since the last backup marker; move the marker on."""
+    import zipfile
+    now = datetime.now(timezone.utc)
+    since = _get_backup_marker()
+    changed = []
+    for folder in _backup_folders():
+        if folder.exists():
+            for f in folder.rglob("*"):
+                if f.is_file() and (since is None or
+                                    datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc) > since):
+                    changed.append(f)
+    seeds = CANONICAL_DIR / "marginalia-seeds.md"
+    if seeds.exists() and (since is None or datetime.fromtimestamp(seeds.stat().st_mtime, tz=timezone.utc) > since):
+        changed.append(seeds)
+    if not changed:
+        _set_backup_marker(now)
+        return {"ok": True, "message": "No changes since last backup", "files": 0}
+    zipname = f"marginalia-delta-{now.strftime('%Y%m%d-%H%M')}.zip"
+    zippath = BACKUP_DIR / zipname
+    with zipfile.ZipFile(zippath, "w", zipfile.ZIP_DEFLATED) as zf:
+        for f in changed:
+            zf.write(f, f.relative_to(CANONICAL_DIR))
+    _set_backup_marker(now)
+    _backup_state["delta_at"] = now.isoformat()
+    return {"ok": True, "message": f"Delta saved: {zipname} ({len(changed)} files)",
+            "files": len(changed), "path": str(zippath), "saved_at": now.isoformat()}
+
+
+_MIRROR_README = """This folder is a LIVE MIRROR of Marginalia's canonical/ folder.
+
+It is rewritten automatically every few minutes. Do not edit, add, move
+or rename anything here: changes are overwritten or deleted on the next
+sync, and edits from another device make iCloud create conflict copies.
+
+To go back in time, use the marginalia-snapshot / marginalia-delta zips
+in the folder above. This mirror only ever shows the current state.
+"""
+
+
+def _mirror_sync() -> int:
+    """One-way sync canonical/ → BACKUP_DIR/live. Returns files copied.
+
+    Copies files whose size or mtime differ; deletes mirror files whose
+    source is gone, so the mirror matches canonical exactly.
+    """
+    import shutil
+    mirror = BACKUP_DIR / _MIRROR_DIR_NAME
+    mirror.mkdir(parents=True, exist_ok=True)
+    readme = mirror / "README.txt"
+    if not readme.exists():
+        readme.write_text(_MIRROR_README, encoding="utf-8")
+    wanted = set()
+    copied = 0
+    sources = []
+    for folder in _backup_folders():
+        if folder.exists():
+            sources.extend(f for f in folder.rglob("*") if f.is_file())
+    seeds = CANONICAL_DIR / "marginalia-seeds.md"
+    if seeds.exists():
+        sources.append(seeds)
+    for f in sources:
+        rel = f.relative_to(CANONICAL_DIR)
+        dst = mirror / rel
+        wanted.add(str(rel))
+        st = f.stat()
+        if dst.exists():
+            dt = dst.stat()
+            if dt.st_size == st.st_size and int(dt.st_mtime) == int(st.st_mtime):
+                continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, dst)
+        copied += 1
+    for d in list(mirror.rglob("*")):
+        if d.is_file() and d.name != "README.txt":
+            rel = str(d.relative_to(mirror))
+            if rel not in wanted:
+                d.unlink()
+    for d in sorted((x for x in mirror.rglob("*") if x.is_dir()), key=lambda x: len(str(x)), reverse=True):
+        try:
+            d.rmdir()   # only succeeds when empty
+        except OSError:
+            pass
+    _backup_state["mirror_at"] = datetime.now(timezone.utc).isoformat()
+    _backup_state["mirror_files"] = len(wanted)
+    return copied
+
+
+def _backup_worker():
+    """Background loop: mirror every 10 minutes, delta every 30."""
+    import time
+    tick = 0
+    while True:
+        try:
+            if tick % 10 == 0:
+                _mirror_sync()
+            if tick % 30 == 0 and tick > 0:
+                _write_delta()
+            _backup_state["last_error"] = ""
+        except Exception as e:
+            _backup_state["last_error"] = str(e)[:200]
+        tick += 1
+        time.sleep(60)
+
+
+@app.route("/api/backup/status", methods=["GET"])
+def backup_status():
+    m = _get_backup_marker()
+    return jsonify({
+        "backup_dir": str(BACKUP_DIR),
+        "mirror_at": _backup_state["mirror_at"],
+        "mirror_files": _backup_state["mirror_files"],
+        "last_backup_marker": m.isoformat() if m else None,
+        "last_error": _backup_state["last_error"],
+    })
+
+
+# ─── Attachments (v1.8.23) ────────────────────────────────────────────────────
+
+def _save_attachment(data: bytes, original_filename: str) -> tuple:
+    """Store an uploaded original; return (stored_name, sha256)."""
+    import hashlib
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", original_filename or "upload")[-80:]
+    name = f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}_{str(uuid.uuid4())[:6]}_{safe}"
+    (ATTACH_DIR / name).write_bytes(data)
+    return name, hashlib.sha256(data).hexdigest()
+
+
+def _attachment_path(name: str):
+    if not name or "/" in name or "\\" in name or ".." in name:
+        return None
+    base = ATTACH_DIR.resolve()
+    p = (base / name).resolve()
+    return p if p.parent == base and p.is_file() else None
+
+
+@app.route("/api/attachments/<att_name>", methods=["GET"])
+def get_attachment(att_name):
+    """Serve a stored original (PDF opens in the browser; #page=N works)."""
+    p = _attachment_path(att_name)
+    if p is None:
+        return jsonify({"error": "Not found"}), 404
+    from flask import send_file
+    return send_file(p, as_attachment=False)
+
+
+@app.route("/api/notes/<note_filename>/original", methods=["POST"])
+def attach_note_original(note_filename):
+    """Attach an original (scan/photo) to an existing note, e.g. one made
+    from an OCR capture before 1.8.23 kept originals."""
+    if "/" in note_filename or "\\" in note_filename or ".." in note_filename:
+        return jsonify({"error": "Invalid filename"}), 400
+    filepath = (NOTES_DIR / note_filename).resolve()
+    if filepath.parent != NOTES_DIR.resolve() or not filepath.exists():
+        return jsonify({"error": "Note not found"}), 404
+    f = request.files.get("file")
+    if not f:
+        return jsonify({"error": "No file uploaded"}), 400
+    name, sha = _save_attachment(f.read(), f.filename)
+    text = filepath.read_text(encoding="utf-8")
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return jsonify({"error": "Invalid note format"}), 400
+    lines = [l for l in parts[1].strip().splitlines() if not l.startswith(("original:", "original_sha256:"))]
+    lines += [f"original: {name}", f"original_sha256: {sha}"]
+    filepath.write_text("---\n" + "\n".join(lines) + "\n---" + parts[2], encoding="utf-8")
+    return jsonify({"status": "attached", "original": name})
+
+
+def _text_is_junk(text: str) -> bool:
+    """True when extracted PDF text is mostly not words (v1.8.23).
+
+    Scanner apps embed their own failed OCR (strings such as ~c.-,,,, -N-~~).
+    Such a PDF must go to OCR, not be imported as typed text.
+    """
+    toks = (text or "").split()
+    if len(toks) < 20:
+        return False
+    wordish = sum(1 for t in toks if re.match(r"^[A-Za-zÀ-ÿ'\-]{2,}[.,;:!?)]?$", t))
+    return wordish / len(toks) < 0.5
 
 
 # ─── Trash (v1.8.22) ──────────────────────────────────────────────────────────
@@ -5290,7 +5580,7 @@ def save_and_break():
     # Always write local snapshot — sessions, refs, notes, projects, writing, seeds
     try:
         with zipfile.ZipFile(zippath, "w", zipfile.ZIP_DEFLATED) as zf:
-            for folder in [REFERENCES_DIR, SESSIONS_DIR, NOTES_DIR, PROJECTS_DIR, WRITING_DIR, HISTORY_DIR, TRASH_DIR]:
+            for folder in _backup_folders():
                 if folder.exists():
                     for f in folder.rglob("*"):
                         if f.is_file():
@@ -5301,6 +5591,11 @@ def save_and_break():
                 zf.write(seeds, seeds.relative_to(CANONICAL_DIR))
         snapshot_ok  = True
         snapshot_msg = f"Snapshot saved: {zipname}"
+        _set_backup_marker(now)
+        try:
+            _mirror_sync()
+        except Exception:
+            pass
     except Exception as e:
         snapshot_ok  = False
         snapshot_msg = f"Snapshot failed: {e}"
@@ -5339,14 +5634,25 @@ def save_delta():
     import zipfile
     now       = datetime.now(timezone.utc)
     ts        = now.strftime("%Y%m%d-%H%M")
-    since_ts  = request.json.get("since")  # ISO timestamp from frontend
+    try:
+        res = _write_delta()
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+def _write_delta_legacy_unused():
+    """Pre-1.8.23 body kept only so the diff stays readable; never called."""
+    import zipfile
+    now       = datetime.now(timezone.utc)
+    ts        = now.strftime("%Y%m%d-%H%M")
     zipname   = f"marginalia-delta-{ts}.zip"
     zippath   = BACKUP_DIR / zipname
-
+    since_ts  = None
     try:
         since_dt = datetime.fromisoformat(since_ts.replace("Z", "+00:00")) if since_ts else None
         changed  = []
-        for folder in [REFERENCES_DIR, SESSIONS_DIR, NOTES_DIR, PROJECTS_DIR, WRITING_DIR, HISTORY_DIR, TRASH_DIR]:
+        for folder in _backup_folders():
             if folder.exists():
                 for f in folder.rglob("*"):
                     if f.is_file():
@@ -5381,4 +5687,9 @@ if __name__ == "__main__":
     threading.Timer(1.5, lambda: webbrowser.open(f"http://localhost:{port}")).start()
     print(f"\n  Marginalia v{APP_VERSION} running at http://localhost:{port}\n")
     print(f"  Keys loaded from: {'setup.env' if setup_env.exists() else '.env (legacy)'}\n")
+    # v1.8.23: server-side backups (delta + live mirror) no longer depend on
+    # an open browser tab. Started here, not at import, so tests and tools
+    # importing app.py do not spawn it.
+    import threading
+    threading.Thread(target=_backup_worker, name="marginalia-backup", daemon=True).start()
     app.run(host="0.0.0.0", port=port, debug=False)
