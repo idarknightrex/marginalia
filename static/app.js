@@ -995,6 +995,14 @@ function renderRefs() {
       keyEl.title = tip;
       keyEl.onclick = (e) => { e.stopPropagation(); copyCiteKey(copyText, keyEl); };
       left.appendChild(keyEl);
+      // v1.8.26: keys of refs merged into this one still export (aliases)
+      if (String(ref.cite_key_aliases || '').trim()) {
+        const al = document.createElement('div');
+        al.style.cssText = 'font-family:monospace;font-size:9px;color:var(--muted)';
+        al.textContent = 'also exports as: ' + String(ref.cite_key_aliases).split(/[,\s]+/).filter(Boolean).map(k => '@' + k).join(', ');
+        al.title = 'Keys of references merged into this one. Documents that cite them still resolve.';
+        left.appendChild(al);
+      }
     }
     const badgeGroup = document.createElement('div');
     badgeGroup.style.cssText = 'display:flex;flex-direction:column;align-items:flex-end;gap:3px;flex-shrink:0';
@@ -1125,7 +1133,7 @@ function renderRefs() {
       const isDoi = doi.startsWith('10.') || doi.includes('doi.org');
       const linkBtn = document.createElement('a');
       linkBtn.className = 'ref-action';
-      linkBtn.textContent = isDoi ? 'DOI' : 'URL';
+      linkBtn.textContent = isDoi ? 'DOI' : (/hdl\.handle\.net\//i.test(doi) ? 'HDL' : 'URL');
       linkBtn.href = isDoi && !doi.startsWith('http') ? 'https://doi.org/' + doi : doi;
       linkBtn.target = '_blank';
       linkBtn.rel = 'noopener noreferrer';
@@ -1610,6 +1618,10 @@ function showImportResult(el, data) {
     msg += '\n\nNot imported:\n';
     msg += data.rejection_reasons.map(r => '• ' + r).join('\n');
   }
+  if (data.warnings && data.warnings.length) {
+    msg += '\n\nImported, with a change:\n';
+    msg += data.warnings.map(r => '• ' + r).join('\n');
+  }
   if (hasErrors) {
     msg += '\n\n' + data.errors.length + ' error(s):\n';
     msg += data.errors.map(e => '• ' + (typeof e === 'string' ? e : (e.message || e.error || JSON.stringify(e)))).join('\n');
@@ -2053,12 +2065,15 @@ async function findDoi(filename) {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({}) })).json();
   } catch (e) { status.textContent = 'Error: ' + e.message; return; }
   if (data.error) { status.style.color = '#c94242'; status.textContent = data.error; return; }
-  const c = data.candidates || [];
-  status.textContent = c.length ? 'Pick the work this reference is — or none.' : 'No CrossRef match. If none exists, tick "No DOI exists".';
-  if (!c.length) return;
+  const c = data.candidates || [], recs = data.records || [];
+  const where = (data.checked || ['CrossRef']).join(', ');
+  status.textContent = c.length ? 'Pick the work this reference is — or none.'
+    : recs.length ? 'No DOI found in ' + where + ', but index records exist (below).'
+    : 'No match in ' + where + '. If none exists, tick "No DOI exists": it records that these were searched.';
+  if (!c.length && !recs.length) return;
   const q = document.createElement('div');
   q.style.cssText = 'font-family:monospace;font-size:9px;color:var(--muted);margin-bottom:6px';
-  q.textContent = 'Searched: ' + (data.query_used || '');
+  q.textContent = 'Searched ' + where + ' for: ' + (data.query_used || '') + ((data.source_errors || []).length ? '  (unreachable: ' + data.source_errors.map(x => x.split(':')[0]).join(', ') + ')' : '');
   box.appendChild(q);
   c.forEach(cand => {
     const row = document.createElement('div');
@@ -2067,7 +2082,7 @@ async function findDoi(filename) {
     const m = document.createElement('div'); m.style.cssText = 'color:var(--muted);font-size:10px';
     m.textContent = [cand.authors, cand.year, cand.container, cand.type].filter(Boolean).join(' · ');
     const d = document.createElement('div'); d.style.cssText = 'font-family:monospace;font-size:10px;margin:2px 0';
-    d.textContent = cand.doi + '  (score ' + cand.score + ')' + (cand.in_library ? '  — already used by ' + cand.in_library : '');
+    d.textContent = cand.doi + (cand.score !== '' && cand.score !== undefined ? '  (score ' + cand.score + ')' : '') + '  · ' + (cand.source || 'CrossRef') + (cand.in_library ? '  — already used by ' + cand.in_library : '');
     const b = document.createElement('button');
     b.className = 'btn-primary'; b.style.cssText = 'font-size:10px;padding:2px 8px'; b.textContent = 'Use this DOI';
     b.onclick = async () => {
@@ -2083,6 +2098,35 @@ async function findDoi(filename) {
       await doiRefetch(filename);
     };
     row.appendChild(t); row.appendChild(m); row.appendChild(d); row.appendChild(b);
+    box.appendChild(row);
+  });
+  // v1.8.26: records with no DOI still carry journal / volume / pages and an
+  // index ID. "Use this record" fills BLANK fields only.
+  if (recs.length) {
+    const h = document.createElement('div');
+    h.style.cssText = 'font-size:10px;font-weight:bold;margin-top:8px';
+    h.textContent = 'Index records without a DOI';
+    box.appendChild(h);
+  }
+  recs.forEach(rec => {
+    const row = document.createElement('div');
+    row.style.cssText = 'padding:6px 0;border-bottom:1px solid var(--border);font-size:11px';
+    const t = document.createElement('div'); t.style.fontWeight = 'bold'; t.textContent = rec.title || '(no title)';
+    const m = document.createElement('div'); m.style.cssText = 'color:var(--muted);font-size:10px';
+    m.textContent = [rec.authors, rec.year, rec.container, rec.volume ? 'vol. ' + rec.volume : '', rec.pages ? 'pp. ' + rec.pages : '', rec.source + (rec.s2_id ? ' Corpus ID ' + rec.s2_id : rec.openalex_id ? ' ' + rec.openalex_id : '')].filter(Boolean).join(' · ');
+    const b = document.createElement('button');
+    b.className = 'btn-secondary'; b.style.cssText = 'font-size:10px;padding:2px 8px;margin-top:2px'; b.textContent = 'Use this record (fills blank fields)';
+    b.onclick = async () => {
+      const ref = (allRefs || []).find(x => x._filename === filename) || {};
+      const map = { journal: rec.container, volume: rec.volume, issue: rec.issue, pages: rec.pages, s2_id: rec.s2_id, openalex_id: rec.openalex_id, author_orcids: rec.author_orcids };
+      const payload = { _source: rec.source };
+      Object.entries(map).forEach(([k, v]) => { if (v && !String(ref[k] || '').trim()) payload[k] = v; });
+      if (Object.keys(payload).length === 1) { b.textContent = 'Nothing blank to fill'; return; }
+      b.disabled = true; b.textContent = 'Saving…';
+      const r = await (await fetch('/api/references/' + encodeURIComponent(filename), { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) })).json();
+      b.textContent = r.error ? 'Failed: ' + r.error : '✓ Filled: ' + Object.keys(payload).filter(k => k !== '_source').join(', ');
+    };
+    row.appendChild(t); row.appendChild(m); row.appendChild(b);
     box.appendChild(row);
   });
   box.style.display = '';
@@ -4257,6 +4301,7 @@ function toggleBibTexPanel() {
   panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
   if (panel.style.display === 'block') {
     checkExportIncomplete();
+    refreshExportReport();
     // Refresh last-synced status from settings
     fetch('/api/settings').then(r => r.json()).then(data => {
       const statusEl = document.getElementById('csl-sync-status');
@@ -6242,6 +6287,10 @@ function renderFixEntry(entry, host, onDone) {
         const n = _el('button', 'font-size:10px', 'No DOI exists for this work'); n.className = 'btn-secondary';
         n.onclick = async () => { n.disabled = true; await fetch('/api/references/' + encodeURIComponent(entry.ref), { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ doi_none: 'true', _source: 'researcher' }) }); n.textContent = '✓ marked'; };
         btns.appendChild(b); btns.appendChild(n);
+      } else if (p.proposed === 'merge') {
+        const b = _el('button', 'font-size:10px', 'Compare and merge'); b.className = 'btn-secondary';
+        b.onclick = () => { document.getElementById('fix-overlay')?.remove(); document.getElementById('pen-overlay')?.remove(); openMerge(entry.ref, (p.candidates || [])[0]); };
+        btns.appendChild(b);
       } else if (p.proposed === 'suggest_keywords') {
         const b = _el('button', 'font-size:10px', 'Suggest keywords (local model)'); b.className = 'btn-secondary';
         const m = _el('span', 'font-size:10px;color:var(--muted)');
@@ -6604,6 +6653,102 @@ function renderCleanup(filename, e, host) {
     msg.textContent = '✓ Created ' + r.filename + ' (' + r.applied + ' name/word changes). The original note is unchanged.';
     go.textContent = 'Done';
     if (typeof loadNotes === 'function') loadNotes();
+  };
+  foot.appendChild(msg); foot.appendChild(go);
+  host.appendChild(foot);
+}
+
+// ── v1.8.26: export report (nothing leaves the export without being named) ───
+async function refreshExportReport() {
+  const el = document.getElementById('export-report');
+  if (!el) return;
+  try {
+    const d = await (await fetch('/api/export/report')).json();
+    el.innerHTML = '';
+    el.style.display = '';
+    const line = _el('div', '', 'Export: ' + d.csl.exported + ' of ' + d.total + ' references' +
+      (d.csl.aliases ? ' + ' + d.csl.aliases + ' alias key' + (d.csl.aliases > 1 ? 's' : '') : '') +
+      (d.secondary.length ? ' · ' + d.secondary.length + ' secondary left out' : '') +
+      (d.failed.length ? ' · ' : ' · nothing failed'));
+    if (d.failed.length) {
+      const f = _el('span', 'color:#c94242;font-weight:bold', d.failed.length + ' FAILED (not in Zettlr):');
+      line.appendChild(f);
+      el.style.borderColor = '#c94242';
+    } else { el.style.borderColor = 'var(--border)'; }
+    el.appendChild(line);
+    d.failed.forEach(x => {
+      const r = _el('div', 'margin-left:8px;cursor:pointer;text-decoration:underline', '• ' + (x.title || x.file) + ' — ' + x.error);
+      r.onclick = () => { const ref = (allRefs || []).find(z => z._filename === x.file); if (ref) openEditModal(ref); };
+      el.appendChild(r);
+    });
+  } catch (e) { el.style.display = 'none'; }
+}
+
+// ── v1.8.26: merge duplicates ────────────────────────────────────────────────
+// Raj, Dec 4: the other ref's key stays as an alias, so documents that cite it
+// still resolve. The other ref goes to Trash (restorable).
+async function openMerge(a, b) {
+  const box = _overlay('merge-overlay', '⇄ Compare and merge');
+  const host = _el('div', '', 'Loading…'); box.appendChild(host);
+  let d;
+  try { d = await (await fetch('/api/references/merge/preview', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ a, b }) })).json(); }
+  catch (e) { host.textContent = 'Error: ' + e.message; return; }
+  if (d.error) { host.textContent = d.error; return; }
+  renderMerge(d, host);
+}
+
+function renderMerge(d, host) {
+  host.innerHTML = '';
+  host.appendChild(_el('div', 'font-size:11px;color:var(--muted);margin-bottom:8px',
+    'Keeping the reference on the left (more complete). For each field that differs, choose which value to keep. ' +
+    'The right-hand reference goes to Trash (restorable), and its cite key @' + d.drop.key + ' keeps exporting as an alias, so documents that already cite it still work.'));
+  const sw = _el('button', 'font-size:10px;margin-bottom:6px', '⇄ Keep the other one instead'); sw.className = 'btn-secondary';
+  sw.onclick = () => openMerge(d.drop.file, d.keep.file).then(() => {});
+  host.appendChild(sw);
+  const head = _el('div', 'display:grid;grid-template-columns:110px 1fr 1fr;gap:6px;font-weight:bold;font-size:11px;border-bottom:1px solid var(--border);padding-bottom:4px');
+  head.appendChild(_el('div', '', ''));
+  head.appendChild(_el('div', '', 'Keep: @' + d.keep.key));
+  head.appendChild(_el('div', '', 'Merge in: @' + d.drop.key));
+  host.appendChild(head);
+  const picks = {};
+  if (!d.rows.length) host.appendChild(_el('div', 'font-size:11px;color:var(--muted);padding:6px 0', 'The two records hold the same values; merging only moves the key.'));
+  d.rows.forEach(r => {
+    picks[r.field] = r.pick;
+    const row = _el('div', 'display:grid;grid-template-columns:110px 1fr 1fr;gap:6px;font-size:11px;padding:5px 0;border-bottom:1px solid var(--border);align-items:start');
+    row.appendChild(_el('div', 'font-family:monospace;font-size:10px;color:var(--muted)', r.field));
+    const opts = r.section ? ['keep', 'drop', 'both'] : ['keep', 'drop'];
+    const cells = { keep: _el('label', 'cursor:pointer;word-break:break-word'), drop: _el('label', 'cursor:pointer;word-break:break-word') };
+    const name = 'm_' + r.field;
+    ['keep', 'drop'].forEach(side => {
+      const rb = document.createElement('input'); rb.type = 'radio'; rb.name = name; rb.checked = r.pick === side; rb.style.marginRight = '4px';
+      rb.onchange = () => { picks[r.field] = side; };
+      cells[side].appendChild(rb);
+      cells[side].appendChild(document.createTextNode((r[side] || '(empty)').slice(0, 300)));
+      row.appendChild(cells[side]);
+    });
+    if (r.section) {
+      const both = _el('label', 'grid-column:2 / span 2;font-size:10px;color:var(--muted);cursor:pointer');
+      const rb = document.createElement('input'); rb.type = 'radio'; rb.name = name; rb.checked = r.pick === 'both'; rb.style.marginRight = '4px';
+      rb.onchange = () => { picks[r.field] = 'both'; };
+      both.appendChild(rb); both.appendChild(document.createTextNode('keep both texts (the merged one is labelled)'));
+      row.appendChild(_el('div')); row.appendChild(both);
+    }
+    host.appendChild(row);
+  });
+  const foot = _el('div', 'margin-top:10px;display:flex;gap:8px;justify-content:flex-end;align-items:center');
+  const msg = _el('span', 'font-size:10px;color:var(--muted)');
+  const go = _el('button', 'font-size:11px', 'Merge'); go.className = 'btn-primary';
+  go.onclick = async () => {
+    go.disabled = true; go.textContent = 'Merging…';
+    let r;
+    try { r = await (await fetch('/api/references/merge', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ keep: d.keep.file, drop: d.drop.file, picks }) })).json(); }
+    catch (e) { r = { error: e.message }; }
+    if (r.error) { msg.style.color = '#c94242'; msg.textContent = r.error; go.disabled = false; go.textContent = 'Merge'; return; }
+    msg.style.color = 'var(--verified, #2e8b57)';
+    msg.textContent = '✓ Merged. @' + (r.aliases || []).join(', @') + ' now also export from ' + r.kept +
+      (r.cited_via_moved.length ? '; ' + r.cited_via_moved.length + ' secondary citation(s) repointed' : '') + '. The other file is in Trash.';
+    go.textContent = 'Done';
+    await loadReferences();
   };
   foot.appendChild(msg); foot.appendChild(go);
   host.appendChild(foot);

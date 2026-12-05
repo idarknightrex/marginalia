@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.25.1204-2245
+Marginalia — app.py  v1.8.26.1204-2356
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,29 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.26 changes (even: security audit):
+  - Merge duplicates (#25): Fix "possible duplicate" -> Compare and merge.
+    Field-by-field picks (sections: keep / other / both); the other ref's
+    key and aliases become cite_key_aliases on the kept ref and keep
+    exporting (BibTeX entry + CSL item per alias; Raj: alias), cited_via
+    pointers repointed, other file to Trash. Aliases settable ONLY by merge
+  - Export validation (#2, #3): CSL errors no longer inserted into the
+    array (an id-less object can stop a citation processor loading the
+    file); /api/export/report names every failed ref; Export panel shows
+    exported / aliases / secondary / FAILED with links
+  - Ingest reasons (#4): placeholder titles rejected with a reason,
+    placeholder fields emptied + needs review + reported; duplicates within
+    the same import caught; duplicate reasons are the real match rule
+  - Identifiers: Handles (hdl.handle.net / hdl:) stored in standard form,
+    count as a persistent ID (no "no DOI"), card label HDL; 10.-prefix
+    Handles stored as DOIs. Find DOI searches CrossRef + OpenAlex +
+    Semantic Scholar; records without a DOI fill blank fields + s2_id /
+    openalex_id. ORCIDs captured from CrossRef/OpenAlex (author_orcids).
+    "No DOI exists" records doi_checked (which indexes, when)
+  - Security: aliases only via merge; alias keys legal, no trailing
+    punctuation; s2_id/openalex_id word characters only; new routes
+    filename-validated; all new UI text via textContent
 
 v1.8.25 changes (odd: dead route audit, no new orphans):
   - Capture cleanup ("tidy scanned notes"): 🧹 Clean up on note cards makes
@@ -272,7 +295,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.25.1204-2245"
+APP_VERSION = "1.8.26.1204-2356"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -424,6 +447,9 @@ def write_canonical_reference(data: dict) -> Path:
     # if it already looked like a URL, so the audit can show it, never dropped
     # silently when it carried a URL.
     _raw_url = (data.get("url_doi") or "").strip()
+    _hk, _hv = _norm_handle(_raw_url)
+    if _hk:
+        _raw_url = _hv   # v1.8.26: Handle (or DOI written as a Handle)
     _doi_form = _norm_doi(_raw_url)
     if _doi_form:
         _url_doi = _doi_form
@@ -468,7 +494,10 @@ def write_canonical_reference(data: dict) -> Path:
                    ("secondary_citation", "true" if str(data.get("secondary_citation") or "").strip().lower() in ("true", "1", "yes") else ""),
                    ("cited_via", str(data.get("cited_via") or "").strip()),
                    ("accessed", _norm_date(str(data.get("accessed") or data.get("urldate") or ""))),
-                   ("isbn", _norm_isbn(data.get("isbn") or ""))):
+                   ("isbn", _norm_isbn(data.get("isbn") or "")),
+                   ("author_orcids", re.sub(r"[\r\n]+", " ", str(data.get("author_orcids") or ""))[:400]),
+                   ("s2_id", re.sub(r"[^\w]", "", str(data.get("s2_id") or ""))[:40]),
+                   ("openalex_id", re.sub(r"[^\w]", "", str(data.get("openalex_id") or ""))[:40])):
         if _v:
             _extra_fm += f"{_k}: {_v}\n"
 
@@ -629,6 +658,34 @@ def _clean_url(raw: str) -> str:
     if not re.match(r"^https?://[^/\s]+\.[^/\s]+", url):
         return ""
     return url
+
+
+_HDL_RE = re.compile(r"^(?:https?://)?(?:hdl\.handle\.net/|hdl:\s*)(\d[\w.]*/\S+?)[.,;)]*$", re.IGNORECASE)
+
+
+def _norm_handle(raw: str):
+    """("doi", "10.x/y") | ("hdl", "https://hdl.handle.net/1807/32574") | ("", "") (v1.8.26).
+
+    Handles are the persistent IDs of DSpace and other repositories. A
+    Handle with a 10. prefix is a DOI written as a Handle: stored as the DOI.
+    """
+    m = _HDL_RE.match((raw or "").strip())
+    if not m:
+        return "", ""
+    h = m.group(1)
+    if h.startswith("10."):
+        return "doi", _norm_doi(h) or h
+    return "hdl", "https://hdl.handle.net/" + h
+
+
+def _aliases(ref: dict) -> list:
+    """Cite key aliases of a ref (keys of refs merged into it, v1.8.26)."""
+    out = []
+    for k in re.split(r"[,;\s]+", str(ref.get("cite_key_aliases") or "")):
+        k = re.sub(r"[^A-Za-z0-9]+$", "", _legal_cite_key(k.strip()))   # Pandoc: no trailing punctuation
+        if len(k) >= 3 and k not in out:
+            out.append(k)
+    return out
 
 
 def _split_authors(raw: str) -> list:
@@ -1002,8 +1059,12 @@ def _export_cite_key(ref: dict) -> tuple:
 
 
 def _existing_cite_keys() -> set:
-    """Exported keys of every ref in the library (for collision checks)."""
-    return {_export_cite_key(r)[0] for r in _read_refs_light()}
+    """Exported keys (and v1.8.26 aliases) of every ref, for collision checks."""
+    out = set()
+    for r in _read_refs_light():
+        out.add(_export_cite_key(r)[0])
+        out.update(_aliases(r))
+    return out
 
 
 def _read_refs_light() -> list:
@@ -1773,6 +1834,9 @@ def _lookup_crossref(doi: str) -> dict:
         msg = data.get("message", {})
         authors_list = msg.get("author", [])
         authors = "; ".join(f"{a.get('family','')}, {a.get('given','')}".strip(", ") for a in authors_list)
+        # v1.8.26: ORCIDs, when the publisher deposited them (identifiers, not exported)
+        orcids = "; ".join(f"{a.get('family','')}={str(a.get('ORCID')).rsplit('/', 1)[-1]}"
+                           for a in authors_list if a.get("ORCID") and a.get("family"))
         year = ""
         date_parts = msg.get("published-print", msg.get("published", msg.get("published-online", {})))
         if date_parts and date_parts.get("date-parts"):
@@ -1800,6 +1864,7 @@ def _lookup_crossref(doi: str) -> dict:
             "pages": str(msg.get("page", "") or ""),
             "publisher": _decode_entities(str(msg.get("publisher", "") or "")),
             "isbn": next((i for i in (_norm_isbn(x) for x in (msg.get("ISBN") or [])) if i), ""),
+            "author_orcids": orcids,
             "keywords": ", ".join(msg.get("subject", [])),
             # Source-supplied tier (Dec 2): tagged so it can be found later.
             "keywords_source": "crossref" if msg.get("subject") else "",
@@ -1938,6 +2003,9 @@ def _dupe_compare(a: dict, b: dict):
         # Same author, same title, different year = editions (Creswell 2013/2018): not flagged.
         return ("review", "same title, different author")
     return None
+
+
+_PLACEHOLDER_RE = re.compile(r"^(needs?\s+verification|to\s+be\s+confirmed|tbc|tbd|unknown|n/?a|none|null|placeholder|xxx+|\?+|-+|\[?citation needed\]?|\[?todo\]?)\.?$", re.IGNORECASE)
 
 
 def _is_likely_duplicate(rec: dict, existing_refs: list):
@@ -2122,7 +2190,9 @@ def _audit_ref(ref: dict) -> list:
     # doi_none: the researcher confirmed no DOI exists (old article, thesis,
     # report). The warning stops; the confirmation shows in the edit panel.
     doi_none = str(ref.get("doi_none") or "").strip().lower() == "true"
-    if stype in scholarly and not doi_bare and not doi_none:
+    # v1.8.26: a Handle (hdl.handle.net) is a persistent ID like a DOI.
+    is_hdl = _norm_handle(url_doi)[0] == "hdl"
+    if stype in scholarly and not doi_bare and not doi_none and not is_hdl:
         flag("url_doi", "warning", "no DOI")
 
     # Enrichment failed. 1.8.20 leaves no marker when a CrossRef lookup
@@ -2240,9 +2310,9 @@ def _audit_cited_via(refs: list) -> dict:
     """
     by_key = {}
     for r in refs:
-        for k in ((r.get("cite_key") or "").strip(), _export_cite_key(r)[0]):
+        for k in ((r.get("cite_key") or "").strip(), _export_cite_key(r)[0], *_aliases(r)):
             if k:
-                by_key[k] = r
+                by_key.setdefault(k, r)
     out = {}
     # v1.8.22: duplicate exported keys. Zettlr resolves only one of them, so
     # the other ref cannot be cited at all. Critical.
@@ -2251,6 +2321,11 @@ def _audit_cited_via(refs: list) -> dict:
         ek = _export_cite_key(r)[0]
         if ek:
             seen.setdefault(ek, []).append(r.get("_filename", ""))
+    for r in refs:
+        for a in _aliases(r):
+            if a in seen:
+                out.setdefault(r.get("_filename", ""), []).append({"field": "cite_key_aliases", "severity": "warning",
+                    "reason": f"review: alias \"{a}\" is also the key of a live reference, so the alias is not exported"})
     for ek, files in seen.items():
         if len(files) > 1:
             for f in files:
@@ -2510,21 +2585,38 @@ REFERENCE LIST:
     else:
         return jsonify({"error": "No file or JSON body received"}), 400
 
-    imported, skipped, rejection_reasons = [], [], []
+    imported, skipped, rejection_reasons, import_warnings = [], [], [], []
     existing_refs = read_all_references()
+    if not isinstance(records, list):
+        parse_errors.append("The parser returned something other than a list of references; nothing imported.")
+        records = []
     for i, rec in enumerate(records):
-        if not rec.get("title"):
-            reason = f"Record {i+1}: no title field — cannot create reference"
+        if not isinstance(rec, dict):
+            skipped.append(rec); rejection_reasons.append(f"Record {i+1}: not a reference record ({type(rec).__name__})")
+            continue
+        # v1.8.26 (#4): placeholder text is not data. A placeholder title is
+        # a rejection; elsewhere the field is emptied, flagged for review,
+        # and the import result says so.
+        _ph = [f for f in ("title", "authors", "year", "url_doi", "journal", "publisher")
+               if _PLACEHOLDER_RE.match(str(rec.get(f) or "").strip())]
+        if "title" in _ph or not str(rec.get("title") or "").strip():
+            reason = (f"Record {i+1}: title is a placeholder (\"{str(rec.get('title'))[:40]}\")" if "title" in _ph
+                      else f"Record {i+1}: no title field — cannot create reference")
             skipped.append(rec)
             rejection_reasons.append(reason)
             continue
-        # Check for duplicates before writing
+        for f in _ph:
+            import_warnings.append(f'"{rec["title"][:60]}": {f} was a placeholder ("{str(rec.get(f))[:30]}") — emptied, marked needs review')
+            rec[f] = ""
+            rec["needs_review"] = True
+        # Check for duplicates before writing (against the library AND the
+        # records already imported from this same file)
         dup = _is_likely_duplicate(rec, existing_refs)
         if dup:
-            _rd = _norm_doi(rec.get("url_doi") or "")
-            match_type = "DOI match" if _rd and _rd == _norm_doi(dup.get("url_doi") or "") \
-                         else "author + year + title overlap"
-            reason = f'"{rec["title"][:60]}": duplicate of existing "{dup.get("title","")[:60]}" ({match_type})'
+            _cmp = _dupe_compare(_dupe_features(rec), _dupe_features(dup))
+            match_type = _cmp[1] if _cmp else "duplicate"
+            where = "earlier in this import" if dup.get("_this_import") else "in the library"
+            reason = f'"{rec["title"][:60]}": duplicate of "{dup.get("title","")[:60]}" {where} ({match_type})'
             skipped.append(rec)
             rejection_reasons.append(reason)
             continue
@@ -2535,6 +2627,7 @@ REFERENCE LIST:
             if project and not rec.get("connections"):
                 rec["connections"] = f"{project} | imported"
             imported.append(write_canonical_reference(rec).name)
+            existing_refs.append(dict(rec, _this_import=True))
         except Exception as e:
             parse_errors.append(f'"{rec.get("title","")[:60]}": write failed — {e}')
 
@@ -2564,7 +2657,7 @@ REFERENCE LIST:
             pass
 
     return jsonify({"format": fmt, "imported": len(imported), "skipped": len(skipped),
-                     "errors": parse_errors, "rejection_reasons": rejection_reasons,
+                     "errors": parse_errors, "rejection_reasons": rejection_reasons, "warnings": import_warnings,
                      "files": imported, "project": project})
 
 
@@ -3123,7 +3216,8 @@ def update_reference(ref_filename):
     tracked = ["title","authors","year","source_type","url_doi","cite_key",
                "journal","volume","issue","pages","publisher",
                "physical_holding","holding_location","verification_status","reading_status","needs_review","keywords",
-               "genre","secondary_citation","cited_via","accessed","doi_none","isbn","key_year_ok"]
+               "genre","secondary_citation","cited_via","accessed","doi_none","isbn","key_year_ok",
+               "cite_key_aliases","s2_id","openalex_id","author_orcids"]
     for field in tracked:
         if field in data:
             val = str(data[field]).strip() if data[field] is not None else ""
@@ -3156,12 +3250,23 @@ def update_reference(ref_filename):
             if field == "url_doi" and val and val != (old_meta.get("url_doi") or "").strip():
                 # A NEW value is normalised (DOI bare, URL cleaned). An
                 # unchanged stored value is left exactly as it was.
+                _hk, _hv = _norm_handle(val)
+                if _hk:
+                    val = _hv
                 _d = _norm_doi(val)
                 val = _d or ((_clean_url(val) or val) if val.startswith("http") else val)
             if field in ("secondary_citation", "doi_none", "key_year_ok"):
                 val = "true" if val.lower() in ("true", "1", "yes") else ""
             if field == "accessed" and val:
                 val = _norm_date(val) or val
+            if field == "cite_key_aliases":
+                # v1.8.26 security: aliases make extra keys export, so only the
+                # merge route may set them (never the edit panel or the API).
+                if str(data.get("_source") or "") != "merge":
+                    continue
+                val = ", ".join(_aliases({"cite_key_aliases": val}))
+            if field in ("s2_id", "openalex_id"):
+                val = re.sub(r"[^\w]", "", val)[:40]
             if field == "isbn" and val:
                 # An invalid ISBN is kept as typed; the audit flags it.
                 val = _norm_isbn(val) or val
@@ -3193,6 +3298,14 @@ def update_reference(ref_filename):
     meta.pop("themes", None)
 
     meta["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+    # v1.8.26: "No DOI exists" records which indexes were searched, when a
+    # Find DOI search ran in the last day (evidence, not just a checkbox).
+    if meta.get("doi_none") == "true" and old_meta.get("doi_none") != "true":
+        _chk = _doi_search_log.get(ref_filename)
+        if _chk and (datetime.now(timezone.utc) - _chk["at"]).total_seconds() < 86400:
+            meta["doi_checked"] = ", ".join(_chk["sources"]) + " (" + _chk["at"].strftime("%Y-%m-%d") + ")"
+            history_entries.append(f"doi_checked: {_fm_value(meta['doi_checked'])}")
 
     # v1.8.24: changes accepted from the Fix panel name their source.
     _fix_src = re.sub(r"[\r\n\]\[]+", " ", str(data.get("_source") or "")).strip()[:60]
@@ -3606,6 +3719,10 @@ Search terms:"""
     return jsonify({"search_terms": search_terms, "results": results})
 
 
+_last_export = {}
+_doi_search_log = {}
+
+
 @app.route("/api/export/bibtex", methods=["GET"])
 def export_bibtex():
     """Live BibTeX export with three-phase pipeline: parse, validate, serialize.
@@ -3629,14 +3746,18 @@ def export_bibtex():
     lines, errors = [], []
     all_refs = read_all_references()
     _incl_secondary = _export_includes_secondary()
+    _live = {_export_cite_key(r)[0] for r in all_refs}
+    _acct = {"exported": 0, "aliases": 0, "secondary": [], "failed": []}
     for ref in all_refs:
         if _is_secondary(ref) and not _incl_secondary:
+            _acct["secondary"].append(ref.get("_filename", ""))
             continue   # v1.8.23: secondary citations not exported by default
         try:
             # Phase 1–2: cite key exactly as the ref card shows it (v1.8.22)
             slug, _src = _export_cite_key(ref)
             if not slug:
                 errors.append(f"Skipped record with no cite key or filename")
+                _acct["failed"].append({"file": ref.get("_filename", "?"), "title": ref.get("title", ""), "error": "no cite key or file name"})
                 continue
             stype = (ref.get("source_type","") or "").lower()
             genre = (ref.get("genre","") or "").strip()
@@ -3684,8 +3805,16 @@ def export_bibtex():
             if ref.get("annotation"):
                 fields.append(f"  annote    = {{{ref['annotation'][:500]}}}")
             lines.append(f"@{entry_type}{{{slug},\n" + ",\n".join(fields) + "\n}")
+            _acct["exported"] += 1
+            # v1.8.26: keys of refs merged into this one keep resolving.
+            for _al in _aliases(ref):
+                if _al not in _live:
+                    lines.append(f"@{entry_type}{{{_al},\n" + ",\n".join(fields) + "\n}")
+                    _acct["aliases"] += 1
         except Exception as e:
             errors.append(f"{ref.get('_filename','?')}: {e}")
+            _acct["failed"].append({"file": ref.get("_filename", "?"), "title": ref.get("title", ""), "error": str(e)[:200]})
+    _last_export["bibtex"] = dict(_acct, total=len(all_refs), at=datetime.now(timezone.utc).isoformat())
     # Build output with error header if needed
     header = ""
     if errors:
@@ -3731,14 +3860,18 @@ def export_csl_json():
     items, errors = [], []
     all_refs = read_all_references()
     _incl_secondary = _export_includes_secondary()
+    _live = {_export_cite_key(r)[0] for r in all_refs}
+    _acct = {"exported": 0, "aliases": 0, "secondary": [], "failed": []}
     for ref in all_refs:
         if _is_secondary(ref) and not _incl_secondary:
+            _acct["secondary"].append(ref.get("_filename", ""))
             continue   # v1.8.23: secondary citations not exported by default
         try:
             # Phase 1–2: cite key exactly as the ref card shows it (v1.8.22)
             slug, _src = _export_cite_key(ref)
             if not slug:
                 errors.append(f"Skipped record with no cite key or filename")
+                _acct["failed"].append({"file": ref.get("_filename", "?"), "title": ref.get("title", ""), "error": "no cite key or file name"})
                 continue
             csl_type = csl_type_map.get(ref.get("source_type","").lower(), "document")
 
@@ -3818,16 +3951,26 @@ def export_csl_json():
             if ref.get("abstract","").strip():
                 item["abstract"] = ref["abstract"].strip()
             items.append(item)
+            _acct["exported"] += 1
+            for _al in _aliases(ref):
+                if _al not in _live:
+                    _copy = dict(item); _copy["id"] = _al
+                    items.append(_copy)
+                    _acct["aliases"] += 1
         except Exception as e:
             errors.append(f"{ref.get('_filename','?')}: {e}")
-    if errors:
-        items.insert(0, {"_export_errors": errors, "_exported": len(items), "_total": len(all_refs)})
+            _acct["failed"].append({"file": ref.get("_filename", "?"), "title": ref.get("title", ""), "error": str(e)[:200]})
+    # v1.8.26: errors are no longer inserted into the array. An object with
+    # no "id" at the top of a CSL file can stop a citation processor from
+    # loading the library at all. The report route and a header carry them.
+    _last_export["csl"] = dict(_acct, total=len(all_refs), at=datetime.now(timezone.utc).isoformat())
     from flask import Response
     return Response(json.dumps(items, ensure_ascii=False, indent=2),
                     mimetype="application/json",
                     headers={
                         "Content-Disposition": "inline; filename=marginalia.json",
                         "Access-Control-Allow-Origin": "*",
+                        "X-Marginalia-Export": f"exported={_acct['exported']}; failed={len(_acct['failed'])}; secondary={len(_acct['secondary'])}",
                     })
 
 
@@ -4834,13 +4977,15 @@ def doi_search(ref_filename):
     import urllib.request as _ur, urllib.parse as _up
     params = {"query.bibliographic": query[:300], "rows": "6", "mailto": "research@marginalia.local",
               "select": "DOI,title,author,issued,container-title,type,score,publisher"}
+    checked, src_errors, items = [], [], []
     try:
         req = _ur.Request("https://api.crossref.org/works?" + _up.urlencode(params),
                           headers={"User-Agent": f"Marginalia/{APP_VERSION} (mailto:research@marginalia.local)"})
         with _ur.urlopen(req, timeout=12) as r:
             items = json.loads(r.read()).get("message", {}).get("items", [])
+        checked.append("CrossRef")
     except Exception as e:
-        return jsonify({"error": f"CrossRef search failed: {e}", "query_used": query}), 502
+        src_errors.append(f"CrossRef: {e}")
     lib_dois = {_norm_doi(r.get("url_doi") or ""): r.get("_filename") for r in read_all_references()}
     lib_dois.pop("", None)
     cands = []
@@ -4864,8 +5009,31 @@ def doi_search(ref_filename):
             "type": it.get("type", ""),
             "score": round(float(it.get("score") or 0), 1),
             "in_library": lib_dois.get(doi, "") if lib_dois.get(doi) != ref_filename else "",
+            "source": "CrossRef",
         })
-    return jsonify({"query_used": query, "candidates": cands})
+    # v1.8.26: OpenAlex and Semantic Scholar too. They hold DOIs CrossRef's
+    # search misses (DataCite and others), and records with no DOI at all
+    # whose journal/volume/pages can still fill the ref.
+    title_q = " ".join(x for x in (_decode_entities(ref.get("title", "")), _first_surname(ref.get("authors", ""))) if x)
+    records = []
+    for name, fn in (("OpenAlex", _search_openalex), ("Semantic Scholar", _search_s2)):
+        try:
+            for c in fn(title_q or query):
+                if c["doi"]:
+                    if not any(x["doi"] == c["doi"] for x in cands):
+                        c["in_library"] = lib_dois.get(c["doi"], "") if lib_dois.get(c["doi"]) != ref_filename else ""
+                        c["score"] = ""
+                        cands.append(c)
+                elif c["container"] or c["volume"] or c["pages"]:
+                    records.append(c)
+            checked.append(name)
+        except Exception as e:
+            src_errors.append(f"{name}: {e}")
+    if not checked:
+        return jsonify({"error": "Search failed: " + "; ".join(src_errors), "query_used": query}), 502
+    _doi_search_log[ref_filename] = {"sources": checked, "at": datetime.now(timezone.utc)}
+    return jsonify({"query_used": query, "candidates": cands, "records": records,
+                    "checked": checked, "source_errors": src_errors})
 
 
 @app.route("/api/references/<ref_filename>/enrich/search", methods=["POST"])
@@ -5079,6 +5247,7 @@ def enrich_doi_refetch(ref_filename):
         "pages": result.get("pages", ""),
         "publisher": _decode_entities(result.get("publisher", "") or ""),
         "isbn": result.get("isbn", ""),
+        "author_orcids": result.get("author_orcids", ""),
         "keywords": normalise_keywords(result.get("keywords", "") or ""),
     }
     history_entries = []
@@ -6010,7 +6179,11 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
     if has("placeholder \"other\""):
         add("url_doi", "set", "", "rule: clear placeholder", True, "\"other\" is not a DOI or URL.")
     raw_url = (ref.get("url_doi") or "").strip()
-    if raw_url and not doi and not raw_url.startswith("http") and re.match(r"^[\w.-]+\.[a-z]{2,}(/\S*)?$", raw_url, re.I):
+    _hk, _hv = _norm_handle(raw_url)
+    if _hk and _hv != raw_url:
+        add("url_doi", "set", _hv, "rule: Handle / DOI form", True,
+            "A Handle (persistent repository link) in its standard form." if _hk == "hdl" else "This Handle is a DOI; stored as the DOI.")
+    if raw_url and not doi and not _hk and not raw_url.startswith("http") and re.match(r"^[\w.-]+\.[a-z]{2,}(/\S*)?$", raw_url, re.I):
         add("url_doi", "set", "https://" + raw_url, "rule: add https://", True)
     if has("web source with no URL"):
         # v1.8.24 patch (Raj: "type web without urls are a problem"). APA
@@ -6110,7 +6283,11 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
     if has("thesis has no genre"):
         add("genre", "pick", "", "rule", False, "Which kind of thesis?", candidates=["Master's thesis", "PhD thesis"])
     for r in has("possible duplicate of"):
-        add("_library", "info", note=r.replace("review: ", ""))
+        m = re.search(r"possible duplicate of (.+?\.md)", r)
+        if m:
+            add("_library", "action", "merge", note=r.replace("review: ", ""), candidates=[m.group(1)])
+        else:
+            add("_library", "info", note=r.replace("review: ", ""))
     if has("secondary citation with no cited_via"):
         add("cited_via", "info", note="Secondary citation with no Cited via: set it in Edit, or untick Secondary if you read this source yourself.")
     for r in has("is not a valid ISBN"):
@@ -6803,6 +6980,184 @@ def fix_suggest_keywords(ref_filename):
     entry.update({"title": ref.get("title", ""), "authors": ref.get("authors", ""), "year": str(ref.get("year") or "")})
     _pen_save(entry)
     return jsonify(entry)
+
+
+# ─── Data integrity (v1.8.26) ────────────────────────────────────────────────
+
+@app.route("/api/export/report", methods=["GET"])
+def export_report():
+    """What the exports actually contain, ref by ref (#2, #3).
+
+    Runs both exporters and reports: exported count, aliases emitted,
+    secondary refs left out, and every ref that FAILED (with the error).
+    Nothing is dropped without being named here.
+    """
+    with app.test_request_context():
+        export_bibtex()
+        export_csl_json()
+    b, c = _last_export.get("bibtex", {}), _last_export.get("csl", {})
+    failed = {f["file"]: f for f in b.get("failed", []) + c.get("failed", [])}
+    names = {r["_filename"]: r.get("title", "") for r in _read_refs_light()}
+    return jsonify({
+        "total": b.get("total", 0),
+        "bibtex": {"exported": b.get("exported", 0), "aliases": b.get("aliases", 0), "failed": len(b.get("failed", []))},
+        "csl": {"exported": c.get("exported", 0), "aliases": c.get("aliases", 0), "failed": len(c.get("failed", []))},
+        "secondary": [{"file": f, "title": names.get(f, "")} for f in b.get("secondary", [])],
+        "failed": list(failed.values()),
+        "ok": not failed,
+    })
+
+
+# ── Merge duplicates (#25) ───────────────────────────────────────────────────
+# Raj, Dec 4: the losing ref's key is kept as an alias, so documents that
+# already cite it still resolve. The losing file goes to Trash (restorable).
+
+_MERGE_FIELDS = ["title", "authors", "year", "source_type", "url_doi", "journal", "volume", "issue", "pages",
+                 "publisher", "isbn", "genre", "keywords", "verification_status", "reading_status",
+                 "physical_holding", "holding_location", "accessed", "author_orcids", "s2_id", "openalex_id"]
+_MERGE_SECTIONS = ["abstract", "annotation", "user_notes", "argument_connection", "connections"]
+
+
+def _ref_by_file(fname: str):
+    if not fname or "/" in fname or "\\" in fname or ".." in fname or not fname.endswith(".md"):
+        return None
+    return next((r for r in read_all_references() if r.get("_filename") == fname), None)
+
+
+def _merge_score(r: dict) -> int:
+    """Which ref to keep by default: the one with more of what matters."""
+    s = 0
+    s += 4 if _norm_doi(r.get("url_doi") or "") else 0
+    s += 3 if (r.get("cite_key") or "").strip() else 0
+    s += 2 if (r.get("verification_status") or "") == "verified" else 0
+    s += sum(1 for f in ("journal", "volume", "pages", "publisher", "isbn", "keywords") if str(r.get(f) or "").strip())
+    s += sum(2 for k in ("user_notes", "argument_connection") if str(r.get(k) or "").strip())
+    return s
+
+
+@app.route("/api/references/merge/preview", methods=["POST"])
+def merge_preview():
+    """Side-by-side view of two refs with suggested picks. Writes nothing."""
+    d = request.json or {}
+    a, b = _ref_by_file(d.get("a", "")), _ref_by_file(d.get("b", ""))
+    if not a or not b or a["_filename"] == b["_filename"]:
+        return jsonify({"error": "Two different references are needed"}), 400
+    keep, drop = (a, b) if _merge_score(a) >= _merge_score(b) else (b, a)
+    rows = []
+    for f in _MERGE_FIELDS + _MERGE_SECTIONS:
+        kv, dv = str(keep.get(f) or "").strip(), str(drop.get(f) or "").strip()
+        if kv == dv:
+            continue
+        pick = "keep" if kv or not dv else "drop"
+        if f in _MERGE_SECTIONS and kv and dv:
+            pick = "both"
+        rows.append({"field": f, "keep": kv, "drop": dv, "pick": pick, "section": f in _MERGE_SECTIONS})
+    def summary(r):
+        return {"file": r["_filename"], "key": _export_cite_key(r)[0], "aliases": _aliases(r),
+                "title": r.get("title", ""), "authors": r.get("authors", ""), "year": str(r.get("year") or "")}
+    return jsonify({"keep": summary(keep), "drop": summary(drop), "rows": rows})
+
+
+@app.route("/api/references/merge", methods=["POST"])
+def merge_references():
+    """Merge `drop` into `keep`.
+
+    Body: {keep, drop, picks: {field: "keep"|"drop"|"both"}}. Chosen values
+    are saved on `keep` through update_reference (history "(Fix: merge)").
+    The dropped ref's export key and aliases become aliases of `keep`;
+    cited_via pointers to the dropped ref are moved to `keep`; the dropped
+    file goes to Trash.
+    """
+    d = request.json or {}
+    keep, drop = _ref_by_file(d.get("keep", "")), _ref_by_file(d.get("drop", ""))
+    if not keep or not drop or keep["_filename"] == drop["_filename"]:
+        return jsonify({"error": "Two different references are needed"}), 400
+    picks = d.get("picks") or {}
+    payload = {"_source": "merge"}
+    for f in _MERGE_FIELDS + _MERGE_SECTIONS:
+        p = picks.get(f)
+        dv, kv = str(drop.get(f) or "").strip(), str(keep.get(f) or "").strip()
+        if p == "drop" and dv:
+            payload[f] = dv
+        elif p == "both" and f in _MERGE_SECTIONS and dv and dv != kv:
+            payload[f] = (kv + "\n\n" if kv else "") + f"(merged from {drop['_filename']})\n" + dv
+    drop_keys = [_export_cite_key(drop)[0]] + _aliases(drop)
+    if (drop.get("cite_key") or "").strip():
+        drop_keys.append(_legal_cite_key(drop["cite_key"]))
+    keep_key = _export_cite_key(keep)[0]
+    al = [k for k in dict.fromkeys(_aliases(keep) + drop_keys) if k and k != keep_key]
+    payload["cite_key_aliases"] = ", ".join(al)
+    with app.test_request_context(json=payload):
+        resp = update_reference(keep["_filename"])
+    if isinstance(resp, tuple) and resp[1] != 200:
+        return jsonify({"error": "save failed", "detail": resp[0].get_json()}), resp[1]
+    # Secondary refs that pointed at the dropped ref now point at the kept one.
+    moved = []
+    for r in read_all_references():
+        via = (r.get("cited_via") or "").strip()
+        if via and via in drop_keys and r["_filename"] != keep["_filename"]:
+            with app.test_request_context(json={"cited_via": keep_key, "_source": "merge"}):
+                update_reference(r["_filename"])
+            moved.append(r["_filename"])
+    trash_name = _move_to_trash(REFERENCES_DIR / drop["_filename"], "references")
+    for pp in (_pen_path(keep["_filename"]), _pen_path(drop["_filename"])):
+        if pp and pp.exists():
+            pp.unlink()
+    return jsonify({"status": "merged", "kept": keep["_filename"], "trashed": trash_name,
+                    "aliases": al, "cited_via_moved": moved})
+
+
+# ── Find DOI beyond CrossRef ─────────────────────────────────────────────────
+
+def _search_openalex(query: str) -> list:
+    import urllib.request as _ur, urllib.parse as _up
+    params = {"search": query[:250], "per-page": "5", "mailto": "research@marginalia.local",
+              "select": "id,doi,display_name,publication_year,authorships,primary_location,biblio,type"}
+    key = os.getenv("OPENALEX_API_KEY", "").strip()
+    if key:
+        params["api_key"] = key
+    req = _ur.Request("https://api.openalex.org/works?" + _up.urlencode(params),
+                      headers={"User-Agent": f"Marginalia/{APP_VERSION} (mailto:research@marginalia.local)"})
+    with _ur.urlopen(req, timeout=12) as r:
+        res = json.loads(r.read()).get("results", [])
+    out = []
+    for w in res:
+        b = w.get("biblio") or {}
+        src = ((w.get("primary_location") or {}).get("source") or {})
+        auth = [a.get("author", {}) for a in (w.get("authorships") or [])]
+        pages = "–".join(x for x in (b.get("first_page"), b.get("last_page")) if x)
+        out.append({"source": "OpenAlex", "doi": _norm_doi(w.get("doi") or ""),
+                    "title": _decode_entities(w.get("display_name") or ""), "year": str(w.get("publication_year") or ""),
+                    "authors": "; ".join(a.get("display_name", "") for a in auth[:4]) + ("; …" if len(auth) > 4 else ""),
+                    "container": _decode_entities(src.get("display_name") or ""), "type": w.get("type", ""),
+                    "volume": str(b.get("volume") or ""), "issue": str(b.get("issue") or ""), "pages": pages,
+                    "openalex_id": str(w.get("id") or "").rsplit("/", 1)[-1],
+                    "author_orcids": "; ".join(f"{(a.get('display_name') or '').split()[-1]}={str(a.get('orcid')).rsplit('/', 1)[-1]}"
+                                               for a in auth if a.get("orcid") and a.get("display_name"))})
+    return out
+
+
+def _search_s2(query: str) -> list:
+    import urllib.request as _ur, urllib.parse as _up
+    params = {"query": query[:250], "limit": "5", "fields": "title,year,externalIds,journal,venue,authors,corpusId"}
+    hdr = {"User-Agent": f"Marginalia/{APP_VERSION}"}
+    if os.getenv("S2_API_KEY", "").strip():
+        hdr["x-api-key"] = os.getenv("S2_API_KEY").strip()
+    req = _ur.Request("https://api.semanticscholar.org/graph/v1/paper/search?" + _up.urlencode(params), headers=hdr)
+    with _ur.urlopen(req, timeout=12) as r:
+        res = json.loads(r.read()).get("data", []) or []
+    out = []
+    for p in res:
+        ext = p.get("externalIds") or {}
+        j = p.get("journal") or {}
+        out.append({"source": "Semantic Scholar", "doi": _norm_doi(ext.get("DOI") or ""),
+                    "title": p.get("title") or "", "year": str(p.get("year") or ""),
+                    "authors": "; ".join(a.get("name", "") for a in (p.get("authors") or [])[:4]),
+                    "container": j.get("name") or p.get("venue") or "", "type": "",
+                    "volume": str(j.get("volume") or "").strip(), "issue": "",
+                    "pages": re.sub(r"\s*-\s*", "–", str(j.get("pages") or "").strip()),
+                    "s2_id": str(p.get("corpusId") or ext.get("CorpusId") or "")})
+    return out
 
 
 # ─── Trash (v1.8.22) ──────────────────────────────────────────────────────────
