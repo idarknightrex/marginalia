@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.26.1204-2356
+Marginalia — app.py  v1.8.27.1205-0113
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,26 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.27 changes (odd: dead route audit, no new orphans):
+  - View panel = the whole record (#5, #6): every stored field and
+    identifier (aliases, ISBN, Handle/DOI/URL, doi_checked, keywords source,
+    holding, PDF, Semantic Scholar, OpenAlex, ORCIDs) as links; built with
+    textContent (year/type were inserted into HTML unescaped)
+  - Citations (#9): APA 7 rewritten (initials, &, italics, chapters "In
+    Book (pp.)", thesis type, DOI/Handle/URL link, institutions, Jr.,
+    20+ authors); MLA/Chicago escaped (showed literal "<em>") and no longer
+    prefix doi.org to URLs; copy keeps italics where the clipboard allows;
+    card "copy APA"
+  - Attach PDF on refs: /api/references/<f>/pdf (PDF only), pdf_file +
+    pdf_sha256, Holding -> pdf when unset; card 📄 PDF; pdf_file can only
+    name a stored attachment
+  - Synthesis estimates (#26): history in canonical/history/
+    synthesis_history.json; estimate = median x1.2 for model x mode x size
+    bucket after 3 runs; shown next to Run synthesis; "took X (estimated Y)"
+  - What I did next (#43): dated lines in the session view, appended to the
+    session file under "## What I did next"
+  - Session view: title escaped; file name no longer pasted into onclick
 
 v1.8.26 changes (even: security audit):
   - Merge duplicates (#25): Fix "possible duplicate" -> Compare and merge.
@@ -295,7 +315,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.26.1204-2356"
+APP_VERSION = "1.8.27.1205-0113"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -3217,7 +3237,7 @@ def update_reference(ref_filename):
                "journal","volume","issue","pages","publisher",
                "physical_holding","holding_location","verification_status","reading_status","needs_review","keywords",
                "genre","secondary_citation","cited_via","accessed","doi_none","isbn","key_year_ok",
-               "cite_key_aliases","s2_id","openalex_id","author_orcids"]
+               "cite_key_aliases","s2_id","openalex_id","author_orcids","pdf_file","pdf_sha256"]
     for field in tracked:
         if field in data:
             val = str(data[field]).strip() if data[field] is not None else ""
@@ -3265,6 +3285,10 @@ def update_reference(ref_filename):
                 if str(data.get("_source") or "") != "merge":
                     continue
                 val = ", ".join(_aliases({"cite_key_aliases": val}))
+            if field == "pdf_file" and val and not _attachment_path(val):
+                continue   # v1.8.27: only a stored attachment can be linked
+            if field == "pdf_sha256":
+                val = re.sub(r"[^0-9a-f]", "", val.lower())[:64]
             if field in ("s2_id", "openalex_id"):
                 val = re.sub(r"[^\w]", "", val)[:40]
             if field == "isbn" and val:
@@ -7158,6 +7182,132 @@ def _search_s2(query: str) -> list:
                     "pages": re.sub(r"\s*-\s*", "–", str(j.get("pages") or "").strip()),
                     "s2_id": str(p.get("corpusId") or ext.get("CorpusId") or "")})
     return out
+
+
+
+# ─── v1.8.27: Attach PDF on refs, synthesis estimates, What I did next ───────
+
+@app.route("/api/references/<ref_filename>/pdf", methods=["POST"])
+def attach_ref_pdf(ref_filename):
+    """Store a PDF of the source with the reference (multipart "file").
+
+    Saved in canonical/attachments (backed up, never in git); the ref gets
+    pdf_file + pdf_sha256, and Holding becomes "pdf" when it was unset.
+    Replacing a PDF keeps the old file in attachments (nothing deleted).
+    """
+    ref = _ref_by_file(ref_filename)
+    if ref is None:
+        return jsonify({"error": "Reference not found"}), 404
+    f = request.files.get("file")
+    if not f:
+        return jsonify({"error": "No file received"}), 400
+    data = f.read()
+    if not data.startswith(b"%PDF"):
+        return jsonify({"error": "That file is not a PDF"}), 400
+    name, sha = _save_attachment(data, f.filename or "source.pdf")
+    payload = {"pdf_file": name, "pdf_sha256": sha, "_source": "researcher"}
+    if (ref.get("physical_holding") or "none").strip().lower() in ("", "none"):
+        payload["physical_holding"] = "pdf"
+    with app.test_request_context(json=payload):
+        resp = update_reference(ref_filename)
+    if isinstance(resp, tuple) and resp[1] != 200:
+        return jsonify({"error": "save failed"}), resp[1]
+    return jsonify({"status": "attached", "pdf_file": name, "sha256": sha})
+
+
+_SYNTH_HISTORY = HISTORY_DIR / "synthesis_history.json"
+
+
+def _synth_bucket(n: int) -> str:
+    for lo, hi in ((1, 10), (11, 30), (31, 60), (61, 100)):
+        if lo <= n <= hi:
+            return f"{lo}–{hi}"
+    return "100+" if n > 100 else "0"
+
+
+def _synth_load() -> list:
+    try:
+        return json.loads(_SYNTH_HISTORY.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+
+@app.route("/api/synthesis/history", methods=["POST"])
+def synthesis_history_add():
+    """Append one finished synthesis run (append-only; spec #26)."""
+    d = request.json or {}
+    try:
+        dur = float(d.get("duration_s") or 0)
+    except Exception:
+        dur = 0
+    if not (0 < dur < 6 * 3600):
+        return jsonify({"error": "bad duration"}), 400
+    run = {"model": str(d.get("model") or "")[:40], "mode": str(d.get("mode") or "")[:20],
+           "project": str(d.get("project") or "")[:80], "writing": str(d.get("writing") or "")[:80],
+           "count": int(d.get("count") or 0), "duration_s": round(dur, 1),
+           "estimate_s": d.get("estimate_s"), "timestamp": datetime.now(timezone.utc).isoformat()}
+    runs = _synth_load()
+    runs.append(run)
+    _SYNTH_HISTORY.parent.mkdir(parents=True, exist_ok=True)
+    _SYNTH_HISTORY.write_text(json.dumps(runs[-2000:], ensure_ascii=False, indent=1), encoding="utf-8")
+    return jsonify({"status": "recorded"})
+
+
+@app.route("/api/synthesis/estimate", methods=["GET"])
+def synthesis_estimate():
+    """Time estimate for model × mode × size bucket (min 3 runs; ×1.2 shown).
+
+    The count for reference modes is computed now from the scope; for
+    session modes the last run of the same scope gives it.
+    """
+    model, mode = request.args.get("model", ""), request.args.get("mode", "")
+    project, writing = request.args.get("project", "").strip(), request.args.get("writing", "").strip()
+    count = None
+    if mode in ("library", "both"):
+        scope = project or writing
+        refs = read_all_references()
+        count = len([r for r in refs if any(scope == l.split("|")[0].strip() for l in (r.get("conn_list") or []))]) if scope else len(refs)
+    runs = _synth_load()
+    if count is None:
+        same = [r for r in runs if r["mode"] == mode and r["project"] == project and r["writing"] == writing]
+        count = same[-1]["count"] if same else None
+    if count is None:
+        return jsonify({"estimate_s": None, "note": "first run of this kind: no estimate yet"})
+    b = _synth_bucket(count)
+    match = [r["duration_s"] for r in runs if r["model"] == model and r["mode"] == mode and _synth_bucket(r["count"]) == b]
+    if len(match) < 3:
+        return jsonify({"estimate_s": None, "count": count, "bucket": b, "runs": len(match),
+                        "note": f"first runs at this scale ({len(match)} of 3 needed): no estimate yet"})
+    med = sorted(match)[len(match) // 2]
+    return jsonify({"estimate_s": round(med * 1.2), "raw_median_s": med, "count": count, "bucket": b, "runs": len(match)})
+
+
+@app.route("/api/sessions/<session_filename>/next", methods=["POST"])
+def session_what_next(session_filename):
+    """Researcher's self-report of what they did after a session (#43).
+
+    Appends a dated line to "## What I did next" (created if missing). The
+    rest of the session file is untouched.
+    """
+    if "/" in session_filename or "\\" in session_filename or ".." in session_filename or not session_filename.endswith(".md"):
+        return jsonify({"error": "Invalid filename"}), 400
+    fp = (SESSIONS_DIR / session_filename).resolve()
+    if SESSIONS_DIR.resolve() not in fp.parents or not fp.exists():
+        return jsonify({"error": "Session not found"}), 404
+    text = re.sub(r"\s+", " ", str((request.json or {}).get("text") or "")).strip()[:2000]
+    if not text:
+        return jsonify({"error": "Nothing to save"}), 400
+    content = fp.read_text(encoding="utf-8")
+    line = f"- {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}: {text}"
+    if "\n## What I did next\n" in content:
+        head, tail = content.split("\n## What I did next\n", 1)
+        nxt = tail.find("\n## ")
+        sec, rest = (tail, "") if nxt < 0 else (tail[:nxt], tail[nxt:])
+        content = head + "\n## What I did next\n" + sec.rstrip() + "\n" + line + "\n" + rest
+    else:
+        content = content.rstrip() + "\n\n## What I did next\n" + line + "\n"
+    fp.write_text(content, encoding="utf-8")
+    return jsonify({"status": "saved", "line": line})
 
 
 # ─── Trash (v1.8.22) ──────────────────────────────────────────────────────────

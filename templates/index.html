@@ -753,6 +753,7 @@
           <option value="llama">Llama 3.1</option>
         </select>
         <button class="btn-primary" id="intel-run-btn" onclick="runIntelSynthesis()">&#9670; Run synthesis</button>
+        <span id="intel-estimate" style="font-family:monospace;font-size:10px;color:var(--muted)" title="Estimated from your past runs with this model, mode and size (×1.2). Informational only."></span>
         <button class="cancel-btn" id="intel-cancel-btn" style="display:none" onclick="cancelIntelSynthesis()">&#9632; Cancel</button>
         <button class="btn-secondary" id="save-synthesis-btn" style="display:none" onclick="saveSynthesis()">Save to project</button>
       </div>

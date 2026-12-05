@@ -995,6 +995,13 @@ function renderRefs() {
       keyEl.title = tip;
       keyEl.onclick = (e) => { e.stopPropagation(); copyCiteKey(copyText, keyEl); };
       left.appendChild(keyEl);
+      // v1.8.27: copy the APA reference (preview; Zettlr's citeproc is the authority)
+      const apaBtn = document.createElement('span');
+      apaBtn.textContent = ' · copy APA';
+      apaBtn.style.cssText = 'font-family:monospace;font-size:9px;color:var(--muted);cursor:pointer;margin-left:4px';
+      apaBtn.title = 'Copy this reference in APA 7 (preview; Zettlr formats the final reference list)';
+      apaBtn.onclick = (e) => { e.stopPropagation(); _copyRich(_citeAPA(ref), apaBtn); };
+      keyEl.insertAdjacentElement('afterend', apaBtn);
       // v1.8.26: keys of refs merged into this one still export (aliases)
       if (String(ref.cite_key_aliases || '').trim()) {
         const al = document.createElement('div');
@@ -1118,6 +1125,13 @@ function renderRefs() {
     actions.appendChild(launchBtn);
     actions.appendChild(viewBtn);
     actions.appendChild(annotateBtn);
+    // v1.8.27: the attached PDF
+    if (ref.pdf_file) {
+      const pdfA = document.createElement('a');
+      pdfA.className = 'ref-action'; pdfA.textContent = '📄 PDF';
+      pdfA.href = '/api/attachments/' + encodeURIComponent(ref.pdf_file); pdfA.target = '_blank'; pdfA.rel = 'noopener';
+      actions.appendChild(pdfA);
+    }
     // v1.8.24: Fix proposes changes for this ref's audit issues; saves nothing by itself
     if (_refNeedsFix(ref)) {
       const fixBtn = document.createElement('button');
@@ -2782,6 +2796,7 @@ let _lastSynthesis = '';
 let _intelAbort    = null;
 
 function setIntelMode(mode, btn) {
+  setTimeout(refreshIntelEstimate, 0);   // v1.8.27
   _intelMode = mode;
   document.querySelectorAll('#intel-mode-library, #intel-mode-sessions, #intel-mode-both, #intel-mode-predict, #intel-mode-stack')
     .forEach(b => b.classList.remove('active'));
@@ -2945,6 +2960,7 @@ async function runIntelSynthesis() {
   if (cancelBtn) cancelBtn.style.display = 'inline-block';
   if (runBtn)    runBtn.disabled         = true;
 
+  window._intelStartedAt = Date.now();
   _intelAbort = new AbortController();
   const signal = _intelAbort.signal;
   const results = {};
@@ -3028,6 +3044,16 @@ async function runIntelSynthesis() {
   if (note) note.textContent = parts.join(' \u00b7 ') + ' \u00b7 ' + scopeLabel;
   if (saveBtn && project) saveBtn.style.display = 'inline-block';
   if (window._intelTimer) { clearInterval(window._intelTimer); window._intelTimer = null; }
+  // v1.8.27 (#26): record the run; show actual vs estimate
+  try {
+    const dur = (Date.now() - (window._intelStartedAt || Date.now())) / 1000;
+    const count = results.refCount !== undefined ? results.refCount : (results.sessionCount || 0);
+    const est = window._intelEstimate;
+    if (note) note.textContent += ' · took ' + _fmtDur(dur) + (est ? ' (estimated ' + _fmtDur(est) + ')' : '');
+    fetch('/api/synthesis/history', { method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ model: document.getElementById('intel-model-select')?.value || '', mode: _intelMode, project, writing, count, duration_s: dur, estimate_s: est || null }) })
+      .then(() => refreshIntelEstimate());
+  } catch (e) {}
   // Populate network map panel
   populateNetworkMap(textEl.textContent || '');
 }
@@ -3524,17 +3550,20 @@ async function openSessionModal(filename, title) {
   const basisNote = project ? 'recent in project: ' + project : 'most recent sessions';
   modal.innerHTML = '<div style="background:var(--bg);border:1px solid var(--border);border-radius:6px;width:min(680px,92vw);max-height:80vh;display:flex;flex-direction:column;overflow:hidden">' +
     '<div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">' +
-    '<div><span style="font-family:monospace;font-size:12px;color:var(--text)">' + title + '</span>' +
+    '<div><span style="font-family:monospace;font-size:12px;color:var(--text)">' + escHtml(title || '') + '</span>' +
     '<span style="font-family:monospace;font-size:10px;color:var(--muted);margin-left:10px;font-style:italic">surfaced by: ' + basisNote + '</span></div>' +
     '<span onclick="document.getElementById(\'session-view-modal\').remove()" style="cursor:pointer;color:var(--muted);font-size:18px;line-height:1">&times;</span>' +
     '</div>' +
     '<div id="session-modal-body" style="padding:14px 16px;overflow-y:auto;flex:1;font-family:monospace;font-size:11px;color:var(--muted)">Loading\u2026</div>' +
     '<div style="padding:10px 16px;border-top:1px solid var(--border);display:flex;gap:8px">' +
-    '<button class="btn-secondary" style="font-size:10px" onclick="injectSessionIntoPrompt(\'' + filename + '\')">+++ Inject as context</button>' +
-    '<button class="btn-secondary" style="font-size:10px" onclick="launchFollowUpFromSession(\'' + filename + '\')">&#8618; Launch follow-up</button>' +
+    '<button class="btn-secondary" style="font-size:10px" id="svm-inject">+++ Inject as context</button>' +
+    '<button class="btn-secondary" style="font-size:10px" id="svm-follow">&#8618; Launch follow-up</button>' +
     '<button class="btn-secondary" style="font-size:10px;margin-left:auto" onclick="document.getElementById(\'session-view-modal\').remove()">Close</button>' +
     '</div></div>';
   modal.style.display = 'flex';
+  // v1.8.27: listeners instead of a file name pasted into onclick="…"
+  document.getElementById('svm-inject').onclick = () => injectSessionIntoPrompt(filename);
+  document.getElementById('svm-follow').onclick = () => launchFollowUpFromSession(filename);
 
   try {
     const res  = await fetch('/api/sessions/' + encodeURIComponent(filename) + '/raw');
@@ -3557,6 +3586,7 @@ async function openSessionModal(filename, title) {
       }
     });
     body.innerHTML = display || '<div style="color:var(--muted)">No readable content found.</div>';
+    renderWhatNext(filename, content, body);
   } catch(e) {
     const body = document.getElementById('session-modal-body');
     if (body) body.textContent = 'Could not load session.';
@@ -5740,18 +5770,10 @@ function openRefView(ref) {
   document.getElementById('rvp-title').textContent   = ref.title  || '(no title)';
   document.getElementById('rvp-authors').textContent = ref.authors || '';
 
-  // Meta block
-  const metaParts = [];
-  if (ref.year)        metaParts.push(ref.year);
-  if (ref.source_type) metaParts.push(ref.source_type);
-  if (ref.journal)     metaParts.push('<em>' + escHtml(ref.journal) + '</em>');
-  const volIssue = [ref.volume ? 'vol. ' + ref.volume : null, ref.issue ? 'no. ' + ref.issue : null].filter(Boolean).join(', ');
-  if (volIssue)  metaParts.push(volIssue);
-  if (ref.pages) metaParts.push('pp. ' + ref.pages);
-  if (ref.publisher) metaParts.push(ref.publisher);
-  if (ref.url_doi && ref.url_doi.toLowerCase() !== 'none')   metaParts.push('<a href="https://doi.org/' + escHtml(ref.url_doi) + '" target="_blank">DOI</a>');
-
-  document.getElementById('rvp-meta').innerHTML = metaParts.join(' &middot; ');
+  // v1.8.27 (#6): every stored field and identifier, read-only; Edit changes
+  // them. Built with textContent (the old block put year and type into HTML
+  // unescaped).
+  renderRefDetails(ref, document.getElementById('rvp-meta'));
 
   // Text blocks
   document.getElementById('rvp-abstract').textContent   = ref.abstract            || '';
@@ -5819,17 +5841,34 @@ function setCitationStyle(style) {
 function renderCitation(style) {
   const el = document.getElementById('rvp-citation-text');
   if (!el || !_viewingRef) return;
-  const text = formatCitation(_viewingRef, style);
-  el.textContent = text;
+  // v1.8.27: formatters return escaped HTML (italics are real, not "<em>" text)
+  el.innerHTML = formatCitation(_viewingRef, style);
+}
+
+// Copies with italics where the clipboard allows it (Word, Docs, Zettlr
+// keep them), plain text otherwise.
+function _copyRich(html, btn) {
+  const tmp = document.createElement('div'); tmp.innerHTML = html;
+  const plain = tmp.textContent;
+  const done = () => { if (btn) { const o = btn.textContent; btn.textContent = 'Copied!'; setTimeout(() => btn.textContent = o, 1500); } };
+  try {
+    if (window.ClipboardItem && navigator.clipboard && navigator.clipboard.write) {
+      navigator.clipboard.write([new ClipboardItem({ 'text/html': new Blob([html], { type: 'text/html' }), 'text/plain': new Blob([plain], { type: 'text/plain' }) })]).then(done, () => _copyPlain(plain, done));
+      return;
+    }
+  } catch (e) {}
+  _copyPlain(plain, done);
+}
+function _copyPlain(text, done) {
+  if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(text).then(done); return; }
+  const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); done(); } catch (e) {} ta.remove();
 }
 
 function copyRefCitation() {
   const el = document.getElementById('rvp-citation-text');
   if (!el) return;
-  navigator.clipboard.writeText(el.textContent).then(() => {
-    const btn = document.querySelector('#rvp-citation button');
-    if (btn) { const orig = btn.textContent; btn.textContent = 'Copied!'; setTimeout(() => btn.textContent = orig, 1500); }
-  });
+  _copyRich(el.innerHTML, document.querySelector('#rvp-citation button'));
 }
 
 // ── Citation Formatters ───────────────────────────────────────────────────
@@ -5849,31 +5888,83 @@ function _authorList(authorsStr, maxFull, style) {
   return authorsStr.trim();
 }
 
+// ── v1.8.27: APA 7 reference (escaped HTML) ─────────────────────────────────
+function _apaInitials(given) {
+  return given.split(/\s+/).filter(Boolean).map(w => w.split('-').map(x => {
+    const c = x.replace(/[^A-Za-zÀ-ÿ]/g, '');
+    return c ? c[0] + '.' : '';   // case kept: "hooks, b."
+  }).filter(Boolean).join('-')).join(' ');
+}
+function _apaAuthors(str) {
+  const toks = String(str || '').split(';').map(t => t.trim()).filter(t => t && !/^(others|et al\.?)$/i.test(t));
+  const names = toks.map(t => {
+    if (/^\{.*\}$/.test(t)) return t.slice(1, -1);
+    if (t.includes(',')) {
+      const p = t.split(',').map(x => x.trim());
+      const sfx = p.length === 3 && /^(jr|sr|ii|iii|iv|v)\.?$/i.test(p[2]) ? p[2] : '';
+      const ini = _apaInitials(p[1] || '');
+      return p[0] + (ini ? ', ' + ini : '') + (sfx ? ', ' + sfx : '');
+    }
+    const w = t.split(/\s+/);
+    if (w.length < 2) return t;
+    return w[w.length - 1] + ', ' + _apaInitials(w.slice(0, -1).join(' '));
+  });
+  if (!names.length) return '';
+  if (names.length === 1) return names[0];
+  if (names.length === 2) return names[0] + ', & ' + names[1];
+  if (names.length <= 20) return names.slice(0, -1).join(', ') + ', & ' + names[names.length - 1];
+  return names.slice(0, 19).join(', ') + ', . . . ' + names[names.length - 1];
+}
+function _endDot(s) { return /[.?!]$/.test(s) ? s : s + '.'; }
+function _refLink(ref) {
+  const u = String(ref.url_doi || '').trim();
+  if (!u || /^(none|other)$/i.test(u)) return '';
+  const m = u.match(/(10\.\d{4,9}\/\S+)/);
+  if (m && !/hdl\.handle\.net/i.test(u)) return 'https://doi.org/' + m[1];
+  return /^https?:\/\//.test(u) ? u : (/^[\w.-]+\.[a-z]{2,}/i.test(u) ? 'https://' + u : '');
+}
 function _citeAPA(ref) {
-  const authors = ref.authors || '(No author)';
-  const year    = ref.year    ? '(' + ref.year + ')' : '(n.d.)';
-  const title   = ref.title   || 'Untitled';
-  const journal = ref.journal || '';
-  const volume  = ref.volume  || '';
-  const issue   = ref.issue   ? '(' + ref.issue + ')' : '';
-  const pages   = ref.pages   || '';
-  const doi     = ref.url_doi || '';
-  const publisher = ref.publisher || '';
-
-  let parts = [authors + '.', year + '.', title + '.'];
-  if (journal) {
-    let src = journal;
-    if (volume) src += ', ' + volume + issue;
-    if (pages)  src += ', ' + pages;
-    parts.push(src + '.');
-  } else if (publisher) {
-    parts.push(publisher + '.');
+  const E = s => escHtml(String(s || '').trim());
+  const I = s => '<i>' + E(s) + '</i>';
+  const type = String(ref.source_type || '').toLowerCase();
+  const auth = _apaAuthors(ref.authors);
+  const year = '(' + (String(ref.year || '').trim() || 'n.d.') + ').';
+  const title = String(ref.title || 'Untitled').trim();
+  const italicTitle = ['book', 'report', 'thesis', 'web', 'audiobook', 'dataset'].includes(type);
+  let t = italicTitle ? _endDot(I(title)) : E(_endDot(title));
+  if (type === 'thesis') {
+    const kind = /master/i.test(ref.genre || '') ? "Master's thesis" : 'Doctoral dissertation';
+    t = I(title) + ' [' + kind + (ref.publisher ? ', ' + E(ref.publisher) : '') + '].';
   }
-  if (doi) parts.push('https://doi.org/' + doi);
+  const pages = String(ref.pages || '').replace(/\s*-+\s*/g, '–');
+  let src = '';
+  if (['journal', 'journal article', 'preprint', 'essay'].includes(type) && ref.journal) {
+    src = I(ref.journal) + (ref.volume ? ', ' + I(ref.volume) : '') + (ref.issue ? '(' + E(ref.issue) + ')' : '') + (pages ? ', ' + E(pages) : '') + '.';
+  } else if (['chapter', 'conference', 'conference paper'].includes(type) && ref.journal) {
+    src = 'In ' + I(ref.journal) + (pages ? ' (pp. ' + E(pages) + ')' : '') + '.' + (ref.publisher ? ' ' + E(_endDot(ref.publisher)) : '');
+  } else if (type === 'web') {
+    const site = ref.journal || ref.publisher || '';
+    if (site && site !== auth) src = E(_endDot(site));
+  } else if (type !== 'thesis' && ref.publisher && ref.publisher !== auth) {
+    src = E(_endDot(ref.publisher));
+  } else if (type !== 'thesis' && ref.journal) {
+    src = I(ref.journal) + '.';
+  }
+  const link = _refLink(ref);
+  const parts = auth ? [E(_endDot(auth)), year, t] : [t, year];
+  if (src) parts.push(src);
+  if (link) parts.push(E(link));
   return parts.join(' ');
 }
 
+function _escRef(ref) {
+  const o = {};
+  Object.keys(ref || {}).forEach(k => { o[k] = typeof ref[k] === 'string' ? escHtml(ref[k]) : ref[k]; });
+  return o;
+}
+
 function _citeMLA(ref) {
+  ref = _escRef(ref);   // v1.8.27: rendered as HTML now; values escaped
   const authors = ref.authors || 'Unknown';
   const title   = '"' + (ref.title || 'Untitled') + '."';
   const journal = ref.journal   || '';
@@ -5884,7 +5975,7 @@ function _citeMLA(ref) {
   const doi     = ref.url_doi   || '';
   const publisher = ref.publisher || '';
 
-  let parts = [authors + '.', title];
+  let parts = [_endDot(authors), title];
   if (journal) {
     let src = '<em>' + journal + '</em>';
     if (volume) src += ', vol. ' + volume;
@@ -5902,6 +5993,7 @@ function _citeMLA(ref) {
 }
 
 function _citeChicago(ref) {
+  ref = _escRef(ref);   // v1.8.27: rendered as HTML now; values escaped
   const authors = ref.authors || 'Unknown';
   const title   = '"' + (ref.title || 'Untitled') + '."';
   const journal = ref.journal   || '';
@@ -5912,7 +6004,7 @@ function _citeChicago(ref) {
   const doi     = ref.url_doi   || '';
   const publisher = ref.publisher || '';
 
-  let parts = [authors + '.', title];
+  let parts = [_endDot(authors), title];
   if (journal) {
     let src = '<em>' + journal + '</em>';
     if (volume) src += ' ' + volume;
@@ -5925,7 +6017,7 @@ function _citeChicago(ref) {
   } else {
     parts.push(year + '.');
   }
-  if (doi) parts.push('https://doi.org/' + doi + '.');
+  if (_refLink(ref)) parts.push(_refLink(ref) + '.');
   return parts.join(' ');
 }
 
@@ -6752,4 +6844,142 @@ function renderMerge(d, host) {
   };
   foot.appendChild(msg); foot.appendChild(go);
   host.appendChild(foot);
+}
+
+// ── v1.8.27: View = the whole record, read-only (#5, #6) ─────────────────────
+function renderRefDetails(ref, el) {
+  if (!el) return;
+  el.innerHTML = '';
+  el.style.lineHeight = '1.7';
+  const row = (label, value, href) => {
+    if (value === undefined || value === null || String(value).trim() === '') return;
+    const r = document.createElement('div');
+    r.style.cssText = 'display:grid;grid-template-columns:120px 1fr;gap:8px';
+    const l = document.createElement('span'); l.textContent = label; l.style.color = 'var(--muted)';
+    let v;
+    if (href) { v = document.createElement('a'); v.href = href; v.target = '_blank'; v.rel = 'noopener'; }
+    else v = document.createElement('span');
+    v.textContent = String(value); v.style.cssText = 'color:var(--text);word-break:break-word';
+    r.appendChild(l); r.appendChild(v); el.appendChild(r);
+  };
+  const head = (t) => { const h = document.createElement('div'); h.textContent = t; h.style.cssText = 'margin-top:6px;font-size:9px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)'; el.appendChild(h); };
+  head('Citation data');
+  row('cite key', '@' + (ref.export_key || ''));
+  row('also exports as', String(ref.cite_key_aliases || '').split(/[,\s]+/).filter(Boolean).map(k => '@' + k).join(', '));
+  row('type', [ref.source_type, ref.genre].filter(Boolean).join(' · '));
+  row('year', ref.year);
+  row('journal / container', ref.journal);
+  row('volume · issue', [ref.volume, ref.issue ? '(' + ref.issue + ')' : ''].filter(Boolean).join(' '));
+  row('pages', ref.pages);
+  row('publisher', ref.publisher);
+  const link = _refLink(ref);
+  row(/doi\.org/.test(link) ? 'DOI' : (/hdl\.handle\.net/.test(link) ? 'Handle' : 'URL'), ref.url_doi, link || null);
+  if (String(ref.doi_none) === 'true') row('DOI', 'none exists' + (ref.doi_checked ? ' — checked ' + ref.doi_checked : ''));
+  row('ISBN', ref.isbn, ref.isbn ? 'https://openlibrary.org/isbn/' + encodeURIComponent(ref.isbn) : null);
+  row('accessed', ref.accessed);
+  if (String(ref.secondary_citation) === 'true') row('secondary', 'not read directly' + (ref.cited_via ? ' — cited via @' + ref.cited_via : ' — no Cited via set'));
+  head('Keywords and status');
+  row('keywords', ref.keywords);
+  row('keywords from', ref.keywords_source);
+  row('status', [ref.verification_status, ref.reading_status].filter(Boolean).join(' · '));
+  row('holding', [ref.physical_holding, ref.holding_location].filter(x => x && x !== 'none').join(' · '));
+  if (ref.pdf_file) row('PDF', ref.pdf_file, '/api/attachments/' + encodeURIComponent(ref.pdf_file));
+  const ids = [ref.s2_id, ref.openalex_id, ref.author_orcids].some(x => String(x || '').trim());
+  if (ids) head('Identifiers');
+  row('Semantic Scholar', ref.s2_id ? 'Corpus ID ' + ref.s2_id : '', ref.s2_id ? 'https://api.semanticscholar.org/CorpusID:' + encodeURIComponent(ref.s2_id) : null);
+  row('OpenAlex', ref.openalex_id, ref.openalex_id ? 'https://openalex.org/' + encodeURIComponent(ref.openalex_id) : null);
+  String(ref.author_orcids || '').split(';').map(x => x.trim()).filter(Boolean).forEach(o => {
+    const [nm, id] = o.split('=');
+    if (id && /^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$/.test(id.trim())) row('ORCID ' + nm.trim(), id.trim(), 'https://orcid.org/' + id.trim());
+  });
+  // Attach PDF (v1.8.27): stored with the ref in canonical/attachments
+  const pr = document.createElement('div'); pr.style.marginTop = '8px';
+  const pb = document.createElement('button'); pb.className = 'btn-secondary'; pb.style.fontSize = '10px';
+  pb.textContent = ref.pdf_file ? '📄 Replace PDF' : '📄 Attach PDF';
+  pb.title = 'Keep a PDF of this source with the reference (backed up, never in git)';
+  pb.onclick = () => attachRefPdf(ref._filename, pb);
+  pr.appendChild(pb); el.appendChild(pr);
+}
+
+function attachRefPdf(filename, btn) {
+  const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.pdf,application/pdf';
+  inp.onchange = async () => {
+    const f = inp.files && inp.files[0]; if (!f) return;
+    btn.disabled = true; btn.textContent = 'Uploading…';
+    const fd = new FormData(); fd.append('file', f);
+    let r;
+    try { r = await (await fetch('/api/references/' + encodeURIComponent(filename) + '/pdf', { method: 'POST', body: fd })).json(); }
+    catch (e) { r = { error: e.message }; }
+    if (r.error) { alert('Not attached: ' + r.error); btn.disabled = false; btn.textContent = '📄 Attach PDF'; return; }
+    btn.textContent = '✓ Attached';
+    await loadReferences();
+    const ref = (allRefs || []).find(x => x._filename === filename);
+    if (ref && document.getElementById('ref-view-panel')?.style.display !== 'none') openRefView(ref);
+  };
+  inp.click();
+}
+
+// ── v1.8.27: synthesis time estimate (#26) ───────────────────────────────────
+// Informational, not a gate. Median of past runs for model × mode × size,
+// shown ×1.2; needs 3 runs at that size first.
+function _fmtDur(sec) {
+  sec = Math.round(sec);
+  return sec < 60 ? sec + 's' : Math.floor(sec / 60) + 'm ' + String(sec % 60).padStart(2, '0') + 's';
+}
+async function refreshIntelEstimate() {
+  const el = document.getElementById('intel-estimate'); if (!el) return;
+  const q = new URLSearchParams({
+    model: document.getElementById('intel-model-select')?.value || '',
+    mode: typeof _intelMode !== 'undefined' ? _intelMode : 'library',
+    project: (document.getElementById('intelligence-project-filter')?.value || '').trim(),
+    writing: (document.getElementById('intelligence-writing-filter')?.value || '').trim() });
+  try {
+    const d = await (await fetch('/api/synthesis/estimate?' + q)).json();
+    window._intelEstimate = d.estimate_s || null;
+    el.textContent = d.estimate_s ? 'about ' + _fmtDur(d.estimate_s) + ' (' + d.runs + ' past runs, ' + d.bucket + ')'
+                                  : (d.note || '');
+  } catch (e) { el.textContent = ''; }
+}
+setTimeout(() => {
+  ['intel-model-select', 'intelligence-project-filter', 'intelligence-writing-filter'].forEach(id => {
+    const x = document.getElementById(id); if (x) x.addEventListener('change', refreshIntelEstimate);
+  });
+  refreshIntelEstimate();
+}, 3000);
+
+// ── v1.8.27: "What I did next" (#43) ─────────────────────────────────────────
+// The researcher's own account of what followed a session: dated lines,
+// appended, never edited by the app.
+function renderWhatNext(filename, content, body) {
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'margin-top:12px;border-top:1px solid var(--border);padding-top:8px';
+  const h = document.createElement('div');
+  h.textContent = 'What I did next';
+  h.style.cssText = 'color:var(--accent);margin:0 0 4px;text-transform:uppercase;font-size:10px;letter-spacing:.06em';
+  wrap.appendChild(h);
+  const m = String(content || '').match(/\n## What I did next\n([\s\S]*?)(?:\n## |$)/);
+  const list = document.createElement('div');
+  (m ? m[1].split('\n').filter(l => l.trim()) : []).forEach(l => {
+    const d = document.createElement('div'); d.textContent = l.replace(/^- /, ''); d.style.cssText = 'color:var(--text);line-height:1.6'; list.appendChild(d);
+  });
+  if (!list.children.length) { const d = document.createElement('div'); d.textContent = 'Nothing recorded yet. What did this session lead to: a reading, a change to a draft, a conversation, nothing?'; d.style.color = 'var(--muted)'; list.appendChild(d); }
+  wrap.appendChild(list);
+  const ta = document.createElement('textarea');
+  ta.rows = 2; ta.placeholder = 'e.g. read Battiste ch. 3; rewrote the method paragraph; dropped this line of thought';
+  ta.style.cssText = 'width:100%;margin-top:6px;font-size:11px;font-family:inherit;box-sizing:border-box';
+  const btn = document.createElement('button'); btn.className = 'btn-secondary'; btn.style.cssText = 'font-size:10px;margin-top:4px'; btn.textContent = 'Add';
+  btn.onclick = async () => {
+    const text = ta.value.trim(); if (!text) return;
+    btn.disabled = true;
+    let r;
+    try { r = await (await fetch('/api/sessions/' + encodeURIComponent(filename) + '/next', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ text }) })).json(); }
+    catch (e) { r = { error: e.message }; }
+    btn.disabled = false;
+    if (r.error) { alert('Not saved: ' + r.error); return; }
+    if (list.children.length === 1 && list.children[0].style.color) list.innerHTML = '';
+    const d = document.createElement('div'); d.textContent = r.line.replace(/^- /, ''); d.style.cssText = 'color:var(--text);line-height:1.6'; list.appendChild(d);
+    ta.value = '';
+  };
+  wrap.appendChild(ta); wrap.appendChild(btn);
+  body.appendChild(wrap);
 }
