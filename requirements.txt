@@ -1,9 +1,13 @@
+# Python 3.10 or later (google-genai requires it).
+# Solaris runs a Homebrew python@3.12 venv at .venv since Dec 10 2026;
+# the old Python 3.9 venv is kept as .venv-py39 for rollback.
 flask>=3.0.0
 python-dotenv>=1.0.0
 anthropic>=0.28.0
 openai>=1.30.0
-google-generativeai>=0.7.0
-bibtexparser>=1.4.0
+google-genai>=1.0.0
+# bibtexparser 2.x has a different API: stay on 1.x
+bibtexparser>=1.4,<2
 requests>=2.31.0
 pdfplumber>=0.11.0
 pdf2image

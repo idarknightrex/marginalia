@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.29.1210-1905
+Marginalia — app.py  v1.8.30.1210-2337
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,43 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.30 changes (even: security audit) — Gemini, grounding part 2, weights:
+  - Python 3.12 venv on Solaris (Dec 10; old 3.9 venv kept as .venv-py39).
+    Gemini via google-genai only (legacy google-generativeai removed: Google
+    ended support). One shared client, 60 s per attempt, retries on busy /
+    limit / timeout within ~170 s, plain reasons ("Google is busy").
+  - Cloud models run in the background, in parallel with local ones.
+    Synthesis does not wait for a cloud model that is still trying; a late
+    answer fills its card, is saved to the session as "(arrived after
+    synthesis)" (also when the page was closed), and Re-synthesise is lit.
+  - Library check: per term only the best field counts, terms weighted by
+    rarity in the library, named terms (6Rs, quoted phrases, acronyms) weigh
+    most; panel says when nothing in the library names them, and the models
+    are told not to attribute them to the supplied sources.
+  - Your Notes split by Raj's prefixes: "Claude:", "Gemini", "'net", "web"
+    = pasted (never sent, never matched as yours); "Library:" = catalogue
+    description (sent as such); anything else = his own words.
+  - Title-only refs start unticked; if ticked they go under RELATED TITLES
+    with "do not cite for specific claims".
+  - Attribution check (no model): citations of title-only refs, and
+    author-year citations not in the library (panel + "## Attribution check").
+  - Source weights anchor / support / context per project or default, set
+    only by the researcher (A/S/C chip, /api/references/<f>/weight; internal
+    frontmatter "weights:", never exported). Anchors ranked first in the
+    library check and labelled for the council. Activity chip + "seeing
+    action" sort + "anchor but quiet" / "context but busy" filters
+    (/api/activity; cited = @keys in Writing files now).
+  - Abstracts: DOI lookups store the publisher abstract as the Abstract
+    (was the AI annotation section) with abstract_source; CSV/RIS abstracts
+    likewise. Fix offers: copy a matching annotation to Abstract (ticked
+    when it matches CrossRef/OpenAlex), CrossRef / OpenAlex abstract
+    (inverted index rebuilt), Semantic Scholar TLDR unticked and labelled
+    model-generated. Enrich from DOI fills an empty Abstract.
+  - Bugs: "Not in library" panel and response highlights read the
+    /api/references list as {references: …} and were always empty;
+    Re-synthesise sent error text as answers; client marked Gemini timed
+    out at 60 s; RAG failures now say why.
 
 v1.8.29 changes (odd: dead route audit, no new orphans) — library grounding:
   - Library check under the prompt (no model; /api/library-check): prompt
@@ -269,11 +306,12 @@ import json
 import uuid
 import unicodedata
 import threading
+import time
 import webbrowser
 from pathlib import Path
 from datetime import datetime, timezone
 
-from flask import Flask, request, jsonify, render_template, send_from_directory, Response, stream_with_context
+from flask import Flask, request, jsonify, render_template, send_from_directory, Response, stream_with_context, g as _flask_g
 from dotenv import load_dotenv
 
 # ─── Paths ────────────────────────────────────────────────────────────────────
@@ -348,7 +386,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.29.1210-1905"
+APP_VERSION = "1.8.30.1210-2337"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -550,7 +588,9 @@ def write_canonical_reference(data: dict) -> Path:
                    ("isbn", _norm_isbn(data.get("isbn") or "")),
                    ("author_orcids", re.sub(r"[\r\n]+", " ", str(data.get("author_orcids") or ""))[:400]),
                    ("s2_id", re.sub(r"[^\w]", "", str(data.get("s2_id") or ""))[:40]),
-                   ("openalex_id", re.sub(r"[^\w]", "", str(data.get("openalex_id") or ""))[:40])):
+                   ("openalex_id", re.sub(r"[^\w]", "", str(data.get("openalex_id") or ""))[:40]),
+                   ("abstract_source", re.sub(r"[\r\n]+", " ", str(data.get("abstract_source") or "")).strip()[:60]
+                    if str(data.get("abstract") or "").strip() else "")):
         if _v:
             _extra_fm += f"{_k}: {_v}\n"
 
@@ -967,6 +1007,76 @@ def _fetch_openalex_keywords(doi: str) -> str:
         return ""
 
 
+def _set_section(body: str, heading: str, text: str) -> str:
+    """Replace (or add) the text of '## heading' in a ref body."""
+    marker = "## " + heading
+    if marker in body:
+        before, rest = body.split(marker, 1)
+        after = ("\n## " + rest.split("\n## ", 1)[1]) if "\n## " in rest else ""
+        return before + marker + "\n" + text.strip() + "\n" + after
+    return body.rstrip() + "\n\n" + marker + "\n" + text.strip() + "\n"
+
+
+def _fetch_openalex_abstract(doi: str) -> str:
+    """v1.8.30: OpenAlex abstract for a DOI, rebuilt from abstract_inverted_index
+    (word → positions). "" on any failure."""
+    import urllib.request as _ur, urllib.parse as _up
+    d = _norm_doi(doi)
+    if not d:
+        return ""
+    params = {"select": "abstract_inverted_index", "mailto": "research@marginalia.local"}
+    key = os.getenv("OPENALEX_API_KEY", "").strip()
+    if key:
+        params["api_key"] = key
+    url = f"https://api.openalex.org/works/doi:{_up.quote(d, safe='/')}?{_up.urlencode(params)}"
+    try:
+        req = _ur.Request(url, headers={"User-Agent": f"Marginalia/{APP_VERSION}"})
+        with _ur.urlopen(req, timeout=8) as r:
+            data = json.loads(r.read())
+        return _rebuild_inverted_index(data.get("abstract_inverted_index"))
+    except Exception:
+        return ""
+
+
+def _rebuild_inverted_index(inv) -> str:
+    if not isinstance(inv, dict) or not inv:
+        return ""
+    pos = {}
+    for word, places in inv.items():
+        for i in places if isinstance(places, list) else []:
+            if isinstance(i, int) and 0 <= i < 20000:
+                pos[i] = word
+    text = " ".join(pos[i] for i in sorted(pos))
+    return _decode_entities(strip_jats(text) if "<" in text else text).strip()
+
+
+def _fetch_s2_tldr(doi: str) -> str:
+    """v1.8.30: Semantic Scholar TLDR (a model-written one-line summary). "" on failure."""
+    import urllib.request as _ur, urllib.parse as _up
+    d = _norm_doi(doi)
+    if not d:
+        return ""
+    hdr = {"User-Agent": f"Marginalia/{APP_VERSION}"}
+    if os.getenv("S2_API_KEY", "").strip():
+        hdr["x-api-key"] = os.getenv("S2_API_KEY").strip()
+    url = f"https://api.semanticscholar.org/graph/v1/paper/DOI:{_up.quote(d, safe='/')}?fields=tldr"
+    try:
+        with _ur.urlopen(_ur.Request(url, headers=hdr), timeout=8) as r:
+            data = json.loads(r.read())
+        return str(((data.get("tldr") or {}).get("text")) or "").strip()
+    except Exception:
+        return ""
+
+
+def _text_similarity(a: str, b: str) -> float:
+    import difflib
+    na = re.sub(r"\W+", " ", (a or "").lower()).strip()[:1500]
+    nb = re.sub(r"\W+", " ", (b or "").lower()).strip()[:1500]
+    if not na or not nb:
+        return 0.0
+    return difflib.SequenceMatcher(None, na, nb).ratio()
+
+
 def _extract_section_text(body: str, heading: str) -> str:
     """Return the text of '## heading' in body (placeholder comments count as empty)."""
     marker = "## " + heading
@@ -1185,7 +1295,7 @@ def strip_jats(text: str) -> str:
     return text
 
 
-def write_canonical_session(prompt: str, responses: dict, synthesis: str = "", project: str = "", notes: str = "", writing: str = "", parent_session: str = "", why: str = "", library_keys: list = None, library_ran: bool = False, synth_flags: list = None) -> Path:
+def write_canonical_session(prompt: str, responses: dict, synthesis: str = "", project: str = "", notes: str = "", writing: str = "", parent_session: str = "", why: str = "", library_keys: list = None, library_ran: bool = False, synth_flags: list = None, attr_flags: list = None) -> Path:
     """
     Write a session as a plain markdown file.
 
@@ -1286,6 +1396,9 @@ def write_canonical_session(prompt: str, responses: dict, synthesis: str = "", p
     elif library_ran:
         why_block += "\n## Library context supplied\n- none: the library check found no matching source (the models were told)\n"
     check_block = ("\n## Synthesis check\n" + "\n".join(f"- ⚠ the synthesis mentions \"{f}\"; no model response contains it" for f in synth_flags) + "\n") if synth_flags else ""
+    if attr_flags:
+        check_block += "\n## Attribution check\n" + "\n".join(
+            f"- {a.get('model', '').capitalize()}: {a.get('cite', '')} — {a.get('note', '')}" for a in attr_flags) + "\n"
     canonical = f"""---
 id: {session_id}
 title: {title}
@@ -1315,6 +1428,37 @@ prompt_label: {prompt_label}
         print(f"SESSION WRITE FAILED: {e}", file=sys.stderr, flush=True)
         raise
     return filepath
+
+
+def _append_late_response(path, model: str, text: str):
+    """v1.8.30: a cloud answer that arrived after synthesis goes into the
+    saved session under Responses, marked "(arrived after synthesis)"."""
+    try:
+        path = Path(path)
+        if not path.exists() or not text:
+            return
+        doc = path.read_text(encoding="utf-8")
+        block = f"### {model.capitalize()} (arrived after synthesis)\n{text.strip()}\n\n"
+        marker = "\n## Synthesis\n"
+        if marker in doc:
+            i = doc.index(marker)
+            doc = doc[:i].rstrip("\n") + "\n\n" + block.rstrip("\n") + "\n" + doc[i:]
+        else:
+            doc = doc.rstrip("\n") + "\n\n" + block
+        m = re.search(r"^models: (\[.*?\])$", doc, re.MULTILINE)
+        if m:
+            try:
+                import ast as _ast
+                lst = list(_ast.literal_eval(m.group(1)))
+            except Exception:
+                lst = None
+            if lst is not None and model not in lst:
+                lst.append(model)
+                doc = doc[:m.start(1)] + repr(lst) + doc[m.end(1):]
+        path.write_text(doc, encoding="utf-8")
+    except Exception as e:
+        import sys
+        print(f"LATE RESPONSE APPEND FAILED: {e}", file=sys.stderr, flush=True)
 
 
 def read_all_references() -> list:
@@ -1575,7 +1719,8 @@ def parse_csv_import(text: str) -> list:
         "verification_status": ["verification_status", "status"],
         "physical_holding": ["physical_holding", "holding"],
         "holding_location": ["holding_location", "location"],
-        "annotation": ["annotation", "notes", "abstract"],
+        "annotation": ["annotation", "notes"],
+        "abstract": ["abstract"],   # v1.8.30: was read into the annotation
         "argument_connection": ["argument_connection", "argument"],
         "tags": ["tags", "keywords"],
         "themes": ["themes", "subject"],
@@ -1800,7 +1945,7 @@ def parse_ris_import(text: str) -> list:
         elif tag == "EP": current["pages"] = current.get("_sp", "") + "–" + val if current.get("_sp") else val
         elif tag == "PB": current["publisher"] = val
         elif tag == "SN" and _norm_isbn(val): current.setdefault("isbn", _norm_isbn(val))   # SN is ISSN for journals; only ISBNs pass
-        elif tag == "AB": current["annotation"] = val
+        elif tag == "AB": current["abstract"] = val   # v1.8.30: was the annotation
         elif tag == "KW": current["keywords"] = (current.get("keywords","") + ", " + val).strip(", ")
         elif tag == "N1": current["argument_connection"] = val
         elif tag == "Y2": current["accessed"] = val
@@ -1874,7 +2019,10 @@ def _lookup_doi_csl(doi: str) -> dict:
         "isbn": next((i for i in (_norm_isbn(x) for x in isbns) if i), ""),
         "keywords": kw,
         "keywords_source": "doi.org" if kw else "",
-        "annotation": _decode_entities(strip_jats(abstract)) if abstract else "",
+        # v1.8.30: a publisher abstract is an abstract (it used to be stored
+        # in the AI annotation section, where grounding never looks).
+        "abstract": _decode_entities(strip_jats(abstract)) if abstract else "",
+        "abstract_source": "doi.org" if abstract else "",
         "_source": "doi.org (" + (str(m.get("source") or "").strip() or "registration agency") + ")",
     }
 
@@ -1932,7 +2080,9 @@ def _lookup_crossref(doi: str) -> dict:
             "keywords_source": "crossref" if msg.get("subject") else "",
             # v1.8.24: CrossRef abstracts arrive as JATS XML with entities;
             # stored as plain text so cards never show <jats:p>.
-            "annotation": _decode_entities(strip_jats(abstract_raw)) if abstract_raw else abstract_raw,
+            # v1.8.30: stored as the Abstract (was: AI annotation section).
+            "abstract": _decode_entities(strip_jats(abstract_raw)) if abstract_raw else "",
+            "abstract_source": "CrossRef" if abstract_raw else "",
         }
     except Exception as e:
         return {"_error": str(e), "url_doi": doi}
@@ -2805,6 +2955,91 @@ def key_status():
     })
 
 
+# ─── Gemini (v1.8.30) ──────────────────────────────────────────────────────────
+# Dec 10 diagnosis on Solaris: the free-tier key gets HTTP 503 "high demand"
+# within ~3 s, or no answer for 60-170 s. Not a network or library fault.
+# So: one shared client (google-genai 3.x closes a client nobody holds), a
+# per-attempt limit, a few spaced retries inside an overall budget, and a
+# plain-language reason when Google never answers.
+GEMINI_MODEL          = "gemini-3.8-flash"  # verified: 2026-12
+GEMINI_ATTEMPT_SECS   = 60
+GEMINI_BUDGET_SECS    = 170
+GEMINI_RETRY_WAITS    = (6, 15, 30)
+_gemini_client        = None
+_gemini_client_lock   = threading.Lock()
+
+
+def _gemini_get_client():
+    global _gemini_client
+    with _gemini_client_lock:
+        if _gemini_client is None:
+            from google import genai as _gg
+            _gemini_client = _gg.Client(api_key=KEYS["gemini"])
+        return _gemini_client
+
+
+def _gemini_classify(err) -> tuple:
+    """(kind, retry?, plain message) for a Gemini exception."""
+    s = f"{type(err).__name__}: {err}"
+    low = s.lower()
+    code = getattr(err, "code", None) or getattr(err, "status_code", None)
+    try:
+        code = int(code) if code is not None else None
+    except (TypeError, ValueError):
+        code = None
+    if code == 503 or "503" in s or "unavailable" in low or "high demand" in low or "overloaded" in low:
+        return ("busy", True, "Google is busy (high demand on Gemini).")
+    if code == 429 or "429" in s or "resource_exhausted" in low or "quota" in low:
+        return ("limit", True, "Google's free-tier limit was reached for now.")
+    if "timeout" in low or "timed out" in low or "deadline" in low or "504" in s:
+        return ("timeout", True, "Google sent no answer within the time limit.")
+    if code in (401, 403) or "api key" in low or "permission" in low or "unauthenticated" in low:
+        return ("key", False, "Google rejected the API key: check GOOGLE_API_KEY in setup.env.")
+    if code == 404 or "not found" in low:
+        return ("model", False, f"Google does not recognise the model name {GEMINI_MODEL}.")
+    if code and 500 <= code < 600:
+        return ("busy", True, f"Google had a server error ({code}).")
+    return ("other", False, "Gemini error: " + s[:160])
+
+
+def _gemini_generate(prompt: str, budget: float = None, sleep=time.sleep) -> tuple:
+    """Return (text, None) or (None, plain message). Never raises."""
+    budget = GEMINI_BUDGET_SECS if budget is None else budget
+    t0 = time.time()
+    try:
+        from google.genai import types as _gt
+        client = _gemini_get_client()
+    except Exception as e:
+        return (None, "Gemini is not available on this server (google-genai): " + str(e)[:120])
+    tries, last_msg, kinds = 0, "", []
+    waits = list(GEMINI_RETRY_WAITS)
+    while True:
+        tries += 1
+        left = budget - (time.time() - t0)
+        per = max(5, min(GEMINI_ATTEMPT_SECS, int(left)))
+        try:
+            r = client.models.generate_content(
+                model=GEMINI_MODEL, contents=prompt,
+                config=_gt.GenerateContentConfig(http_options=_gt.HttpOptions(timeout=per * 1000)),
+            )
+            text = (getattr(r, "text", None) or "").strip()
+            if text:
+                return (text, None)
+            kind, retry, last_msg = ("empty", True, "Google returned an empty answer.")
+        except Exception as e:
+            kind, retry, last_msg = _gemini_classify(e)
+        kinds.append(kind)
+        if not retry or not waits:
+            break
+        wait = waits.pop(0)
+        if (time.time() - t0) + wait + 5 > budget:
+            break
+        sleep(wait)
+    elapsed = int(time.time() - t0)
+    tail = f" Tried {tries} time{'s' if tries != 1 else ''} over {elapsed} s." if tries > 1 else ""
+    return (None, last_msg + tail)
+
+
 def call_model(model, prompt, num_predict=-1):
     # Researcher context block — loaded from settings, set once by the researcher.
     # Tells the council who they're talking to and what kind of response is useful.
@@ -2842,35 +3077,11 @@ def call_model(model, prompt, num_predict=-1):
     local_cfg = settings.get("models", {}).get("local", {})
     try:
         if model == "gemini" and KEYS.get("gemini"):
-            try:
-                from google import genai as google_genai
-                client = google_genai.Client(api_key=KEYS["gemini"])
-                from google.genai import types as genai_types
-                response = client.models.generate_content(
-                    model="gemini-3.8-flash",  # verified: 2026-10
-                    contents=prompt,
-                    config=genai_types.GenerateContentConfig(
-                        http_options=genai_types.HttpOptions(timeout=60000)
-                    ),
-                )
-                return (model, response.text, None, 0, 0)
-            except ImportError:
-                # Fallback to legacy library
-                import google.generativeai as genai
-                genai.configure(api_key=KEYS["gemini"])
-                try:
-                    r = genai.GenerativeModel("gemini-3.8-flash").generate_content(prompt, request_options={"timeout": 60})  # verified: 2026-10
-                    return (model, r.text, None, 0, 0)
-                except Exception as e:
-                    err_str = str(e)
-                    if "504" in err_str or "timeout" in err_str.lower() or "DeadlineExceeded" in err_str:
-                        return (model, None, "Gemini timed out (504) — try again or use local models only", 0, 0)
-                    return (model, None, f"Gemini error: {err_str[:120]}", 0, 0)
-            except Exception as e:
-                err_str = str(e)
-                if "504" in err_str or "timeout" in err_str.lower() or "DeadlineExceeded" in err_str:
-                    return (model, None, "Gemini timed out (504) — try again or use local models only", 0, 0)
-                return (model, None, f"Gemini error: {err_str[:120]}", 0, 0)
+            # v1.8.30: google-genai only (the legacy google-generativeai path
+            # is gone; Google ended its support). Retries on busy/limit/timeout
+            # inside a time budget; the caller runs this in the background.
+            text, err = _gemini_generate(prompt)
+            return (model, text, err, 0, 0)
         elif model == "anthropic" and KEYS.get("anthropic"):
             import anthropic as _anth
             client = _anth.Anthropic(api_key=KEYS["anthropic"])
@@ -3000,15 +3211,21 @@ def rag_query():
             unload_after=True, num_predict=30
         ).strip().strip('"').strip("'")
     except Exception as e:
-        return jsonify({"error": f"SLM query build failed: {e}"}), 500
+        # v1.8.30: say why, in words (the page used to show only "failed")
+        es = str(e)
+        if "not found" in es.lower() or "404" in es:
+            return jsonify({"error": f"the search helper model {slm_model} is not installed on Solaris (ollama pull {slm_model})"}), 500
+        if "connection" in es.lower() or "refused" in es.lower():
+            return jsonify({"error": "Ollama is not answering on Solaris"}), 500
+        return jsonify({"error": "the search helper model failed: " + es[:120]}), 500
 
     if not slm_query:
-        return jsonify({"error": "SLM returned empty query"}), 500
+        return jsonify({"error": f"the search helper model {slm_model} returned no search words"}), 500
 
     # Step 2: Fetch DDG snippets
     snippets = _ddg_snippets(slm_query, max_results=5)
     if not snippets:
-        return jsonify({"error": "no snippets retrieved"}), 502
+        return jsonify({"error": f"the web search found nothing for: {slm_query[:80]}"}), 502
 
     # Step 3: Package context block
     snippets_text = "\n".join(f"- {s}" for s in snippets)
@@ -3099,7 +3316,7 @@ def handle_prompt():
     # cloud); when the check ran and nothing matched, the models are told so.
     lib_files = [f for f in (data.get("library_refs") or []) if isinstance(f, str) and _pen_path(f)]
     lib_ran = bool(data.get("library_check"))
-    lib_text, lib_keys = _grounding_block(lib_files, lib_ran)
+    lib_text, lib_keys, lib_meta = _grounding_block(lib_files, lib_ran, full_prompt, project_tag or writing_tag)
     if lib_text:
         prompt_local = lib_text + "\n\n" + prompt_local
         prompt_cloud = lib_text + "\n\n" + prompt_cloud
@@ -3116,37 +3333,86 @@ def handle_prompt():
     def generate():
         import concurrent.futures
         results, errors = {}, {}
+        # v1.8.30: cloud models run in the background from the start, in
+        # parallel with the local models. Synthesis does not wait for a cloud
+        # model that is still trying (Gemini on the free tier). An answer that
+        # arrives after synthesis is shown on its card, marked late, and added
+        # to the saved session as "(arrived after synthesis)" — also when the
+        # browser has gone, because the worker's own callback writes it.
+        lock  = threading.Lock()
+        state = {"closed": False, "handled": set(), "session_path": None}
+        cloud_futs, emitted = {}, set()
+
+        payloads = {}
+
+        def _cloud_payload(m, fut):
+            if m in payloads:
+                return payloads[m]
+            payloads[m] = _cloud_payload_once(m, fut)
+            return payloads[m]
+
+        def _cloud_payload_once(m, fut):
+            try:
+                _m, result, error, in_tok, out_tok = fut.result()
+            except Exception as e:
+                return None, str(e)
+            if in_tok:
+                with _tokens_lock:
+                    anthropic_tokens["input"]  += in_tok
+                    anthropic_tokens["output"] += out_tok
+            if result:
+                return result, None
+            err_msg = error or "No response"
+            if m != "gemini" and ("429" in str(err_msg) or "quota" in str(err_msg).lower() or "rate" in str(err_msg).lower()):
+                err_msg = "Rate limited — free tier quota exceeded. Add a paid key or retry later."
+            return None, err_msg
+
+        def _err_event(m, msg, late=False):
+            soft = str(msg).startswith("Google ")
+            return json.dumps({"event": "late_error" if late else "error", "model": m,
+                               "error": msg, "soft": soft}) + "\n"
+
+        def drain():
+            out = []
+            for m, fut in cloud_futs.items():
+                if m in emitted or not fut.done():
+                    continue
+                emitted.add(m)
+                text, err = _cloud_payload(m, fut)
+                if text:
+                    results[m] = text
+                    out.append(json.dumps({"event": "result", "model": m, "text": text}) + "\n")
+                else:
+                    errors[m] = err
+                    out.append(_err_event(m, err))
+            return out
+
+        def _late_done(m, fut):
+            # Runs in the worker thread when a cloud call finishes. Only acts
+            # once the session has been finalised and the generator has not
+            # already taken care of this model.
+            with lock:
+                if not state["closed"] or m in state["handled"]:
+                    return
+                state["handled"].add(m)
+                text, _err = _cloud_payload(m, fut)
+                if text and state["session_path"]:
+                    _append_late_response(state["session_path"], m, text)
 
         if cloud_ordered:
+            bg = concurrent.futures.ThreadPoolExecutor(max_workers=len(cloud_ordered))
             for m in cloud_ordered:
                 yield json.dumps({"event": "start", "model": m}) + "\n"
-            with concurrent.futures.ThreadPoolExecutor() as ex:
-                futures = {ex.submit(call_model, m, prompt_cloud, num_predict): m for m in cloud_ordered}
-                for future in concurrent.futures.as_completed(futures):
-                    try:
-                        model, result, error, in_tok, out_tok = future.result()
-                    except Exception as e:
-                        model = futures[future]
-                        yield json.dumps({"event": "error", "model": model, "error": str(e)}) + "\n"
-                        continue
-                    if in_tok:
-                        with _tokens_lock:
-                            anthropic_tokens["input"]  += in_tok
-                            anthropic_tokens["output"] += out_tok
-                    if result:
-                        results[model] = result
-                        yield json.dumps({"event": "result", "model": model, "text": result}) + "\n"
-                    else:
-                        # Surface rate limit errors clearly
-                        err_msg = error or "No response"
-                        if "429" in str(err_msg) or "quota" in str(err_msg).lower() or "rate" in str(err_msg).lower():
-                            err_msg = "Rate limited — free tier quota exceeded. Add a paid key or retry later."
-                        errors[model] = err_msg
-                        yield json.dumps({"event": "error", "model": model, "error": err_msg}) + "\n"
+                fut = bg.submit(call_model, m, prompt_cloud, num_predict)
+                cloud_futs[m] = fut
+                fut.add_done_callback(lambda f, m=m: _late_done(m, f))
+            bg.shutdown(wait=False)
 
         for model in local_ordered:
+            for e in drain():
+                yield e
             yield json.dumps({"event": "start", "model": model}) + "\n"
-            import time; time.sleep(0.05)
+            time.sleep(0.05)
             yield json.dumps({"event": "heartbeat"}) + "\n"
             _, result, error, _, _ = call_model(model, prompt_local, num_predict)
             if result:
@@ -3155,9 +3421,25 @@ def handle_prompt():
             else:
                 errors[model] = error or "No response"
                 yield json.dumps({"event": "error", "model": model, "error": errors[model]}) + "\n"
+        for e in drain():
+            yield e
+
+        # Fewer than two answers: synthesis needs the cloud ones, so wait.
+        while len(results) < 2 and any(m not in emitted for m in cloud_futs):
+            concurrent.futures.wait([f for m, f in cloud_futs.items() if m not in emitted],
+                                    timeout=10, return_when=concurrent.futures.FIRST_COMPLETED)
+            yield json.dumps({"event": "heartbeat"}) + "\n"
+            for e in drain():
+                yield e
+
+        pending = [m for m in cloud_futs if m not in emitted]
+        for m in pending:
+            yield json.dumps({"event": "background", "model": m,
+                              "message": "Still trying in the background — the synthesis went ahead without it."}) + "\n"
 
         synthesis = ""
         synth_flags = []
+        attr_flags = []
         if len(results) > 1:
             yield json.dumps({"event": "synthesis_start"}) + "\n"
             synthesis = run_synthesis(prompt, results, synthesis_model=synthesis_model, synth_mode=synth_mode)
@@ -3165,34 +3447,51 @@ def handle_prompt():
             # v1.8.29: terms the synthesis attributes to models that none of them said
             synth_flags = _synthesis_claim_check(synthesis, results, full_prompt)
             yield json.dumps({"event": "synthesis_check", "flags": synth_flags}) + "\n"
+        # v1.8.30: citations in the responses that the library cannot back
+        attr_flags = _attribution_check(results, lib_meta)
+        if attr_flags:
+            yield json.dumps({"event": "attribution_check", "flags": attr_flags}) + "\n"
 
         session_filename = None
-        if results or early_session_path:
-            try:
-                if early_session_path and early_session_path.exists():
-                    # Update the early session file with full responses and synthesis
-                    updated_path = write_canonical_session(
-                        full_prompt, results, synthesis,
-                        project=project_tag, writing=writing_tag, parent_session=parent_session, why=why,
-                        library_keys=lib_keys, library_ran=lib_ran, synth_flags=synth_flags
-                    )
-                    # Remove the early stub and use the full version
-                    if updated_path and updated_path != early_session_path:
-                        early_session_path.unlink(missing_ok=True)
-                    session_filename = (updated_path or early_session_path).name
-                elif results:
-                    saved_path = write_canonical_session(
-                        full_prompt, results, synthesis,
-                        project=project_tag, writing=writing_tag, parent_session=parent_session, why=why,
-                        library_keys=lib_keys, library_ran=lib_ran, synth_flags=synth_flags
-                    )
-                    session_filename = saved_path.name if saved_path else None
-                else:
+        with lock:
+            if results or early_session_path:
+                try:
+                    if early_session_path and early_session_path.exists():
+                        updated_path = write_canonical_session(
+                            full_prompt, results, synthesis,
+                            project=project_tag, writing=writing_tag, parent_session=parent_session, why=why,
+                            library_keys=lib_keys, library_ran=lib_ran, synth_flags=synth_flags,
+                            attr_flags=attr_flags
+                        )
+                        if updated_path and updated_path != early_session_path:
+                            early_session_path.unlink(missing_ok=True)
+                        session_filename = (updated_path or early_session_path).name
+                        state["session_path"] = updated_path or early_session_path
+                    elif results:
+                        saved_path = write_canonical_session(
+                            full_prompt, results, synthesis,
+                            project=project_tag, writing=writing_tag, parent_session=parent_session, why=why,
+                            library_keys=lib_keys, library_ran=lib_ran, synth_flags=synth_flags,
+                            attr_flags=attr_flags
+                        )
+                        session_filename = saved_path.name if saved_path else None
+                        state["session_path"] = saved_path
+                    else:
+                        session_filename = early_session_path.name if early_session_path else None
+                        state["session_path"] = early_session_path
+                except Exception as e:
+                    import sys
+                    print(f"FINAL SESSION UPDATE FAILED: {e}", file=sys.stderr, flush=True)
                     session_filename = early_session_path.name if early_session_path else None
-            except Exception as e:
-                import sys
-                print(f"FINAL SESSION UPDATE FAILED: {e}", file=sys.stderr, flush=True)
-                session_filename = early_session_path.name if early_session_path else None
+                    state["session_path"] = early_session_path
+            state["closed"] = True
+            # Cloud answers that finished during synthesis: record them now.
+            for m in pending:
+                if cloud_futs[m].done() and m not in state["handled"]:
+                    state["handled"].add(m)
+                    text, _err = _cloud_payload(m, cloud_futs[m])
+                    if text and state["session_path"]:
+                        _append_late_response(state["session_path"], m, text)
 
         cost = estimate_anthropic_cost(anthropic_tokens["input"], anthropic_tokens["output"])
         yield json.dumps({
@@ -3200,7 +3499,32 @@ def handle_prompt():
             "session_saved":      bool(results),
             "session_filename":   session_filename,
             "anthropic_cost_usd": round(cost, 4),
+            "pending":            pending,
         }) + "\n"
+
+        # Keep the stream open for late cloud answers (the card updates if
+        # the page is still open; the session file is updated either way).
+        waiting = [m for m in pending]
+        while waiting:
+            concurrent.futures.wait([cloud_futs[m] for m in waiting], timeout=10,
+                                    return_when=concurrent.futures.FIRST_COMPLETED)
+            yield json.dumps({"event": "heartbeat"}) + "\n"
+            for m in list(waiting):
+                if not cloud_futs[m].done():
+                    continue
+                waiting.remove(m)
+                text, err = _cloud_payload(m, cloud_futs[m])
+                with lock:   # save before telling the page (the callback may not have run yet)
+                    if m not in state["handled"]:
+                        state["handled"].add(m)
+                        if text and state["session_path"]:
+                            _append_late_response(state["session_path"], m, text)
+                if text:
+                    yield json.dumps({"event": "late_result", "model": m, "text": text}) + "\n"
+                else:
+                    yield _err_event(m, err, late=True)
+        yield json.dumps({"event": "closed"}) + "\n"
+
 
     return Response(
         stream_with_context(generate()),
@@ -3302,7 +3626,8 @@ def update_reference(ref_filename):
                "journal","volume","issue","pages","publisher",
                "physical_holding","holding_location","verification_status","reading_status","needs_review","keywords",
                "genre","secondary_citation","cited_via","accessed","doi_none","isbn","key_year_ok",
-               "cite_key_aliases","s2_id","openalex_id","author_orcids","pdf_file","pdf_sha256"]
+               "cite_key_aliases","s2_id","openalex_id","author_orcids","pdf_file","pdf_sha256",
+               "weights","abstract_source"]
     for field in tracked:
         if field in data:
             val = str(data[field]).strip() if data[field] is not None else ""
@@ -3347,9 +3672,20 @@ def update_reference(ref_filename):
             if field == "cite_key_aliases":
                 # v1.8.26 security: aliases make extra keys export, so only the
                 # merge route may set them (never the edit panel or the API).
-                if str(data.get("_source") or "") != "merge":
+                # v1.8.30 audit: checked on a server-side marker the merge
+                # route sets; the "_source" a client sends no longer counts.
+                if getattr(_flask_g, "internal_source", "") != "merge":
                     continue
                 val = ", ".join(_aliases({"cite_key_aliases": val}))
+            if field == "abstract_source":
+                val = re.sub(r"[^\w .()\-/:]", "", val)[:60]
+            if field == "weights":
+                # v1.8.30: source weight is the researcher's judgment only —
+                # set by the A/S/C chip (its own route), never by the edit
+                # panel, a fixer or a model. Internal; never exported.
+                if getattr(_flask_g, "internal_source", "") != "weight":
+                    continue
+                val = _weights_str(_parse_weights(val))
             if field == "pdf_file" and val and not _attachment_path(val):
                 continue   # v1.8.27: only a stored attachment can be linked
             if field == "pdf_sha256":
@@ -3382,6 +3718,15 @@ def update_reference(ref_filename):
         else:
             meta.pop("keywords_source", None)
 
+    # v1.8.30: an abstract typed or changed in the edit panel is the
+    # researcher's text now; one cleared keeps no stale source label.
+    if "abstract" in data and "abstract_source" not in data:
+        _new_ab = str(data.get("abstract") or "").strip()
+        if _new_ab and _new_ab != old_sections["abstract"].strip():
+            if (old_meta.get("abstract_source") or "") != "edited by you":
+                history_entries.append(f"abstract_source: {_fm_value(old_meta.get('abstract_source',''))} → \"edited by you\"")
+            meta["abstract_source"] = "edited by you"
+
     # Remove legacy fields from frontmatter on save
     meta.pop("tags", None)
     meta.pop("themes", None)
@@ -3398,7 +3743,7 @@ def update_reference(ref_filename):
 
     # v1.8.24: changes accepted from the Fix panel name their source.
     _fix_src = re.sub(r"[\r\n\]\[]+", " ", str(data.get("_source") or "")).strip()[:60]
-    if _fix_src and history_entries:
+    if _fix_src and _fix_src != "weight" and history_entries:
         history_entries = [e + f" (Fix: {_fix_src})" for e in history_entries]
     body = _append_edit_history(body, history_entries)
 
@@ -5371,6 +5716,23 @@ def enrich_doi_refetch(ref_filename):
                     meta_keys.append(_k)
             updated_fields.append("keywords")
 
+    # v1.8.30: abstract, blank only (never replaced, even with Override:
+    # an abstract may have been typed or chosen). CrossRef / doi.org first,
+    # then OpenAlex. Goes in Abstract, where the library check can use it.
+    new_body = parts[2]
+    if not _extract_section_text(new_body, "Abstract"):
+        _ab, _absrc = (result.get("abstract") or "").strip(), (result.get("abstract_source") or result.get("_source") or "CrossRef")
+        if not _ab:
+            _ab = _fetch_openalex_abstract(doi)
+            _absrc = "OpenAlex" if _ab else ""
+        if _ab:
+            new_body = _set_section(new_body, "Abstract", _ab)
+            meta["abstract_source"] = _absrc
+            if "abstract_source" not in meta_keys:
+                meta_keys.append("abstract_source")
+            history_entries.append(f"abstract (was empty; from {_absrc} re-fetch)")
+            updated_fields.append("abstract")
+
     # Fix url_doi if it was blank or mangled
     if result.get("url_doi") and (force or not meta.get("url_doi", "").strip()):
         if result["url_doi"] != meta.get("url_doi", "").strip():
@@ -5386,7 +5748,7 @@ def enrich_doi_refetch(ref_filename):
         meta_keys.append("updated_at")
 
     new_meta_block = "\n".join(f"{k}: {meta[k]}" for k in meta_keys if k in meta)
-    new_text = f"---\n{new_meta_block}\n---{_append_edit_history(parts[2], history_entries)}"
+    new_text = f"---\n{new_meta_block}\n---{_append_edit_history(new_body, history_entries)}"
     filepath.write_text(new_text, encoding="utf-8")
 
     return jsonify({
@@ -6172,11 +6534,18 @@ def _given_first_to_surname(tok: str) -> str:
 def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
     """Proposals for one ref. Reads the ref; never writes anything."""
     props = []
-    def add(field, kind, proposed="", source="rule", ticked=False, note="", candidates=None, keywords_source="", group=""):
+    def add(field, kind, proposed="", source="rule", ticked=False, note="", candidates=None, keywords_source="", group="",
+            abstract_source=""):
         props.append({"id": f"{field}:{len(props)}", "field": field, "kind": kind, "group": group,
                       "current": str(ref.get(field, "") or "") if field and not field.startswith("_") else "",
                       "proposed": proposed, "source": source, "ticked": bool(ticked), "note": note,
-                      "candidates": candidates or [], "keywords_source": keywords_source})
+                      "candidates": candidates or [], "keywords_source": keywords_source,
+                      "abstract_source": abstract_source})
+    _doi_cache = {}
+    def _doi(d):
+        if d not in _doi_cache:
+            _doi_cache[d] = lookup_doi(d)
+        return _doi_cache[d]
 
     issues = ref.get("audit_issues") or []
     if isinstance(issues, str):
@@ -6251,7 +6620,7 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
 
     # ── DOI / citation fields ──────────────────────────────────────────────
     if has("citation fields blank") and doi and network:
-        res = lookup_doi(doi)
+        res = _doi(doi)
         if res.get("_error"):
             add("url_doi", "info", note=f"DOI lookup failed: {res['_error']}")
         else:
@@ -6383,6 +6752,50 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
         add("isbn", "info", note=r)
     if book and not isbn and not blank_kw:
         add("isbn", "action", "find_isbn", note="No ISBN yet: find the edition you read (used for duplicate checks and book subjects).")
+
+    # ── Abstract (v1.8.30) ───────────────────────────────────────────────────
+    # The library check grounds the council on abstracts and your own notes.
+    # Older DOI imports stored the publisher's abstract in the AI annotation
+    # section, where grounding never looks. Source text is ticked when it
+    # matches the publisher; anything that might be model text is not.
+    abstract = (ref.get("abstract") or "").strip()
+    ann = (ref.get("annotation") or "").strip()
+    if not abstract:
+        fetched, fsrc = "", ""
+        if doi and network:
+            res = _doi(doi)
+            if not res.get("_error") and (res.get("abstract") or "").strip():
+                fetched = res["abstract"].strip()
+                fsrc = res.get("abstract_source") or res.get("_source") or "CrossRef"
+            if not fetched:
+                fetched = _fetch_openalex_abstract(doi)
+                fsrc = "OpenAlex" if fetched else ""
+        if ann and not _ai_like(ann):
+            if fetched and _text_similarity(ann, fetched) >= 0.8:
+                add("abstract", "set", ann, f"rule: {fsrc} abstract stored as AI annotation", True,
+                    f"This text matches the abstract at {fsrc}. An older import stored it in the AI annotation "
+                    "section, where the library check never looks. Copying it to Abstract lets the council use it "
+                    "(the annotation stays as it is).", abstract_source=fsrc)
+            elif fetched:
+                add("abstract", "set", fetched, fsrc, True,
+                    f"Abstract from {fsrc}. (The AI annotation on this ref does not match it, so it is left alone.)",
+                    abstract_source=fsrc)
+            else:
+                add("abstract", "set", ann, "rule: annotation might be the publisher abstract", False,
+                    "Check first: is this the publisher's abstract, or a model's annotation? Tick only if it is the "
+                    "abstract; it will be labelled as copied from the annotation.", abstract_source="copied from annotation")
+        elif fetched:
+            add("abstract", "set", fetched, fsrc, True, f"Abstract from {fsrc}.", abstract_source=fsrc)
+        if not fetched and doi and network:
+            tldr = _fetch_s2_tldr(doi)
+            if tldr:
+                add("abstract", "set", tldr, "Semantic Scholar TLDR (model-generated)", False,
+                    "No publisher abstract found. Semantic Scholar's TLDR is a one-sentence summary written by a "
+                    "model, not by the authors: if you tick it, it is labelled as model text.",
+                    abstract_source="Semantic Scholar TLDR (model-generated)")
+        if not fetched and not ann and (doi or network):
+            add("abstract", "info", note="No abstract found" + (" at CrossRef, OpenAlex or Semantic Scholar" if doi and network else "")
+                + ". Paste the publisher's abstract in Edit, or add a line of your own notes (the strongest grounding).")
     seen, out = set(), []
     for p in props:
         k = (p["field"], p["kind"], p["proposed"]) if p["kind"] in ("action", "info") and p["field"] != "_library" else p["id"]
@@ -6507,6 +6920,8 @@ def pen_apply():
         g[p["field"]] = val
         if p["field"] == "keywords" and p.get("keywords_source"):
             g["_keywords_source"] = p["keywords_source"]
+        if p["field"] == "abstract" and p.get("abstract_source"):
+            g["abstract_source"] = p["abstract_source"]
         applied.append(p["id"])
     if not groups:
         return jsonify({"error": "nothing ticked"}), 400
@@ -7176,7 +7591,7 @@ def merge_references():
     keep_key = _export_cite_key(keep)[0]
     al = [k for k in dict.fromkeys(_aliases(keep) + drop_keys) if k and k != keep_key]
     payload["cite_key_aliases"] = ", ".join(al)
-    with app.test_request_context(json=payload):
+    with app.test_request_context(json=payload), _internal_write("merge"):
         resp = update_reference(keep["_filename"])
     if isinstance(resp, tuple) and resp[1] != 200:
         return jsonify({"error": "save failed", "detail": resp[0].get_json()}), resp[1]
@@ -7388,6 +7803,21 @@ def _final_block(prompt: str) -> str:
     return parts[-1] if parts else (prompt or "")
 
 
+_NUM_RS = re.compile(r"\b(\d{1,2}|two|three|four|five|six|seven|eight|nine|ten)\s*-?\s*R['’]?s\b", re.IGNORECASE)
+_NUM_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+_ACRONYM_RE = re.compile(r"\b[A-Z]{3,}s?\b")
+_ACRONYM_SKIP = {"AND", "THE", "FOR", "NOT", "BUT", "SOTL", "PHD", "USA", "PDF", "DOI", "APA", "MLA", "URL", "LLM", "AI"}
+
+
+def _rs_numbers(text: str) -> set:
+    """{6, 4, ...} for every numbered-R framework named in a text."""
+    out = set()
+    for m in _NUM_RS.finditer(text or ""):
+        v = m.group(1).lower()
+        out.add(int(v) if v.isdigit() else _NUM_WORDS.get(v, 0))
+    return out - {0}
+
+
 def _prompt_terms(prompt: str) -> list:
     q = _final_block(prompt)
     terms = []
@@ -7417,7 +7847,44 @@ def _prompt_terms(prompt: str) -> list:
     return terms[:40]
 
 
-_NUM_RS = re.compile(r"\b(\d{1,2}|two|three|four|five|six|seven|eight|nine|ten)\s*-?\s*R['’]?s\b", re.IGNORECASE)
+def _named_terms(prompt: str) -> list:
+    """v1.8.30: the specific things a prompt names — the ones a model can
+    invent an origin for. Quoted phrases, numbered-R frameworks (by number)
+    and acronyms. [{"label": "6Rs", "kind": "rs", "n": 6} | {"label", "kind": "text"}]"""
+    q = _final_block(prompt)
+    out, seen = [], set()
+    for n in sorted(_rs_numbers(q)):
+        out.append({"label": f"{n}Rs", "kind": "rs", "n": n}); seen.add(f"{n}rs")
+    for ph in re.findall(r'"([^"]{3,60})"|“([^”]{3,60})”', q):
+        t = (ph[0] or ph[1]).strip()
+        if t.lower() not in seen and not _NUM_RS.fullmatch(t):
+            out.append({"label": t, "kind": "text"}); seen.add(t.lower())
+    for a in _ACRONYM_RE.findall(q):
+        if a.rstrip("s") in _ACRONYM_SKIP or a in _ACRONYM_SKIP or a.lower() in seen:
+            continue
+        out.append({"label": a, "kind": "text"}); seen.add(a.lower())
+    return out[:6]
+
+
+def _named_in(nt: dict, text: str) -> bool:
+    if nt["kind"] == "rs":
+        return nt["n"] in _rs_numbers(text)
+    return _term_in(nt["label"].lower(), text)
+
+
+_TERM_RE_CACHE = {}
+
+
+def _term_re(term: str):
+    r = _TERM_RE_CACHE.get(term)
+    if r is None:
+        t = re.escape(term).replace(r"\ ", r"[\s\-]+")
+        # simple plural / stem tolerance on the last word
+        r = re.compile(r"(?<![\w])" + t + r"(?:e?s|al|ity|ies)?(?![\w])", re.IGNORECASE)
+        if len(_TERM_RE_CACHE) > 4000:
+            _TERM_RE_CACHE.clear()
+        _TERM_RE_CACHE[term] = r
+    return r
 
 
 def _term_in(term: str, text: str) -> bool:
@@ -7425,9 +7892,7 @@ def _term_in(term: str, text: str) -> bool:
         return False
     if term == "§rs-framework":
         return _NUM_RS.search(text) is not None
-    t = re.escape(term).replace(r"\ ", r"[\s\-]+")
-    # simple plural / stem tolerance on the last word
-    return re.search(r"(?<![\w])" + t + r"(?:e?s|al|ity|ies)?(?![\w])", text, re.IGNORECASE) is not None
+    return _term_re(term).search(text) is not None
 
 
 def _ai_like(text: str) -> bool:
@@ -7437,94 +7902,311 @@ def _ai_like(text: str) -> bool:
         "critical annotation" in t[:80]
 
 
+# v1.8.30 (Raj, Dec 10): "Your notes" often hold pasted text. His own
+# prefixes mark it: a line starting "Claude:", "Gemini", "'net" or "web" is
+# pasted machine or web text; "Library:" is a library catalogue description;
+# anything else is his own words. A prefixed line starts a block that runs to
+# the next blank line or the next prefixed line.
+_PASTED_PREFIX = re.compile(r"^\s*(?:claude\b|gemini\b|['’‘`]?net\b|web\b)", re.IGNORECASE)
+_LIBRARY_PREFIX = re.compile(r"^\s*library\s*:", re.IGNORECASE)
+
+
+def _split_notes(text: str) -> dict:
+    """{"own": str, "pasted": str, "library": str} from a Your Notes section."""
+    parts = {"own": [], "pasted": [], "library": []}
+    cur = "own"
+    for line in (text or "").splitlines():
+        if not line.strip():
+            cur = "own"
+            for k in parts:
+                if parts[k] and parts[k][-1] != "":
+                    parts[k].append("")
+            continue
+        if _PASTED_PREFIX.match(line):
+            cur = "pasted"
+        elif _LIBRARY_PREFIX.match(line):
+            cur = "library"
+            line = _LIBRARY_PREFIX.sub("", line, count=1).strip()
+        parts[cur].append(line)
+    return {k: "\n".join(v).strip() for k, v in parts.items()}
+
+
+def _ref_texts(r: dict) -> dict:
+    """The texts of a ref that the library check and grounding use."""
+    kw = " ".join(t.replace("-", " ") for t in normalise_keywords(r.get("keywords") or "").split(",")) \
+        if not _keywords_junk(r.get("keywords") or "") else ""
+    notes = _split_notes(r.get("user_notes") or "")
+    return {"keywords": kw, "title": _decode_entities(r.get("title") or ""),
+            "own": notes["own"], "pasted": notes["pasted"], "library": notes["library"],
+            "abstract": (r.get("abstract") or "").strip()}
+
+
+_FIELD_PTS = (("keywords", 3.0), ("title", 2.0), ("own", 2.0), ("library", 1.5))
+_FIELD_LABEL = {"keywords": "keywords", "title": "title", "own": "your notes", "library": "library description"}
+
+
 def _library_check(prompt: str, project: str = "", writing: str = "", limit: int = 8) -> dict:
+    """v1.8.30 scoring. Per term only the best field counts (broad words no
+    longer stack across keywords + title + notes), each term is weighted by
+    how rare it is in the library (a word in 40 refs says little, one in two
+    says a lot), and terms the prompt names specifically (6Rs, a quoted
+    phrase, an acronym) weigh most."""
+    import math
     terms = _prompt_terms(prompt)
+    named = _named_terms(prompt)
     if not terms:
-        return {"terms": [], "matches": []}
+        return {"terms": [], "matches": [], "named": []}
     scope = (project or writing or "").strip()
-    out = []
-    for r in read_all_references():
-        kw = " ".join(t.replace("-", " ") for t in normalise_keywords(r.get("keywords") or "").split(",")) \
-            if not _keywords_junk(r.get("keywords") or "") else ""
-        title = _decode_entities(r.get("title") or "")
-        notes = (r.get("user_notes") or "").strip()
-        abstract = (r.get("abstract") or "").strip()
-        score, why = 0.0, {}
+    refs = read_all_references()
+    weights = _ref_weights(scope) if scope else {}
+    rows, df = [], {t: 0 for t in terms}
+    for r in refs:
+        tx = _ref_texts(r)
+        hits = {}
         for t in terms:
-            w = 1.5 if (" " in t or t.startswith("§")) else 1.0
-            for field, text, pts in (("keywords", kw, 3), ("title", title, 2), ("your notes", notes, 2)):
-                if _term_in(t, text):
-                    score += pts * w
-                    why.setdefault(field, []).append("numbered Rs" if t == "§rs-framework" else t)
-        abs_hits = [t for t in terms if _term_in(t, abstract)]
-        if len(abs_hits) >= 3:
-            score += 0.5 * len(abs_hits)
+            best = None
+            for field, pts in _FIELD_PTS:
+                if _term_in(t, tx[field]):
+                    if best is None or pts > best[1]:
+                        best = (field, pts)
+            if best:
+                hits[t] = best
+                df[t] += 1
+        abs_hits = [t for t in terms if t not in hits and _term_in(t, tx["abstract"])]
+        rows.append((r, tx, hits, abs_hits))
+    n = max(1, len(refs))
+    norm = math.log(n + 1)
+
+    def idf(t):
+        return max(0.15, math.log((n + 1) / (df[t] + 1)) / norm) * 2
+
+    named_rs = {nt["n"] for nt in named if nt["kind"] == "rs"}
+    named_txt = [nt["label"].lower() for nt in named if nt["kind"] == "text"]
+    out = []
+    for r, tx, hits, abs_hits in rows:
+        score, why = 0.0, {}
+        for t, (field, pts) in hits.items():
+            w = idf(t)
+            if t == "§rs-framework" or t in named_txt:
+                w *= 3.0
+            elif " " in t:
+                w *= 1.5
+            score += pts * w
+            why.setdefault(_FIELD_LABEL[field], []).append("numbered Rs" if t == "§rs-framework" else t)
+        if len(abs_hits) + len(hits) >= 2 and abs_hits:
+            score += 0.5 * sum(idf(t) for t in abs_hits)
             why["abstract"] = abs_hits[:5]
+        if named_rs and named_rs & _rs_numbers(" ".join(tx[f] for f in ("title", "keywords", "own", "library", "abstract"))):
+            score += 4   # names the exact framework asked about
         if score < 3:
             continue
+        fname = r["_filename"]
+        weight = weights.get(fname, "")
         if scope and any(scope == l.split("|")[0].strip() for l in (r.get("conn_list") or [])):
             score += 1
-        if abstract or notes:
+        if weight == "anchor":
+            score += 3
+        elif weight == "support":
+            score += 1
+        useful = bool(tx["abstract"] or tx["own"] or tx["library"])
+        if useful:
             score += 1   # can actually ground something: rank above title-only refs
         ann = (r.get("annotation") or "").strip()
         thin = []
-        if not abstract:
+        if not tx["abstract"]:
             thin.append("no abstract — 🔧 Fix can look for one" if (_norm_doi(r.get("url_doi") or "") or r.get("isbn")) else "no abstract")
-        if not notes:
+        if not tx["own"]:
             thin.append("no notes from you — add a line in Edit (only you can)")
-        if not abstract and not notes and ann:
+        if tx["pasted"]:
+            thin.append("your notes hold pasted model or web text (Claude: / Gemini / 'net / web) — not sent")
+        if not tx["abstract"] and ann and not _ai_like(ann) and _norm_doi(r.get("url_doi") or ""):
+            thin.append("the AI annotation may be the publisher's abstract (older DOI imports put it there) — 🔧 Fix can check and copy it")
+        elif not useful and ann:
             thin.append("only an AI annotation — model text, not sent")
-        if "keywords" not in why and not kw:
+        if not useful:
+            thin.append("title only — unticked; if you tick it, the models are told not to cite it for specifics")
+        if "keywords" not in why and not tx["keywords"]:
             thin.append("no keywords — the flag is missing, so later searches may not find it")
-        out.append({"file": r["_filename"], "key": r.get("export_key", ""), "title": title,
+        out.append({"file": fname, "key": r.get("export_key", ""), "title": tx["title"],
                     "authors": r.get("authors", ""), "year": str(r.get("year") or ""),
                     "status": r.get("verification_status", ""), "secondary": _is_secondary(r),
-                    "score": round(score, 1), "why": why, "thin": thin,
-                    "useful": bool(abstract or notes), "abstract_source": r.get("abstract_source", "")})
+                    "score": round(score, 1), "why": why, "thin": thin, "weight": weight,
+                    "useful": useful, "abstract_source": r.get("abstract_source", "")})
     out.sort(key=lambda m: -m["score"])
-    return {"terms": terms, "matches": out[:limit]}
+    # Named terms: does ANY ref in the library mention them?
+    named_out = []
+    for nt in named:
+        found = [rw[0].get("export_key", "") for rw in rows
+                 if _named_in(nt, " ".join(rw[1][f] for f in ("title", "keywords", "own", "library", "abstract")))]
+        item = {"label": nt["label"], "found": len(found), "keys": found[:5]}
+        if nt["kind"] == "rs" and not found:
+            others = sorted({x for rw in rows for x in _rs_numbers(" ".join(rw[1][f] for f in ("title", "keywords", "own", "library", "abstract")))})
+            item["others"] = [f"{x}Rs" for x in others]
+        named_out.append(item)
+    return {"terms": terms, "matches": out[:limit], "named": named_out}
 
 
-def _grounding_block(files: list, check_ran: bool) -> tuple:
-    """([LIBRARY CONTEXT] text for the models, keys supplied)."""
+def _grounding_block(files: list, check_ran: bool, prompt: str = "", scope: str = "") -> tuple:
+    """([LIBRARY CONTEXT] text for the models, keys supplied, meta per ref).
+
+    v1.8.30: own notes, library descriptions and abstracts are content; pasted
+    model/web text in the notes is never sent. Refs with none of these go
+    under RELATED TITLES with an instruction not to cite them for specific
+    claims. Named terms the prompt uses that no supplied text contains are
+    stated to the models.
+    """
     refs = {r["_filename"]: r for r in read_all_references()}
-    parts, keys = [], []
+    parts, titles, keys, meta_out, sent_text = [], [], [], [], []
     for f in files[:10]:
         r = refs.get(f)
         if not r:
             continue
         key = r.get("export_key", "")
         keys.append(key)
-        head = f"@{key} — {r.get('authors', '')} ({r.get('year', 'n.d.')}). {_decode_entities(r.get('title', ''))}"
+        tx = _ref_texts(r)
+        head = f"@{key} — {r.get('authors', '')} ({r.get('year', 'n.d.')}). {tx['title']}"
         meta = [r.get("verification_status") or "unverified"]
         if _is_secondary(r):
             meta.append("secondary: the researcher has not read it directly")
+        _w = _ref_weight(r, scope)
+        if _w == "anchor":
+            meta.append("an anchor source for this project (the researcher's own weighting)")
+        elif _w == "support":
+            meta.append("a supporting source for this project")
+        has_content = bool(tx["abstract"] or tx["own"] or tx["library"])
+        meta_out.append({"key": key, "file": f, "surnames": _all_surnames(r.get("authors") or ""),
+                         "year": str(r.get("year") or ""), "title_only": not has_content})
+        if not has_content:
+            titles.append(head)
+            sent_text.append(tx["title"] + " " + tx["keywords"])
+            continue
         block = [head + f"  [{'; '.join(meta)}]"]
-        if (r.get("keywords") or "").strip() and not _keywords_junk(r.get("keywords") or ""):
+        if tx["keywords"]:
             block.append("  Keywords: " + r["keywords"])
-        ab = (r.get("abstract") or "").strip()
-        if ab:
+        if tx["abstract"]:
             src = r.get("abstract_source") or "source metadata"
-            block.append(f"  Abstract (from {src}): " + re.sub(r"\s+", " ", ab)[:1200])
-        nt = (r.get("user_notes") or "").strip()
-        if nt:
-            block.append("  Researcher's own notes: " + re.sub(r"\s+", " ", nt)[:800])
-        if not ab and not nt:
-            block.append("  (title only: no abstract or notes recorded)")
+            block.append(f"  Abstract (from {src}): " + re.sub(r"\s+", " ", tx["abstract"])[:1200])
+        if tx["library"]:
+            block.append("  Library catalogue description: " + re.sub(r"\s+", " ", tx["library"])[:800])
+        if tx["own"]:
+            block.append("  Researcher's own notes: " + re.sub(r"\s+", " ", tx["own"])[:800])
         parts.append("\n".join(block))
-    if parts:
+        sent_text.append(" ".join(tx[k] for k in ("title", "keywords", "abstract", "library", "own")))
+    if parts or titles:
         text = ("[LIBRARY CONTEXT — sources from the researcher's own library, chosen by the researcher]\n"
                 "Ground your answer in these sources where they are relevant and cite them by @key. "
                 "If you state something that is not in these sources, say it comes from general knowledge. "
                 "Do not invent frameworks, terms, lists or attributions. If a named framework is not described "
-                "in these sources and you are unsure of its origin or contents, say so plainly.\n\n"
-                + "\n\n".join(parts) + "\n[END LIBRARY CONTEXT]")
-        return text, keys
+                "in these sources and you are unsure of its origin or contents, say so plainly.")
+        if parts:
+            text += "\n\n" + "\n\n".join(parts)
+        if titles:
+            text += ("\n\nRELATED TITLES (only the title is known here; nothing about their content was supplied. "
+                     "Do not cite these for specific claims, lists or definitions):\n" + "\n".join(titles))
+        missing = [nt["label"] for nt in _named_terms(prompt) if not any(_named_in(nt, t) for t in sent_text)]
+        if missing:
+            text += ("\n\nNOTE: none of the sources above mentions " + ", ".join(f'"{m}"' for m in missing)
+                     + ". Do not attribute " + ("it" if len(missing) == 1 else "them")
+                     + " to these sources. If you describe it, say where it comes from, or say you are unsure.")
+        text += "\n[END LIBRARY CONTEXT]"
+        return text, keys, meta_out
     if check_ran:
         return ("[LIBRARY CHECK — the researcher's library has no source matching this question. "
                 "Mark claims you cannot verify as unverified, and do not attribute frameworks, terms "
-                "or lists to authors unless you are sure.]"), []
-    return "", []
+                "or lists to authors unless you are sure.]"), [], []
+    return "", [], []
+
+
+def _all_surnames(authors: str) -> list:
+    """Lowercase surnames of every author ("Kirkness, V. J.; Barnhardt, R." → [kirkness, barnhardt])."""
+    out = []
+    for t in _split_authors(authors or ""):
+        s = _first_surname(t)
+        if s:
+            out.append(s.split()[-1] if not _is_institution_token(t) else s)
+    return out
+
+
+# Author-year citations as models write them: "(Chilisa, 2019)", "Chilisa (2019)",
+# "(Cook-Sather et al., 2019)", "(Tuhiwai Smith, 1999; Wilson, 2008)", "@key".
+_CITE_PAREN_RE = re.compile(r"\(([^()]{3,200}?\b(?:1[89]\d\d|20\d\d)[a-z]?)\)")
+_CITE_NARR_RE  = re.compile(r"\b([A-Z][A-Za-zÀ-ÿ'’\-]+(?:\s+(?:[A-Z][A-Za-zÀ-ÿ'’\-]+|et al\.?|and|&)){0,3})\s+\((1[89]\d\d|20\d\d)[a-z]?\)")
+_CITE_ONE_RE   = re.compile(r"([A-Z][A-Za-zÀ-ÿ'’\-]+(?:\s+[A-Z][A-Za-zÀ-ÿ'’\-]+)?)(?:\s+et al\.?|\s+(?:and|&)\s+[A-Z][A-Za-zÀ-ÿ'’\-]+)?,?\s+(1[89]\d\d|20\d\d)")
+_CITE_KEY_RE   = re.compile(r"@([A-Za-z][\w:.\-]{2,80}[A-Za-z0-9])")
+
+
+def _response_citations(text: str) -> list:
+    """[(surname_lower, year, as_written)] plus [("@key", key, as_written)]."""
+    out = []
+    for m in _CITE_PAREN_RE.finditer(text or ""):
+        for one in _CITE_ONE_RE.finditer(m.group(1)):
+            out.append((one.group(1).split()[-1].lower(), one.group(2), f"{one.group(1)} {one.group(2)}"))
+    for m in _CITE_NARR_RE.finditer(text or ""):
+        name = re.sub(r"\s+(et al\.?|and|&).*$", "", m.group(1)).strip()
+        if name.lower() in ("in", "the", "see", "as", "by"):
+            continue
+        out.append((name.split()[-1].lower(), m.group(2), f"{name} ({m.group(2)})"))
+    for m in _CITE_KEY_RE.finditer(text or ""):
+        out.append(("@key", m.group(1), "@" + m.group(1)))
+    seen, uniq = set(), []
+    for c in out:
+        if (c[0], c[1]) not in seen:
+            seen.add((c[0], c[1])); uniq.append(c)
+    return uniq
+
+
+def _attribution_check(results: dict, lib_meta: list) -> list:
+    """v1.8.30, no model: citations in the council's answers that the library
+    cannot back. Two kinds:
+      title_only — a model cites a supplied source for specifics, but only
+                   its title was given to it;
+      not_in_library — an author-year citation that matches nothing in the
+                   library (the model may be right, but nothing here shows it).
+    """
+    if not results:
+        return []
+    refs = read_all_references()
+    by_name = {}
+    keys = set()
+    for r in refs:
+        keys.add(r.get("export_key", ""))
+        for a in (r.get("cite_key_aliases") or "").split(","):
+            if a.strip():
+                keys.add(a.strip())
+        for s in _all_surnames(r.get("authors") or ""):
+            by_name.setdefault(_ascii_slug(s).lower(), set()).add(str(r.get("year") or "")[:4])
+    title_only = {}
+    for m in lib_meta or []:
+        if m.get("title_only"):
+            title_only[("@key", m["key"])] = m
+            for s in m.get("surnames") or []:
+                title_only[(_ascii_slug(s).lower(), m.get("year", "")[:4])] = m
+    flags, seen = [], set()
+    for model, text in results.items():
+        for sur, year, written in _response_citations(text):
+            k = (model, sur, year)
+            if k in seen:
+                continue
+            seen.add(k)
+            sur_n = sur if sur == "@key" else _ascii_slug(sur).lower()
+            if (sur_n, year) in title_only:
+                flags.append({"model": model, "cite": written, "kind": "title_only",
+                              "note": "cited for specifics, but only its title was supplied"})
+                continue
+            if sur == "@key":
+                if year not in keys:
+                    flags.append({"model": model, "cite": written, "kind": "not_in_library",
+                                  "note": "no reference in your library has this key"})
+                continue
+            years = by_name.get(sur_n)
+            if not years:
+                flags.append({"model": model, "cite": written, "kind": "not_in_library",
+                              "note": "not in your library"})
+            elif year not in years:
+                have = ", ".join(sorted(y for y in years if y))
+                flags.append({"model": model, "cite": written, "kind": "not_in_library",
+                              "note": f"not in your library for {year} (you have {have or 'other years'})"})
+    return flags[:30]
 
 
 @app.route("/api/library-check", methods=["POST"])
@@ -7567,6 +8249,179 @@ def _synthesis_claim_check(synthesis: str, results: dict, prompt: str) -> list:
         if k not in pool:
             flags.append(c)
     return flags[:10]
+
+
+# ─── Source weights and ref activity (v1.8.30) ──────────────────────────────
+# Raj, Dec 10: "mark the heavier weight sources … notes can only go so far".
+# Weight = how much a source carries for a project or writing piece:
+# anchor / support / context. Separate from stance (supports / critiques),
+# set only by the researcher (A/S/C chip), never proposed by a fixer or a
+# model. Stored as one internal frontmatter line, never exported:
+#   weights: phd_core=anchor, chapter-2=support, *=context   (* = default)
+# Activity = events, not a counter (supplied / matched from the library
+# check, v1.8.29) plus "cited": @keys or aliases found in Writing files now.
+# Use is a trace of attention, not a measure of importance.
+
+_WEIGHTS = ("anchor", "support", "context")
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def _internal_write(source: str):
+    """Server-side marker for writes only an internal route may make
+    (aliases: merge; weights: the weight chip). Never set from a request body."""
+    prev = getattr(_flask_g, "internal_source", "")
+    _flask_g.internal_source = source
+    try:
+        yield
+    finally:
+        _flask_g.internal_source = prev
+_SCOPE_RE = re.compile(r"^(?:\*|[A-Za-z0-9][A-Za-z0-9_.\-]{0,80})$")
+
+
+def _parse_weights(raw) -> dict:
+    out = {}
+    for part in re.split(r"[,;]", str(raw or "")):
+        if "=" not in part:
+            continue
+        k, v = (x.strip() for x in part.split("=", 1))
+        if _SCOPE_RE.match(k) and v.lower() in _WEIGHTS:
+            out[k] = v.lower()
+    return out
+
+
+def _weights_str(d: dict) -> str:
+    return ", ".join(f"{k}={v}" for k, v in sorted(d.items(), key=lambda kv: (kv[0] == "*", kv[0])))
+
+
+def _ref_weight(r: dict, scope: str = "") -> str:
+    d = _parse_weights(r.get("weights"))
+    return d.get(scope or "*") or d.get("*", "")
+
+
+def _ref_weights(scope: str = "") -> dict:
+    out = {}
+    for r in read_all_references():
+        w = _ref_weight(r, scope)
+        if w:
+            out[r["_filename"]] = w
+    return out
+
+
+@app.route("/api/references/<ref_filename>/weight", methods=["POST"])
+def set_ref_weight(ref_filename):
+    """Set or clear this source's weight for one scope (or the default '*')."""
+    r = _ref_by_file(ref_filename)
+    if not r:
+        return jsonify({"error": "Reference not found"}), 404
+    d = request.json or {}
+    scope = str(d.get("scope") or "").strip() or "*"
+    weight = str(d.get("weight") or "").strip().lower()
+    if not _SCOPE_RE.match(scope):
+        return jsonify({"error": "invalid scope"}), 400
+    if weight and weight not in _WEIGHTS:
+        return jsonify({"error": "weight must be anchor, support or context"}), 400
+    cur = _parse_weights(r.get("weights"))
+    if weight:
+        cur[scope] = weight
+    else:
+        cur.pop(scope, None)
+    with app.test_request_context(json={"weights": _weights_str(cur), "_source": "weight"}), _internal_write("weight"):
+        resp = update_reference(ref_filename)
+    code = resp[1] if isinstance(resp, tuple) else 200
+    if code != 200:
+        return jsonify({"error": "save failed"}), code
+    after = _ref_by_file(ref_filename) or {}
+    return jsonify({"ok": True, "scope": scope, "weight": weight,
+                    "weights": after.get("weights", ""), "effective": _ref_weight(after, "" if scope == "*" else scope)})
+
+
+def _read_activity() -> list:
+    out = []
+    try:
+        with open(_ACTIVITY_LOG, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    e = json.loads(line)
+                    if isinstance(e, dict) and e.get("ref") and e.get("kind"):
+                        out.append(e)
+                except Exception:
+                    continue
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+    return out
+
+
+_CITE_AT_RE = re.compile(r"(?<![\w@])@([A-Za-z][\w:.\-]*[A-Za-z0-9])")
+
+
+def _cited_in_writing(scope: str = "") -> dict:
+    """{ref filename: [writing slugs]} for @keys / aliases in Writing files now."""
+    key_to_file = {}
+    for r in read_all_references():
+        for k in [r.get("export_key", "")] + _aliases(r):
+            if k:
+                key_to_file[k] = r["_filename"]
+    out = {}
+    for fp in sorted(WRITING_DIR.glob("*.md")):
+        try:
+            text = fp.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        slug, proj = fp.stem, ""
+        if text.startswith("---"):
+            head = text.split("---", 2)[1] if text.count("---") >= 2 else ""
+            for line in head.splitlines():
+                if line.startswith("slug: "):
+                    slug = line[6:].strip() or slug
+                elif line.startswith("project: "):
+                    proj = line[9:].strip()
+        if scope and scope not in (slug, proj):
+            continue
+        for k in set(_CITE_AT_RE.findall(text)):
+            f = key_to_file.get(k)
+            if f:
+                out.setdefault(f, [])
+                if slug not in out[f]:
+                    out[f].append(slug)
+    return out
+
+
+@app.route("/api/activity", methods=["GET"])
+def ref_activity():
+    """Per-ref activity for a scope and window. Reads only."""
+    scope = str(request.args.get("scope") or "").strip()[:80]
+    try:
+        days = max(0, min(3650, int(request.args.get("days", 30))))
+    except ValueError:
+        days = 30
+    cutoff = (datetime.now(timezone.utc).timestamp() - days * 86400) if days else None
+    refs = {}
+    for e in _read_activity():
+        if scope and scope not in (e.get("project"), e.get("writing")):
+            continue
+        if cutoff is not None:
+            try:
+                if datetime.fromisoformat(str(e.get("ts"))).timestamp() < cutoff:
+                    continue
+            except Exception:
+                continue
+        k = e.get("kind")
+        if k not in ("supplied", "matched"):
+            continue
+        a = refs.setdefault(e["ref"], {"supplied": 0, "matched": 0, "cited": 0, "last": ""})
+        a[k] += 1
+        a["last"] = max(a["last"], str(e.get("ts") or ""))
+    for f, slugs in _cited_in_writing(scope).items():
+        a = refs.setdefault(f, {"supplied": 0, "matched": 0, "cited": 0, "last": ""})
+        a["cited"] = len(slugs)
+        a["cited_in"] = slugs[:5]
+    weights = _ref_weights(scope)
+    return jsonify({"scope": scope, "days": days, "refs": refs, "weights": weights})
 
 
 # ─── Trash (v1.8.22) ──────────────────────────────────────────────────────────

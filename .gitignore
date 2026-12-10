@@ -32,3 +32,4 @@ setup.env
 .env
 *.pyc
 __pycache__/
+.venv*/

@@ -435,6 +435,22 @@
           <option value="year-desc">Sort: year ↓</option>
           <option value="year-asc">Sort: year ↑</option>
           <option value="added">Sort: recently added</option>
+          <option value="action">Sort: seeing action</option>
+        </select>
+        <select id="ref-weight-filter" title="Source weight is yours alone: how much a source carries for the project picked on the left (or for all projects). Anchor / support / context. Separate from whether it agrees or disagrees." style="padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px;width:150px" onchange="filterRefs()">
+          <option value="">Weight: any</option>
+          <option value="anchor">anchor</option>
+          <option value="support">support</option>
+          <option value="context">context</option>
+          <option value="none">no weight set</option>
+          <option value="anchor-quiet">anchor, but quiet</option>
+          <option value="context-busy">context, but busy</option>
+        </select>
+        <select id="ref-activity-window" title="Activity window for the ↑ chips, the seeing-action sort and the quiet/busy filters" style="padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px;width:110px" onchange="loadActivity().then(filterRefs)">
+          <option value="7">activity: 7 d</option>
+          <option value="30" selected>activity: 30 d</option>
+          <option value="90">activity: 90 d</option>
+          <option value="0">activity: all</option>
         </select>
         <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="resetAllRefFilters()">Clear all</button>
       </div>
@@ -919,10 +935,10 @@
       <!-- v1.8.28: the two DOI actions sit together: find one, then fill from it -->
       <div style="display:flex;gap:8px;align-items:center;margin-top:4px;flex-wrap:wrap">
         <button type="button" class="btn-secondary" id="edit-find-doi-btn" style="font-size:10px" onclick="findDoi(editingFilename)" data-tooltip="Search CrossRef, OpenAlex and Semantic Scholar by title, author and year; you pick the match">🔎 Find DOI</button>
-        <button type="button" class="btn-secondary" id="edit-doi-refetch-btn" style="font-size:10px" onclick="doiRefetch(editingFilename)" data-tooltip="Fills blank fields from the DOI: citation fields (journal, volume, issue, pages, publisher, ISBN) from CrossRef, and keywords from OpenAlex when the keywords field is empty. Never changes a filled field unless Override existing is ticked.">&#x1F504; Enrich from DOI</button>
+        <button type="button" class="btn-secondary" id="edit-doi-refetch-btn" style="font-size:10px" onclick="doiRefetch(editingFilename)" data-tooltip="Fills blank fields from the DOI: citation fields (journal, volume, issue, pages, publisher, ISBN) from CrossRef, keywords from OpenAlex when the keywords field is empty, and the abstract (CrossRef, then OpenAlex) when the Abstract is empty. Never changes a filled field unless Override existing is ticked; never replaces an abstract.">&#x1F504; Enrich from DOI</button>
         <label style="font-size:10px;color:var(--muted);cursor:pointer"><input type="checkbox" id="edit-doi-refetch-force" style="margin-right:4px">Override existing</label>
       </div>
-      <div style="font-size:10px;color:var(--muted);margin-top:3px"><span id="edit-doi-refetch-status">fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex)</span> <span id="edit-find-doi-status"></span></div>
+      <div style="font-size:10px;color:var(--muted);margin-top:3px"><span id="edit-doi-refetch-status">fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex) · abstract (CrossRef, then OpenAlex)</span> <span id="edit-find-doi-status"></span></div>
       <label style="font-size:10px;color:var(--muted);cursor:pointer;display:block;margin-top:3px"><input type="checkbox" id="edit-doi-none" style="margin-right:4px">No DOI exists for this work (stops the "no DOI" warning)</label>
       <div id="edit-find-doi-results" style="display:none;margin-top:6px;border:1px solid var(--border);border-radius:4px;padding:8px;background:var(--bg);max-height:260px;overflow-y:auto"></div>
     </div>

@@ -280,10 +280,11 @@ function injectFocusInstruction() {
 // If a model consistently times out, check Ollama is running and the model
 // is pulled: ollama list
 const MODEL_TIMEOUT = {
-  gemini: 60000, anthropic: 60000, openai: 60000,
+  gemini: 200000, anthropic: 60000, openai: 60000,   // v1.8.30: Gemini retries server-side for up to ~170 s
   deepseek: 300000, gemma: 300000, llama: 300000, qwen: 300000, mistral: 300000, cohere: 300000
 };
 let activeReader = null;
+let _promptRun = 0;   // v1.8.30: late events from an older run never touch a newer grid
 
 function makeCard(model) {
   const card = document.createElement('div');
@@ -466,6 +467,8 @@ async function sendPrompt() {
   });
   document.getElementById('cancel-btn').classList.add('visible');
   document.getElementById('send-btn').disabled = true;
+  const runId = ++_promptRun;
+  document.getElementById('attribution-check')?.remove();
   try {
     // RAG: fire intent-classified retrieval before sending to models
     const ragData = await _fireRAG(prompt);
@@ -506,6 +509,47 @@ async function sendPrompt() {
         let evt;
         try { evt = JSON.parse(line); } catch(e) { continue; }
         if (evt.event === 'heartbeat') continue;
+        if (runId !== _promptRun) continue;   // a newer prompt owns the grid now
+        if (evt.event === 'background') {
+          const card = document.getElementById('card-' + evt.model);
+          if (card) {
+            stopTimeoutBar(evt.model);
+            card.classList.remove('loading');
+            card.dataset.state = 'background';
+            const rt = card.querySelector('.response-text');
+            rt.textContent = '\u23f3 ' + (evt.message || 'Still trying in the background.');
+            rt.style.color = 'var(--muted)'; rt.style.fontStyle = 'italic';
+          }
+          continue;
+        }
+        if (evt.event === 'late_result') {
+          const card = document.getElementById('card-' + evt.model);
+          if (card) {
+            stopLiveTimer(evt.model);
+            card.dataset.state = 'ok';
+            const rt = card.querySelector('.response-text');
+            rt.textContent = evt.text; rt.style.color = ''; rt.style.fontStyle = '';
+            const elapsed = cardStartTimes[evt.model] ? ((Date.now() - cardStartTimes[evt.model]) / 1000).toFixed(1) : null;
+            const timingEl = document.getElementById('timing-' + evt.model);
+            if (timingEl) { timingEl.style.display = 'block'; timingEl.textContent = '\u23f1 ' + (elapsed ? elapsed + 's · ' : '') + 'arrived after synthesis (saved to the session, marked late)'; }
+            const btn = document.getElementById('resynth-btn');
+            if (btn) { btn.style.outline = '2px solid #c9a832'; btn.title = evt.model + ' answered after the synthesis. Re-synthesise to fold it in.'; }
+          }
+          continue;
+        }
+        if (evt.event === 'late_error') {
+          const card = document.getElementById('card-' + evt.model);
+          if (card) {
+            stopLiveTimer(evt.model);
+            card.dataset.state = 'failed';
+            const rt = card.querySelector('.response-text');
+            rt.textContent = (evt.soft ? '' : '\u26a0 ') + (evt.error || 'No answer.') + (evt.soft ? ' Nothing is missing from the synthesis because of it.' : '');
+            rt.style.color = evt.soft ? 'var(--muted)' : '#c94242'; rt.style.fontStyle = evt.soft ? 'italic' : '';
+          }
+          continue;
+        }
+        if (evt.event === 'closed') continue;
+        if (evt.event === 'attribution_check') { renderAttributionCheck(evt.flags || []); continue; }
         if (evt.event === 'start') {
           const card = document.getElementById('card-' + evt.model);
           if (card) card.classList.add('loading');
@@ -519,6 +563,7 @@ async function sendPrompt() {
             stopTimeoutBar(evt.model);
             stopLiveTimer(evt.model);
             card.querySelector('.response-text').textContent = evt.text;
+            card.dataset.state = 'ok';
             const elapsed = cardStartTimes[evt.model] ? ((Date.now() - cardStartTimes[evt.model]) / 1000).toFixed(1) : null;
             const timingEl = document.getElementById('timing-' + evt.model);
             if (timingEl && elapsed) { timingEl.style.display = 'block'; timingEl.textContent = '\u23f1 ' + elapsed + 's'; }
@@ -535,9 +580,16 @@ async function sendPrompt() {
             stopTimeoutBar(evt.model);
             stopLiveTimer(evt.model);
             const rt = card.querySelector('.response-text');
+            card.dataset.state = 'failed';
             const isTimeout = evt.error && evt.error.toLowerCase().includes('timed out');
-            rt.textContent = isTimeout ? '\u23f1 Timed out — model took too long' : '\u26a0 ' + evt.error;
-            rt.style.color = '#c94242';
+            if (evt.soft) {
+              // v1.8.30: Google busy / free-tier limit — not a fault of yours or the app's
+              rt.textContent = evt.error;
+              rt.style.color = 'var(--muted)'; rt.style.fontStyle = 'italic';
+            } else {
+              rt.textContent = isTimeout ? '\u23f1 Timed out — model took too long' : '\u26a0 ' + evt.error;
+              rt.style.color = '#c94242';
+            }
             const elapsedErr = cardStartTimes[evt.model] ? ((Date.now() - cardStartTimes[evt.model]) / 1000).toFixed(1) : null;
             const timingErrEl = document.getElementById('timing-' + evt.model);
             if (timingErrEl && elapsedErr) { timingErrEl.style.display = 'block'; timingErrEl.textContent = '\u23f1 ' + elapsedErr + 's'; }
@@ -675,6 +727,90 @@ async function loadReferences() {
       .catch(() => {});
   }
 }
+// ── Source weight + activity (v1.8.30) ──────────────────────────────────────
+// Weight = how much a source carries for a project (anchor / support /
+// context), set only by you with the chip; with no project picked the chip
+// sets your default for all projects. Activity = how often the library check
+// sent it to the council (supplied) and whether your Writing cites it now.
+// Use is a trace of attention, not a measure of importance.
+let _activity = { scope: null, days: null, refs: {}, loading: false };
+function _weightScope() {
+  const s = (document.getElementById('ref-project-filter')?.value || '').trim();
+  return (s && s !== '__none__') ? s : '';
+}
+function _activityDays() { return parseInt(document.getElementById('ref-activity-window')?.value || '30', 10); }
+async function loadActivity() {
+  const scope = _weightScope(), days = _activityDays();
+  try {
+    const d = await (await fetch('/api/activity?scope=' + encodeURIComponent(scope) + '&days=' + days)).json();
+    _activity = { scope, days, refs: d.refs || {}, loading: false };
+  } catch (e) { _activity = { scope, days, refs: {}, loading: false }; }
+}
+function _actCount(file) {
+  const a = (_activity.refs || {})[file];
+  return a ? (a.supplied || 0) + (a.cited || 0) : 0;
+}
+function _parseWeights(raw) {
+  const out = {};
+  String(raw || '').split(/[,;]/).forEach(p => {
+    const i = p.indexOf('='); if (i < 0) return;
+    const k = p.slice(0, i).trim(), v = p.slice(i + 1).trim().toLowerCase();
+    if (k && ['anchor', 'support', 'context'].includes(v)) out[k] = v;
+  });
+  return out;
+}
+function _refWeight(ref, scope) { const d = _parseWeights(ref.weights); return d[scope || '*'] || d['*'] || ''; }
+const _W_ORDER = ['', 'anchor', 'support', 'context'];
+const _W_COLOR = { anchor: '#3d8b37', support: '#4285f4', context: '#888' };
+function _weightChip(ref) {
+  const el = document.createElement('span');
+  const paint = () => {
+    const scope = _weightScope();
+    const d = _parseWeights(ref.weights);
+    const own = d[scope || '*'] || '';
+    const w = own || d['*'] || '';
+    const fromDefault = !!scope && !own && !!w;
+    el.textContent = w ? (w[0].toUpperCase() + ' ' + w + (fromDefault ? ' (default)' : '')) : '+ weight';
+    el.style.cssText = 'font-family:monospace;font-size:9px;cursor:pointer;color:' + (w ? _W_COLOR[w] : 'var(--muted)');
+    el.title = 'Source weight for ' + (scope ? 'project "' + scope + '"' : 'all projects (your default)') + ': ' + (w || 'not set')
+      + '.\nClick to cycle: anchor → support → context → none. Pick a project in the filter above to set a weight for that project only.'
+      + '\nYour judgment only (no fixer or model sets it); separate from whether the source agrees or disagrees.';
+  };
+  paint();
+  el.onclick = async (e) => {
+    e.stopPropagation();
+    const scope = _weightScope();
+    const cur = _parseWeights(ref.weights)[scope || '*'] || '';
+    const next = _W_ORDER[(_W_ORDER.indexOf(cur) + 1) % _W_ORDER.length];
+    el.textContent = '…';
+    try {
+      const d = await (await fetch('/api/references/' + encodeURIComponent(ref._filename) + '/weight', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ scope, weight: next }) })).json();
+      if (d.ok) ref.weights = d.weights || '';
+    } catch (err) {}
+    paint();
+  };
+  return el;
+}
+function _activityChip(ref) {
+  const a = (_activity.refs || {})[ref._filename];
+  if (!a || !(a.supplied || a.cited || a.matched)) return null;
+  const el = document.createElement('span');
+  el.style.cssText = 'font-family:monospace;font-size:9px;color:var(--muted)';
+  const parts = [];
+  if (a.supplied) parts.push(a.supplied + ' supplied');
+  if (a.cited) parts.push('cited in ' + a.cited + ' writing' + (a.cited > 1 ? 's' : ''));
+  if (!parts.length) parts.push('matched ' + a.matched + '\u00d7');
+  el.textContent = '\u2191 ' + parts.join(' \u00b7 ');
+  const days = _activity.days ? 'last ' + _activity.days + ' days' : 'all time';
+  el.title = 'Activity ' + (_activity.scope ? 'in "' + _activity.scope + '"' : 'across all projects') + ', ' + days
+    + ':\nsupplied = ticked and sent to the council by the library check (' + (a.supplied || 0) + ')'
+    + '\nmatched = shown by the library check, not sent (' + (a.matched || 0) + ')'
+    + '\ncited = your Writing files cite its key now (' + (a.cited || 0) + (a.cited_in ? ': ' + a.cited_in.join(', ') : '') + ')'
+    + '\nUse is a trace of attention, not a measure of importance.';
+  return el;
+}
+
 // ── Filter history ────────────────────────────────────────────────────────────
 // Stores the last 3 unique filter combinations (search query + project +
 // source type + reading status + sort) as reapply chips below the filter bar.
@@ -781,6 +917,7 @@ function resetAllRefFilters() {
   activeAuditFilter = 'all';
   exportFlagFilter = null;
   document.getElementById('export-flag-chip')?.remove();
+  const _wf = document.getElementById('ref-weight-filter'); if (_wf) _wf.value = '';
   document.querySelectorAll('.filter-btn[data-filter]').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.filter-btn[data-reading]').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.filter-btn[data-audit]').forEach(b => b.classList.remove('active'));
@@ -932,8 +1069,22 @@ function renderRefs() {
       }
     }
     const matchExport = !exportFlagFilter || exportFlagFilter.has(r._filename);
-    return matchFilter && matchSearch && matchProject && matchAdded && matchReading && matchAudit && matchExport;
+    // v1.8.30: source weight and activity (scope = the project picked above)
+    let matchWeight = true;
+    const wf = document.getElementById('ref-weight-filter')?.value || '';
+    if (wf) {
+      const w = _refWeight(r, _weightScope());
+      const act = _actCount(r._filename);
+      matchWeight = wf === 'none' ? !w
+        : wf === 'anchor-quiet' ? (w === 'anchor' && act === 0)
+        : wf === 'context-busy' ? (w === 'context' && act >= 3)
+        : w === wf;
+    }
+    return matchFilter && matchSearch && matchProject && matchAdded && matchReading && matchAudit && matchExport && matchWeight;
   });
+  if (_activity.scope !== _weightScope() || _activity.days !== _activityDays()) {
+    if (!_activity.loading) { _activity.loading = true; loadActivity().then(() => renderRefs()); }
+  }
 
   // Sort
   const sortMode = document.getElementById('ref-sort')?.value || 'alpha';
@@ -947,6 +1098,8 @@ function renderRefs() {
     filtered.sort((a, b) => (parseInt(a.year) || 0) - (parseInt(b.year) || 0));
   } else if (sortMode === 'added') {
     filtered.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
+  } else if (sortMode === 'action') {
+    filtered.sort((a, b) => _actCount(b._filename) - _actCount(a._filename) || (a.title || '').localeCompare(b.title || ''));
   }
 
   document.getElementById('ref-count').textContent = filtered.length + ' of ' + allRefs.length + ' sources';
@@ -1048,6 +1201,10 @@ function renderRefs() {
       secEl.title = 'Not read directly' + (ref.cited_via ? ' — cited via ' + ref.cited_via : ' — no cited_via set');
       badgeGroup.appendChild(secEl);
     }
+    // v1.8.30: source weight chip (yours only) and activity chip
+    badgeGroup.appendChild(_weightChip(ref));
+    const actEl = _activityChip(ref);
+    if (actEl) badgeGroup.appendChild(actEl);
     // Audit badge
     let cardAuditReasons = null;
     const aw = (ref.audit_worst || '').trim();
@@ -1820,7 +1977,7 @@ function openEditModal(ref, runAnnotate) {
   const _isbnBox = document.getElementById('edit-isbn-results'); if (_isbnBox) { _isbnBox.innerHTML = ''; _isbnBox.style.display = 'none'; }
   setKeywordsHint(ref.source_type);
   const _rfs = document.getElementById('edit-doi-refetch-status');
-  if (_rfs) { _rfs.style.color = 'var(--muted)'; _rfs.textContent = 'fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex)'; }
+  if (_rfs) { _rfs.style.color = 'var(--muted)'; _rfs.textContent = 'fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex) · abstract (CrossRef, then OpenAlex)'; }
   setSelectSafe('edit-status',  ref.verification_status, 'surfaced');
   setSelectSafe('edit-holding', ref.physical_holding,    'none');
   document.getElementById('edit-genre').value              = ref.genre || '';
@@ -3766,11 +3923,11 @@ function extractSurnames(authorsString) {
 async function highlightAuthorsInResponses() {
   try {
     const [refsRes, tagsRes] = await Promise.all([
-      fetch('/api/references?limit=200'),
+      fetch('/api/references'),
       fetch('/api/keywords'),
     ]);
     const refsData = await refsRes.json();
-    const refs     = refsData.references || [];
+    const refs     = Array.isArray(refsData) ? refsData : (refsData.references || []);   // v1.8.30: the route returns a list; this was always empty
     const allTags  = await tagsRes.json();  // array of keyword strings
 
     // Build surname set using robust extraction helper
@@ -3866,9 +4023,9 @@ async function renderSynthesisRefsChunk(promptText, responsesText, synthesisText
   if (!container) return;
 
   try {
-    const res  = await fetch('/api/references?limit=200');
+    const res  = await fetch('/api/references');
     const data = await res.json();
-    const refs = data.references || [];
+    const refs = Array.isArray(data) ? data : (data.references || []);   // v1.8.30: the route returns a list; this was always empty
 
     // Build surname → ref map using robust extraction helper
     const surnameMap = {};  // surname (lowercase) → { surname (display), title, status }
@@ -4383,9 +4540,9 @@ async function populateNetworkMap(synthesisText) {
   if (!panel || !body) return;
 
   try {
-    const res  = await fetch('/api/references?limit=200');
+    const res  = await fetch('/api/references');
     const data = await res.json();
-    const refs = data.references || [];
+    const refs = Array.isArray(data) ? data : (data.references || []);   // v1.8.30: the route returns a list; this was always empty
 
     // Find which authors/titles appear in the synthesis text
     const found = [];
@@ -4461,8 +4618,10 @@ async function reSynthesise() {
   responseCards.forEach(el => {
     const card  = el.closest('[id^="card-"]');
     const model = card?.id?.replace('card-', '');
-    if (model && el.textContent.trim()) responses[model] = el.textContent.trim();
+    // v1.8.30: only real answers (error and "still trying" text used to go in)
+    if (model && card.dataset.state === 'ok' && el.textContent.trim()) responses[model] = el.textContent.trim();
   });
+  const _rb = document.getElementById('resynth-btn'); if (_rb) { _rb.style.outline = ''; }
 
   if (btn) { btn.textContent = '\u29d7 Synthesising\u2026'; btn.disabled = true; }
   panel.classList.add('pulsing');
@@ -5683,7 +5842,13 @@ async function _fireRAG(prompt) {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ prompt, model: slmEl?.value || 'qwen2.5:0.5b' })
     });
-    if (!res.ok) { _ragSetStatus('☍ RAG: failed', false); return {}; }
+    if (!res.ok) {
+      // v1.8.30: show why (hover for the full reason)
+      let why = ''; try { why = (await res.json()).error || ''; } catch (e) {}
+      _ragSetStatus('☍ RAG: failed' + (why ? ' — ' + why.slice(0, 60) : ''), false);
+      const _l = document.getElementById('rag-status-label'); if (_l) _l.title = why || 'Web search failed';
+      return {};
+    }
     const data = await res.json();
     const count = data.snippet_count || 0;
     _ragSetStatus('☍ RAG: ' + count + ' web snippets', true);
@@ -6967,7 +7132,7 @@ setTimeout(() => {
 // Matches on keywords (the flags), titles and your own notes. Ticked refs go to
 // every model as library context; refs missing context say what is missing and
 // who can fill it. Never blocks a prompt.
-let _libState = { prompt: null, matches: [], ticked: new Set() };
+let _libState = { prompt: null, matches: [], ticked: new Set(), named: [] };
 let _libTimer = null;
 
 function _libScope() {
@@ -6977,7 +7142,7 @@ function _libScope() {
 
 async function runLibraryCheck(prompt) {
   const panel = document.getElementById('library-panel');
-  if (!prompt.trim()) { if (panel) panel.style.display = 'none'; _libState = { prompt: '', matches: [], ticked: new Set() }; return; }
+  if (!prompt.trim()) { if (panel) panel.style.display = 'none'; _libState = { prompt: '', matches: [], ticked: new Set(), named: [] }; return; }
   let d;
   try { d = await (await fetch('/api/library-check', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ prompt, ..._libScope() }) })).json(); }
   catch (e) { return; }
@@ -6985,7 +7150,7 @@ async function runLibraryCheck(prompt) {
   // keep your ticks; newly matched refs with an abstract or your notes start ticked
   const keep = new Set([..._libState.ticked].filter(f => (d.matches || []).some(m => m.file === f)));
   (d.matches || []).forEach(m => { if (!prev.some(x => x.file === m.file) && m.useful) keep.add(m.file); });
-  _libState = { prompt, matches: d.matches || [], ticked: keep };
+  _libState = { prompt, matches: d.matches || [], ticked: keep, named: d.named || [] };
   renderLibraryPanel();
 }
 
@@ -6995,13 +7160,24 @@ function renderLibraryPanel() {
   panel.innerHTML = '';
   panel.style.display = '';
   const ms = _libState.matches;
+  // v1.8.30: the specific things the prompt names (6Rs, a quoted phrase, an
+  // acronym) — whether anything in the library mentions them at all.
+  (_libState.named || []).forEach(nt => {
+    const n = document.createElement('div');
+    n.style.cssText = 'font-size:10px;margin-bottom:2px;color:' + (nt.found ? 'var(--muted)' : '#c9a832');
+    n.textContent = nt.found
+      ? '\u2713 "' + nt.label + '" appears in ' + nt.found + ' of your sources (' + (nt.keys || []).map(k => '@' + k).join(', ') + ')'
+      : '\u26a0 No source in your library mentions "' + nt.label + '"' + ((nt.others || []).length ? ' (it has ' + nt.others.join(', ') + ')' : '')
+        + '. The models will be told not to attribute it to your sources.';
+    panel.appendChild(n);
+  });
   const head = document.createElement('div');
   head.style.cssText = 'font-size:10px;color:var(--muted);margin-bottom:3px';
   if (!ms.length) {
     head.textContent = '◎ Library check: no matching source. The models will be told your library has nothing on this, and to flag claims they cannot verify.';
     panel.appendChild(head); return;
   }
-  head.textContent = '◎ In your library (' + ms.length + ') — ticked sources go to every model as library context (abstract + your notes; AI annotations are never sent):';
+  head.textContent = '◎ In your library (' + ms.length + ') — ticked sources go to every model as library context (abstract, library description and your own notes; pasted model/web text and AI annotations are never sent). Title-only sources start unticked:';
   panel.appendChild(head);
   ms.forEach(m => {
     const row = document.createElement('div'); row.style.cssText = 'font-size:11px;padding:2px 0';
@@ -7014,7 +7190,7 @@ function renderLibraryPanel() {
     row.appendChild(lab);
     const why = Object.entries(m.why || {}).map(([f, ts]) => f + ': ' + ts.slice(0, 3).join(', ')).join(' · ');
     const w = document.createElement('span'); w.style.cssText = 'font-size:9px;color:var(--muted);margin-left:6px';
-    w.textContent = '@' + m.key + (m.secondary ? ' · secondary' : '') + (m.status && m.status !== 'verified' ? ' · ' + m.status : '') + ' · matched ' + why;
+    w.textContent = '@' + m.key + (m.weight ? ' · ' + m.weight : '') + (m.secondary ? ' · secondary' : '') + (m.status && m.status !== 'verified' ? ' · ' + m.status : '') + ' · matched ' + why;
     row.appendChild(w);
     (m.thin || []).forEach(t => {
       const n = document.createElement('div'); n.style.cssText = 'font-size:9px;color:#c9a832;margin-left:20px';
@@ -7045,6 +7221,28 @@ function renderSynthesisCheck(flags) {
   flags.forEach(f => { const d = document.createElement('div'); d.textContent = '• "' + f + '"'; el.appendChild(d); });
   const n = document.createElement('div'); n.style.cssText = 'font-size:10px;color:var(--muted);margin-top:2px';
   n.textContent = 'These may be the synthesis model inventing detail. Read them against the responses before relying on the synthesis.';
+  el.appendChild(n);
+}
+
+// v1.8.30: citations in the council's answers that your library cannot back
+function renderAttributionCheck(flags) {
+  let el = document.getElementById('attribution-check');
+  const anchor = document.getElementById('synthesis-check') || document.getElementById('synthesis-text');
+  if (!el && anchor) { el = document.createElement('div'); el.id = 'attribution-check'; anchor.parentElement.insertBefore(el, anchor); }
+  if (!el) return;
+  el.innerHTML = '';
+  if (!flags.length) { el.style.display = 'none'; return; }
+  el.style.cssText = 'display:block;border:1px solid #c9a832;border-radius:4px;padding:6px 10px;margin:6px 0;font-size:11px;color:var(--text)';
+  const h = document.createElement('div'); h.style.fontWeight = 'bold';
+  h.textContent = '\u26a0 Attribution check: citations in the answers that your library cannot back';
+  el.appendChild(h);
+  flags.forEach(f => {
+    const d = document.createElement('div');
+    d.textContent = '\u2022 ' + String(f.model || '').toUpperCase() + ': ' + f.cite + ' \u2014 ' + f.note;
+    el.appendChild(d);
+  });
+  const n = document.createElement('div'); n.style.cssText = 'font-size:10px;color:var(--muted);margin-top:2px';
+  n.textContent = 'A model may still be right; nothing in your library shows it. "Title only" means the model was given the title and nothing else.';
   el.appendChild(n);
 }
 
