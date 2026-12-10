@@ -484,10 +484,13 @@ async function sendPrompt() {
         writing:          document.getElementById('session-writing-select')?.value || '',
         synthesis_context: getSynthesisContext(),
         parent_session:   pendingParentSession,
+        why:              (document.getElementById('prompt-why')?.value || '').trim(),
+        ...(await _libraryPayload(prompt)),
         ...ragData,
       })
     });
     pendingParentSession = '';
+    const _why = document.getElementById('prompt-why'); if (_why) _why.value = '';
     const reader  = res.body.getReader();
     activeReader  = reader;
     const decoder = new TextDecoder();
@@ -588,6 +591,8 @@ async function sendPrompt() {
           // Show inject checkbox with bias warning
           const synthModel = document.getElementById('synthesis-model-select')?.value || 'deepseek';
           showSynthesisInjectRow(synthModel, document.getElementById('synthesis-mode-select')?.value || 'survey');
+        } else if (evt.event === 'synthesis_check') {
+          renderSynthesisCheck(evt.flags || []);
         } else if (evt.event === 'done') {
         setTimeout(highlightAuthorsInResponses, 200);
           document.getElementById('cancel-btn').classList.remove('visible');
@@ -2155,6 +2160,15 @@ async function doiRefetch(filename) {
   btn.textContent = 'Fetching…'; btn.disabled = true;
   status.textContent = '';
   try {
+    // v1.8.28: the button sits next to the DOI field, so use what is typed
+    // there. A changed DOI is saved first (edit history records it).
+    const typed = (document.getElementById('edit-doi')?.value || '').trim();
+    const stored = String(((allRefs || []).find(r => r._filename === filename) || {}).url_doi || '').trim();
+    if (typed && typed !== stored) {
+      const sv = await (await fetch('/api/references/' + encodeURIComponent(filename), { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ url_doi: typed, _source: 'researcher' }) })).json();
+      if (sv.error) throw new Error('could not save the DOI first: ' + sv.error);
+      const r0 = (allRefs || []).find(r => r._filename === filename); if (r0) r0.url_doi = typed;
+    }
     const res  = await fetch('/api/references/' + encodeURIComponent(filename) + '/enrich/doi-refetch', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ force })
     });
@@ -3576,7 +3590,7 @@ async function openSessionModal(filename, title) {
     let display = '';
     let inSection = false;
     lines.forEach(line => {
-      if (line.startsWith('## Prompt') || line.startsWith('## Synthesis') || line.startsWith('## Notes')) {
+      if (line.startsWith('## Prompt') || line.startsWith('## Why I ran this') || line.startsWith('## Synthesis') || line.startsWith('## Notes')) {
         inSection = true;
         display += '<div style="color:var(--accent);margin:8px 0 4px;text-transform:uppercase;font-size:10px;letter-spacing:.06em">' + escHtml(line.replace('## ','')) + '</div>';
       } else if (line.startsWith('## ') && inSection) {
@@ -3586,7 +3600,6 @@ async function openSessionModal(filename, title) {
       }
     });
     body.innerHTML = display || '<div style="color:var(--muted)">No readable content found.</div>';
-    renderWhatNext(filename, content, body);
   } catch(e) {
     const body = document.getElementById('session-modal-body');
     if (body) body.textContent = 'Could not load session.';
@@ -5662,7 +5675,8 @@ async function _fireRAG(prompt) {
   const ragEl   = document.getElementById('rag-enable');
   const slmEl   = document.getElementById('slm-model-select');
   if (!ragEl || !ragEl.checked) return {};
-  if (!_ragShouldFire(prompt)) return {};
+  // v1.8.29: ticking ☍ RAG means "search the web for this prompt". It used to
+  // fire only on news-style words (today, latest, who is…) and skip silently.
   _ragSetStatus('☍ RAG: fetching…', true);
   try {
     const res  = await fetch('/api/rag-query', {
@@ -5671,8 +5685,9 @@ async function _fireRAG(prompt) {
     });
     if (!res.ok) { _ragSetStatus('☍ RAG: failed', false); return {}; }
     const data = await res.json();
-    const count = (data.context_block || '').split('\n').filter(l => l.startsWith('[')).length;
-    _ragSetStatus('☍ RAG: ' + (count || '?') + ' results', true);
+    const count = data.snippet_count || 0;
+    _ragSetStatus('☍ RAG: ' + count + ' web snippets', true);
+    const _lbl = document.getElementById('rag-status-label'); if (_lbl) _lbl.title = 'Web search used: ' + (data.query_used || '');
     setTimeout(() => _ragSetStatus('☍ RAG', false), 8000);
     return {
       rag_context:  data.context_block   || '',
@@ -6947,39 +6962,96 @@ setTimeout(() => {
   refreshIntelEstimate();
 }, 3000);
 
-// ── v1.8.27: "What I did next" (#43) ─────────────────────────────────────────
-// The researcher's own account of what followed a session: dated lines,
-// appended, never edited by the app.
-function renderWhatNext(filename, content, body) {
-  const wrap = document.createElement('div');
-  wrap.style.cssText = 'margin-top:12px;border-top:1px solid var(--border);padding-top:8px';
-  const h = document.createElement('div');
-  h.textContent = 'What I did next';
-  h.style.cssText = 'color:var(--accent);margin:0 0 4px;text-transform:uppercase;font-size:10px;letter-spacing:.06em';
-  wrap.appendChild(h);
-  const m = String(content || '').match(/\n## What I did next\n([\s\S]*?)(?:\n## |$)/);
-  const list = document.createElement('div');
-  (m ? m[1].split('\n').filter(l => l.trim()) : []).forEach(l => {
-    const d = document.createElement('div'); d.textContent = l.replace(/^- /, ''); d.style.cssText = 'color:var(--text);line-height:1.6'; list.appendChild(d);
-  });
-  if (!list.children.length) { const d = document.createElement('div'); d.textContent = 'Nothing recorded yet. What did this session lead to: a reading, a change to a draft, a conversation, nothing?'; d.style.color = 'var(--muted)'; list.appendChild(d); }
-  wrap.appendChild(list);
-  const ta = document.createElement('textarea');
-  ta.rows = 2; ta.placeholder = 'e.g. read Battiste ch. 3; rewrote the method paragraph; dropped this line of thought';
-  ta.style.cssText = 'width:100%;margin-top:6px;font-size:11px;font-family:inherit;box-sizing:border-box';
-  const btn = document.createElement('button'); btn.className = 'btn-secondary'; btn.style.cssText = 'font-size:10px;margin-top:4px'; btn.textContent = 'Add';
-  btn.onclick = async () => {
-    const text = ta.value.trim(); if (!text) return;
-    btn.disabled = true;
-    let r;
-    try { r = await (await fetch('/api/sessions/' + encodeURIComponent(filename) + '/next', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ text }) })).json(); }
-    catch (e) { r = { error: e.message }; }
-    btn.disabled = false;
-    if (r.error) { alert('Not saved: ' + r.error); return; }
-    if (list.children.length === 1 && list.children[0].style.color) list.innerHTML = '';
-    const d = document.createElement('div'); d.textContent = r.line.replace(/^- /, ''); d.style.cssText = 'color:var(--text);line-height:1.6'; list.appendChild(d);
-    ta.value = '';
-  };
-  wrap.appendChild(ta); wrap.appendChild(btn);
-  body.appendChild(wrap);
+
+// ── v1.8.29: library check under the prompt ──────────────────────────────────
+// Matches on keywords (the flags), titles and your own notes. Ticked refs go to
+// every model as library context; refs missing context say what is missing and
+// who can fill it. Never blocks a prompt.
+let _libState = { prompt: null, matches: [], ticked: new Set() };
+let _libTimer = null;
+
+function _libScope() {
+  return { project: document.getElementById('session-project-select')?.value || '',
+           writing: document.getElementById('session-writing-select')?.value || '' };
 }
+
+async function runLibraryCheck(prompt) {
+  const panel = document.getElementById('library-panel');
+  if (!prompt.trim()) { if (panel) panel.style.display = 'none'; _libState = { prompt: '', matches: [], ticked: new Set() }; return; }
+  let d;
+  try { d = await (await fetch('/api/library-check', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ prompt, ..._libScope() }) })).json(); }
+  catch (e) { return; }
+  const prev = _libState.matches || [];
+  // keep your ticks; newly matched refs with an abstract or your notes start ticked
+  const keep = new Set([..._libState.ticked].filter(f => (d.matches || []).some(m => m.file === f)));
+  (d.matches || []).forEach(m => { if (!prev.some(x => x.file === m.file) && m.useful) keep.add(m.file); });
+  _libState = { prompt, matches: d.matches || [], ticked: keep };
+  renderLibraryPanel();
+}
+
+function renderLibraryPanel() {
+  const panel = document.getElementById('library-panel');
+  if (!panel) return;
+  panel.innerHTML = '';
+  panel.style.display = '';
+  const ms = _libState.matches;
+  const head = document.createElement('div');
+  head.style.cssText = 'font-size:10px;color:var(--muted);margin-bottom:3px';
+  if (!ms.length) {
+    head.textContent = '◎ Library check: no matching source. The models will be told your library has nothing on this, and to flag claims they cannot verify.';
+    panel.appendChild(head); return;
+  }
+  head.textContent = '◎ In your library (' + ms.length + ') — ticked sources go to every model as library context (abstract + your notes; AI annotations are never sent):';
+  panel.appendChild(head);
+  ms.forEach(m => {
+    const row = document.createElement('div'); row.style.cssText = 'font-size:11px;padding:2px 0';
+    const lab = document.createElement('label'); lab.style.cursor = 'pointer';
+    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = _libState.ticked.has(m.file); cb.style.marginRight = '4px';
+    cb.onchange = () => { if (cb.checked) _libState.ticked.add(m.file); else _libState.ticked.delete(m.file); };
+    lab.appendChild(cb);
+    const a = String(m.authors || '').split(';')[0].replace(/[{}]/g, '').split(',')[0].trim();
+    lab.appendChild(document.createTextNode((a || 'Anon.') + ' ' + (m.year || 'n.d.') + ' — ' + String(m.title || '').slice(0, 90)));
+    row.appendChild(lab);
+    const why = Object.entries(m.why || {}).map(([f, ts]) => f + ': ' + ts.slice(0, 3).join(', ')).join(' · ');
+    const w = document.createElement('span'); w.style.cssText = 'font-size:9px;color:var(--muted);margin-left:6px';
+    w.textContent = '@' + m.key + (m.secondary ? ' · secondary' : '') + (m.status && m.status !== 'verified' ? ' · ' + m.status : '') + ' · matched ' + why;
+    row.appendChild(w);
+    (m.thin || []).forEach(t => {
+      const n = document.createElement('div'); n.style.cssText = 'font-size:9px;color:#c9a832;margin-left:20px';
+      n.textContent = '⚠ ' + t;
+      if (/Fix can/.test(t) && typeof openFix === 'function') { n.style.cursor = 'pointer'; n.title = 'Open Fix for this reference'; n.onclick = () => openFix(m.file); }
+      row.appendChild(n);
+    });
+    panel.appendChild(row);
+  });
+}
+
+async function _libraryPayload(prompt) {
+  if (_libState.prompt !== prompt) await runLibraryCheck(prompt);
+  return { library_check: true, library_refs: [..._libState.ticked], library_matched: (_libState.matches || []).map(m => m.file) };
+}
+
+function renderSynthesisCheck(flags) {
+  let el = document.getElementById('synthesis-check');
+  const text = document.getElementById('synthesis-text');
+  if (!el && text) { el = document.createElement('div'); el.id = 'synthesis-check'; text.parentElement.insertBefore(el, text); }
+  if (!el) return;
+  el.innerHTML = '';
+  if (!flags.length) { el.style.display = 'none'; return; }
+  el.style.cssText = 'display:block;border:1px solid #c9a832;border-radius:4px;padding:6px 10px;margin:6px 0;font-size:11px;color:var(--text)';
+  const h = document.createElement('div'); h.style.fontWeight = 'bold';
+  h.textContent = '⚠ Synthesis check: the synthesis mentions terms that no model response contains';
+  el.appendChild(h);
+  flags.forEach(f => { const d = document.createElement('div'); d.textContent = '• "' + f + '"'; el.appendChild(d); });
+  const n = document.createElement('div'); n.style.cssText = 'font-size:10px;color:var(--muted);margin-top:2px';
+  n.textContent = 'These may be the synthesis model inventing detail. Read them against the responses before relying on the synthesis.';
+  el.appendChild(n);
+}
+
+setTimeout(() => {
+  const inp = document.getElementById('prompt-input');
+  if (inp) inp.addEventListener('input', () => { clearTimeout(_libTimer); _libTimer = setTimeout(() => runLibraryCheck(inp.value), 900); });
+  ['session-project-select', 'session-writing-select'].forEach(id => {
+    const x = document.getElementById(id); if (x) x.addEventListener('change', () => inp && runLibraryCheck(inp.value));
+  });
+}, 1500);

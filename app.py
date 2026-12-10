@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.27.1205-0113
+Marginalia — app.py  v1.8.29.1210-1905
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,39 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.29 changes (odd: dead route audit, no new orphans) — library grounding:
+  - Library check under the prompt (no model; /api/library-check): prompt
+    terms matched on keywords (the flags), titles and your notes; abstracts
+    only as weak support; numbered-R frameworks (4Rs, 6Rs, 7Rs) one family.
+    Ticked refs go to EVERY model as a [LIBRARY CONTEXT] block (abstract +
+    your notes, status, @key) with instructions not to invent frameworks or
+    attributions; no match -> models told the library has nothing. AI
+    annotations are never sent. Session gets "## Library context supplied"
+  - Thin-ref notices per match: no abstract (Fix can look), no notes from
+    you, only an AI annotation, no keywords. Never blocks a prompt
+  - Synthesis claim check: quoted terms and acronyms the synthesis uses that
+    no response contains are flagged (panel + "## Synthesis check")
+  - Activity events start recording (canonical/history/ref_activity.jsonl:
+    supplied, matched); display comes in v1.8.30 with source weights
+  - Web RAG: fires whenever ☍ RAG is ticked (was news words only, silent
+    skip); the SLM picker now reaches the server (was ignored)
+
+v1.8.28 changes (even; UI only, no new routes or inputs):
+  - Edit panel order (Raj): Find DOI and Enrich from DOI side by side under
+    the DOI field (with Override existing), "No DOI exists" on its own line;
+    Secondary citation + Cited via moved to the bottom of the citation
+    block (after Pages / Publisher)
+  - Enrich from DOI uses the DOI typed in the field: a changed DOI is
+    saved first (history), then enriched
+  - Find DOI tooltip names all three indexes; Add Reference "Themes" label
+    renamed Keywords
+
+v1.8.27.1205-0158 patch:
+  - "What I did next" reversed (Raj): an optional "Why I'm running this"
+    box under the prompt, saved as "## Why I ran this" in the new session
+    and shown in the session view. The after-the-fact section and its
+    route are removed
 
 v1.8.27 changes (odd: dead route audit, no new orphans):
   - View panel = the whole record (#5, #6): every stored field and
@@ -315,7 +348,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.27.1205-0113"
+APP_VERSION = "1.8.29.1210-1905"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -1152,7 +1185,7 @@ def strip_jats(text: str) -> str:
     return text
 
 
-def write_canonical_session(prompt: str, responses: dict, synthesis: str = "", project: str = "", notes: str = "", writing: str = "", parent_session: str = "") -> Path:
+def write_canonical_session(prompt: str, responses: dict, synthesis: str = "", project: str = "", notes: str = "", writing: str = "", parent_session: str = "", why: str = "", library_keys: list = None, library_ran: bool = False, synth_flags: list = None) -> Path:
     """
     Write a session as a plain markdown file.
 
@@ -1244,6 +1277,15 @@ def write_canonical_session(prompt: str, responses: dict, synthesis: str = "", p
     # v1.8.21: a session launched with "Launch follow-up" records the session
     # it followed from. Behavioural trace of "what the researcher did next".
     parent_line = f"parent_session: {parent_session}\n" if parent_session else ""
+    # v1.8.28 (Raj): the researcher's reason for running the session, asked
+    # when the prompt is fired (replaces the after-the-fact "What I did next").
+    why_block = f"\n## Why I ran this\n{why.strip()}\n" if (why or "").strip() else ""
+    # v1.8.29: what the council was given from the library, and the claim check
+    if library_keys:
+        why_block += "\n## Library context supplied\n" + "\n".join(f"- @{k}" for k in library_keys) + "\n"
+    elif library_ran:
+        why_block += "\n## Library context supplied\n- none: the library check found no matching source (the models were told)\n"
+    check_block = ("\n## Synthesis check\n" + "\n".join(f"- ⚠ the synthesis mentions \"{f}\"; no model response contains it" for f in synth_flags) + "\n") if synth_flags else ""
     canonical = f"""---
 id: {session_id}
 title: {title}
@@ -1258,13 +1300,13 @@ prompt_label: {prompt_label}
 
 ## Prompt
 {prompt}
-
+{why_block}
 ## Responses
 {response_blocks}
 
 ## Synthesis
 {synth_block}
-"""
+{check_block}"""
     filepath = SESSIONS_DIR / filename
     try:
         filepath.write_text(canonical, encoding="utf-8")
@@ -2936,7 +2978,8 @@ def rag_query():
     """
     body = request.json or {}
     prompt_text = (body.get("prompt") or "").strip()
-    slm_model   = (body.get("slm_model") or "qwen2.5:0.5b").strip()
+    # v1.8.29: the page sends "model"; it used to be ignored (always 0.5b)
+    slm_model   = (body.get("slm_model") or body.get("model") or "qwen2.5:0.5b").strip()
 
     if not prompt_text:
         return jsonify({"error": "empty prompt"}), 400
@@ -3024,6 +3067,7 @@ def handle_prompt():
     if parent_session and ("/" in parent_session or "\\" in parent_session or ".." in parent_session
                            or not parent_session.endswith(".md") or not (SESSIONS_DIR / parent_session).exists()):
         parent_session = ""
+    why = re.sub(r"[ \t]+", " ", str(data.get("why") or "")).strip()[:1000]
 
     # ── Minimal session save — fires immediately before any model calls ────────
     # The prompt is the research gesture. If the stream dies (timeout, disconnect,
@@ -3033,7 +3077,8 @@ def handle_prompt():
     try:
         early_session_path = write_canonical_session(
             full_prompt, {}, "",
-            project=project_tag, writing=writing_tag, parent_session=parent_session
+            project=project_tag, writing=writing_tag, parent_session=parent_session, why=why,
+                        library_keys=None, library_ran=False, synth_flags=None
         )
     except Exception as e:
         import sys
@@ -3049,6 +3094,20 @@ def handle_prompt():
     rag_coverage   = (data.get("rag_coverage") or "").strip()
     prompt_local   = (f"{rag_context}\n\n{prompt}") if rag_context else prompt
     prompt_cloud   = (f"{rag_coverage}\n\n{prompt}") if rag_coverage else prompt
+
+    # v1.8.29: library grounding. Ticked refs go to EVERY model (local and
+    # cloud); when the check ran and nothing matched, the models are told so.
+    lib_files = [f for f in (data.get("library_refs") or []) if isinstance(f, str) and _pen_path(f)]
+    lib_ran = bool(data.get("library_check"))
+    lib_text, lib_keys = _grounding_block(lib_files, lib_ran)
+    if lib_text:
+        prompt_local = lib_text + "\n\n" + prompt_local
+        prompt_cloud = lib_text + "\n\n" + prompt_cloud
+    _now = datetime.now(timezone.utc).isoformat()
+    _sess = early_session_path.name if early_session_path else ""
+    _log_activity([{"ts": _now, "ref": f, "kind": "supplied", "project": project_tag, "writing": writing_tag, "session": _sess} for f in lib_files] +
+                  [{"ts": _now, "ref": f, "kind": "matched", "project": project_tag, "writing": writing_tag, "session": _sess}
+                   for f in (data.get("library_matched") or []) if isinstance(f, str) and _pen_path(f) and f not in lib_files])
 
     dynamic_local = [m for m in models if m.startswith("ollama:")]
     cloud_ordered = [m for m in MODEL_ORDER if m in models and m in CLOUD_MODELS]
@@ -3098,10 +3157,14 @@ def handle_prompt():
                 yield json.dumps({"event": "error", "model": model, "error": errors[model]}) + "\n"
 
         synthesis = ""
+        synth_flags = []
         if len(results) > 1:
             yield json.dumps({"event": "synthesis_start"}) + "\n"
             synthesis = run_synthesis(prompt, results, synthesis_model=synthesis_model, synth_mode=synth_mode)
             yield json.dumps({"event": "synthesis", "text": synthesis}) + "\n"
+            # v1.8.29: terms the synthesis attributes to models that none of them said
+            synth_flags = _synthesis_claim_check(synthesis, results, full_prompt)
+            yield json.dumps({"event": "synthesis_check", "flags": synth_flags}) + "\n"
 
         session_filename = None
         if results or early_session_path:
@@ -3110,7 +3173,8 @@ def handle_prompt():
                     # Update the early session file with full responses and synthesis
                     updated_path = write_canonical_session(
                         full_prompt, results, synthesis,
-                        project=project_tag, writing=writing_tag, parent_session=parent_session
+                        project=project_tag, writing=writing_tag, parent_session=parent_session, why=why,
+                        library_keys=lib_keys, library_ran=lib_ran, synth_flags=synth_flags
                     )
                     # Remove the early stub and use the full version
                     if updated_path and updated_path != early_session_path:
@@ -3119,7 +3183,8 @@ def handle_prompt():
                 elif results:
                     saved_path = write_canonical_session(
                         full_prompt, results, synthesis,
-                        project=project_tag, writing=writing_tag, parent_session=parent_session
+                        project=project_tag, writing=writing_tag, parent_session=parent_session, why=why,
+                        library_keys=lib_keys, library_ran=lib_ran, synth_flags=synth_flags
                     )
                     session_filename = saved_path.name if saved_path else None
                 else:
@@ -7282,32 +7347,226 @@ def synthesis_estimate():
     return jsonify({"estimate_s": round(med * 1.2), "raw_median_s": med, "count": count, "bucket": b, "runs": len(match)})
 
 
-@app.route("/api/sessions/<session_filename>/next", methods=["POST"])
-def session_what_next(session_filename):
-    """Researcher's self-report of what they did after a session (#43).
+# ─── Library grounding (v1.8.29) ─────────────────────────────────────────────
+# Raj, Dec 10 (6Rs council run): the council invented frameworks and
+# attributions while the library held the sources. Before every prompt the
+# library is checked; matches the researcher ticks go to every model as a
+# labelled [LIBRARY CONTEXT] block. Keywords are "the flags" (lightest
+# approved enrichment) and carry the most weight, with titles and the
+# researcher's own notes; abstracts are context, not search terms.
+# AI annotations are never sent: the library is what the researcher
+# recorded, and model text must not come back as the library's word.
 
-    Appends a dated line to "## What I did next" (created if missing). The
-    rest of the session file is untouched.
-    """
-    if "/" in session_filename or "\\" in session_filename or ".." in session_filename or not session_filename.endswith(".md"):
-        return jsonify({"error": "Invalid filename"}), 400
-    fp = (SESSIONS_DIR / session_filename).resolve()
-    if SESSIONS_DIR.resolve() not in fp.parents or not fp.exists():
-        return jsonify({"error": "Session not found"}), 404
-    text = re.sub(r"\s+", " ", str((request.json or {}).get("text") or "")).strip()[:2000]
+_STOP = set("""a about above after again against all also am an and any are as at be because been before being
+below between both but by can could did do does doing down during each few for from further had has have having he
+her here hers herself him himself his how i if in into is it its itself just me more most my myself no nor not now of
+off on once only or other our ours ourselves out over own same she should so some such than that the their theirs
+them themselves then there these they this those through to too under until up very was we were what when where
+which while who whom why will with would you your yours yourself yourselves key considerations consideration using
+use used applying apply research researchers study studies paper papers article approach approaches way ways
+think thinking need needs important help what's how's explain describe discuss compare given within across into
+something things thing make makes made being kind sort lens frame framing""".split())
+
+_ACTIVITY_LOG = HISTORY_DIR / "ref_activity.jsonl"
+
+
+def _log_activity(events: list):
+    """Append-only activity events (v1.8.29; display arrives in v1.8.30)."""
+    if not events:
+        return
+    try:
+        with open(_ACTIVITY_LOG, "a", encoding="utf-8") as fh:
+            for e in events:
+                fh.write(json.dumps(e, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _final_block(prompt: str) -> str:
+    """The question itself: the last +++ block (earlier blocks are context)."""
+    parts = re.split(r"\n\s*\+\+\+\s*\n", prompt or "")
+    return parts[-1] if parts else (prompt or "")
+
+
+def _prompt_terms(prompt: str) -> list:
+    q = _final_block(prompt)
+    terms = []
+    for ph in re.findall(r'"([^"]{3,60})"|“([^”]{3,60})”', q):
+        t = (ph[0] or ph[1]).strip().lower()
+        if t and t not in terms:
+            terms.append(t)
+    # "6Rs", "four R's", "7Rs": numbered-R frameworks are one family, so a
+    # question about one finds the others (Raj's 6Rs run vs Kirkness's 4Rs).
+    if re.search(_NUM_RS, q):
+        terms.append("§rs-framework")
+    words = re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9'’\-]*", q)
+    for w in words:
+        lw = w.lower().strip("'’-")
+        if len(lw) < 4 and not re.search(r"\d", lw) and not w.isupper():
+            continue
+        if lw in _STOP or lw.isdigit() or re.fullmatch(r"\d{1,2}r['’]?s", lw):
+            continue
+        if lw not in terms:
+            terms.append(lw)
+    # consecutive content-word pairs ("indigenous methods", "intellectual risk")
+    cw = [w.lower() for w in words if w.lower() not in _STOP and len(w) >= 4]
+    for a, b in zip(cw, cw[1:]):
+        bg = f"{a} {b}"
+        if bg not in terms:
+            terms.append(bg)
+    return terms[:40]
+
+
+_NUM_RS = re.compile(r"\b(\d{1,2}|two|three|four|five|six|seven|eight|nine|ten)\s*-?\s*R['’]?s\b", re.IGNORECASE)
+
+
+def _term_in(term: str, text: str) -> bool:
     if not text:
-        return jsonify({"error": "Nothing to save"}), 400
-    content = fp.read_text(encoding="utf-8")
-    line = f"- {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}: {text}"
-    if "\n## What I did next\n" in content:
-        head, tail = content.split("\n## What I did next\n", 1)
-        nxt = tail.find("\n## ")
-        sec, rest = (tail, "") if nxt < 0 else (tail[:nxt], tail[nxt:])
-        content = head + "\n## What I did next\n" + sec.rstrip() + "\n" + line + "\n" + rest
-    else:
-        content = content.rstrip() + "\n\n## What I did next\n" + line + "\n"
-    fp.write_text(content, encoding="utf-8")
-    return jsonify({"status": "saved", "line": line})
+        return False
+    if term == "§rs-framework":
+        return _NUM_RS.search(text) is not None
+    t = re.escape(term).replace(r"\ ", r"[\s\-]+")
+    # simple plural / stem tolerance on the last word
+    return re.search(r"(?<![\w])" + t + r"(?:e?s|al|ity|ies)?(?![\w])", text, re.IGNORECASE) is not None
+
+
+def _ai_like(text: str) -> bool:
+    """Annotation text that is model output (labelled or recognisable)."""
+    t = (text or "").strip()[:200].lower()
+    return bool(re.match(r"^(claude|chatgpt|gemini|gpt|model|ai)[:\s]|^(okay|ok|sure|certainly|here is|here's)\b", t)) or \
+        "critical annotation" in t[:80]
+
+
+def _library_check(prompt: str, project: str = "", writing: str = "", limit: int = 8) -> dict:
+    terms = _prompt_terms(prompt)
+    if not terms:
+        return {"terms": [], "matches": []}
+    scope = (project or writing or "").strip()
+    out = []
+    for r in read_all_references():
+        kw = " ".join(t.replace("-", " ") for t in normalise_keywords(r.get("keywords") or "").split(",")) \
+            if not _keywords_junk(r.get("keywords") or "") else ""
+        title = _decode_entities(r.get("title") or "")
+        notes = (r.get("user_notes") or "").strip()
+        abstract = (r.get("abstract") or "").strip()
+        score, why = 0.0, {}
+        for t in terms:
+            w = 1.5 if (" " in t or t.startswith("§")) else 1.0
+            for field, text, pts in (("keywords", kw, 3), ("title", title, 2), ("your notes", notes, 2)):
+                if _term_in(t, text):
+                    score += pts * w
+                    why.setdefault(field, []).append("numbered Rs" if t == "§rs-framework" else t)
+        abs_hits = [t for t in terms if _term_in(t, abstract)]
+        if len(abs_hits) >= 3:
+            score += 0.5 * len(abs_hits)
+            why["abstract"] = abs_hits[:5]
+        if score < 3:
+            continue
+        if scope and any(scope == l.split("|")[0].strip() for l in (r.get("conn_list") or [])):
+            score += 1
+        if abstract or notes:
+            score += 1   # can actually ground something: rank above title-only refs
+        ann = (r.get("annotation") or "").strip()
+        thin = []
+        if not abstract:
+            thin.append("no abstract — 🔧 Fix can look for one" if (_norm_doi(r.get("url_doi") or "") or r.get("isbn")) else "no abstract")
+        if not notes:
+            thin.append("no notes from you — add a line in Edit (only you can)")
+        if not abstract and not notes and ann:
+            thin.append("only an AI annotation — model text, not sent")
+        if "keywords" not in why and not kw:
+            thin.append("no keywords — the flag is missing, so later searches may not find it")
+        out.append({"file": r["_filename"], "key": r.get("export_key", ""), "title": title,
+                    "authors": r.get("authors", ""), "year": str(r.get("year") or ""),
+                    "status": r.get("verification_status", ""), "secondary": _is_secondary(r),
+                    "score": round(score, 1), "why": why, "thin": thin,
+                    "useful": bool(abstract or notes), "abstract_source": r.get("abstract_source", "")})
+    out.sort(key=lambda m: -m["score"])
+    return {"terms": terms, "matches": out[:limit]}
+
+
+def _grounding_block(files: list, check_ran: bool) -> tuple:
+    """([LIBRARY CONTEXT] text for the models, keys supplied)."""
+    refs = {r["_filename"]: r for r in read_all_references()}
+    parts, keys = [], []
+    for f in files[:10]:
+        r = refs.get(f)
+        if not r:
+            continue
+        key = r.get("export_key", "")
+        keys.append(key)
+        head = f"@{key} — {r.get('authors', '')} ({r.get('year', 'n.d.')}). {_decode_entities(r.get('title', ''))}"
+        meta = [r.get("verification_status") or "unverified"]
+        if _is_secondary(r):
+            meta.append("secondary: the researcher has not read it directly")
+        block = [head + f"  [{'; '.join(meta)}]"]
+        if (r.get("keywords") or "").strip() and not _keywords_junk(r.get("keywords") or ""):
+            block.append("  Keywords: " + r["keywords"])
+        ab = (r.get("abstract") or "").strip()
+        if ab:
+            src = r.get("abstract_source") or "source metadata"
+            block.append(f"  Abstract (from {src}): " + re.sub(r"\s+", " ", ab)[:1200])
+        nt = (r.get("user_notes") or "").strip()
+        if nt:
+            block.append("  Researcher's own notes: " + re.sub(r"\s+", " ", nt)[:800])
+        if not ab and not nt:
+            block.append("  (title only: no abstract or notes recorded)")
+        parts.append("\n".join(block))
+    if parts:
+        text = ("[LIBRARY CONTEXT — sources from the researcher's own library, chosen by the researcher]\n"
+                "Ground your answer in these sources where they are relevant and cite them by @key. "
+                "If you state something that is not in these sources, say it comes from general knowledge. "
+                "Do not invent frameworks, terms, lists or attributions. If a named framework is not described "
+                "in these sources and you are unsure of its origin or contents, say so plainly.\n\n"
+                + "\n\n".join(parts) + "\n[END LIBRARY CONTEXT]")
+        return text, keys
+    if check_ran:
+        return ("[LIBRARY CHECK — the researcher's library has no source matching this question. "
+                "Mark claims you cannot verify as unverified, and do not attribute frameworks, terms "
+                "or lists to authors unless you are sure.]"), []
+    return "", []
+
+
+@app.route("/api/library-check", methods=["POST"])
+def library_check_route():
+    """Matches for a prompt (no model, writes nothing)."""
+    d = request.json or {}
+    prompt = str(d.get("prompt") or "")[:8000]
+    if not prompt.strip():
+        return jsonify({"terms": [], "matches": []})
+    return jsonify(_library_check(prompt, str(d.get("project") or ""), str(d.get("writing") or "")))
+
+
+_MODEL_WORDS = {"DEEPSEEK", "QWEN", "MISTRAL", "COHERE", "GEMMA", "LLAMA", "GEMINI", "CLAUDE", "GPT", "HAIKU",
+                "CONSENSUS", "DIVERGENCE", "UNIQUE", "CONTRIBUTIONS", "ABSENT", "VOICES", "SURVIVED",
+                "DESTABILIZED", "STILL", "OPEN", "NOTE", "AI", "SOTL", "OK", "USA", "UK", "PDF", "DOI", "APA"}
+
+
+def _synthesis_claim_check(synthesis: str, results: dict, prompt: str) -> list:
+    """Terms the synthesis attributes to the models that no response contains.
+
+    Plain matching, no model: quoted terms and acronyms (3+ capitals) in the
+    synthesis are looked up in every response and the prompt.
+    """
+    if not synthesis or not results:
+        return []
+    pool = (" ".join(results.values()) + " " + (prompt or "")).lower()
+    cands = []
+    for q in re.findall(r'"([^"\n]{2,60})"|“([^”\n]{2,60})”', synthesis):
+        cands.append((q[0] or q[1]).strip())
+    body = "\n".join(l for l in synthesis.splitlines() if sum(c.islower() for c in l) > 3)   # skip ALL-CAPS headings
+    for a in re.findall(r"\b[A-Z]{3,}[a-z]?\b", body):
+        if a not in _MODEL_WORDS:
+            cands.append(a)
+    flags, seen = [], set()
+    for c in cands:
+        k = c.lower().strip(" .,:;")
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        if k not in pool:
+            flags.append(c)
+    return flags[:10]
 
 
 # ─── Trash (v1.8.22) ──────────────────────────────────────────────────────────

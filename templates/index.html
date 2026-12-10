@@ -192,6 +192,8 @@
     </div>
 
     <textarea id="prompt-input" placeholder="Enter your research question or prompt..."></textarea>
+    <input id="prompt-why" type="text" maxlength="1000" placeholder="Why I'm running this (optional) — saved with the session" title="Your reason for this session, in your words. Saved under &quot;Why I ran this&quot; in the session file; shown when you open the session." style="width:100%;box-sizing:border-box;margin-top:4px;font-size:11px;padding:4px 6px;border:1px solid var(--border);border-radius:3px;background:var(--bg);color:var(--text)">
+    <div id="library-panel" style="display:none;margin-top:4px;padding:5px 8px;border:1px solid var(--border);border-radius:3px;background:var(--bg)"></div>
     <div style="font-family:monospace;font-size:10px;color:var(--muted);margin:3px 0 4px;padding-left:2px">
       Tip: use <em style="color:var(--text);font-style:normal">+++</em> to stack context layers — everything before the last +++ informs, the final block is the prompt.
     </div>
@@ -879,7 +881,7 @@
       </div>
       <div><div class="field-label">Status</div><input class="field-input" id="ref-status" value="surfaced" readonly style="opacity:.7"></div>
     </div>
-    <div><div class="field-label">Themes — comma separated</div><input class="field-input" id="ref-themes" placeholder="comma separated — or leave empty: with a DOI, keywords are fetched from OpenAlex on save"></div>
+    <div><div class="field-label">Keywords — comma separated</div><input class="field-input" id="ref-themes" placeholder="comma separated — or leave empty: with a DOI, keywords are fetched from OpenAlex on save"></div>
     <div><div class="field-label">Annotation</div><textarea class="field-textarea" id="ref-annotation" placeholder="What does this source argue?"></textarea></div>
     <div><div class="field-label">Argument Connection</div><textarea class="field-textarea" id="ref-argument" placeholder="project-slug | how this source supports or challenges your argument&#10;writing-slug | specific relevance to this piece&#10;(slug must match a project or writing element)"></textarea></div>
   </div>
@@ -914,21 +916,20 @@
     <div class="edit-field" id="edit-accessed-row" style="display:none"><label>Accessed <span style="font-weight:normal;color:var(--muted);font-size:10px">— date you viewed the page; exported as urldate / accessed for styles that print it</span></label><input id="edit-accessed" type="date"></div>
     <div class="edit-field" id="edit-genre-row" style="display:none"><label>Genre</label><input id="edit-genre" type="text" list="genre-suggestions" placeholder="Master's thesis, PhD thesis, Technical report…"></div>
     <div class="edit-field"><label>DOI / URL</label><input id="edit-doi" type="text">
+      <!-- v1.8.28: the two DOI actions sit together: find one, then fill from it -->
       <div style="display:flex;gap:8px;align-items:center;margin-top:4px;flex-wrap:wrap">
-        <button type="button" class="btn-secondary" id="edit-find-doi-btn" style="font-size:10px" onclick="findDoi(editingFilename)" data-tooltip="Search CrossRef by title, author and year; you pick the match">🔎 Find DOI</button>
-        <label style="font-size:10px;color:var(--muted);cursor:pointer"><input type="checkbox" id="edit-doi-none" style="margin-right:4px">No DOI exists for this work (stops the "no DOI" warning)</label>
-        <span id="edit-find-doi-status" style="font-size:10px;color:var(--muted)"></span>
+        <button type="button" class="btn-secondary" id="edit-find-doi-btn" style="font-size:10px" onclick="findDoi(editingFilename)" data-tooltip="Search CrossRef, OpenAlex and Semantic Scholar by title, author and year; you pick the match">🔎 Find DOI</button>
+        <button type="button" class="btn-secondary" id="edit-doi-refetch-btn" style="font-size:10px" onclick="doiRefetch(editingFilename)" data-tooltip="Fills blank fields from the DOI: citation fields (journal, volume, issue, pages, publisher, ISBN) from CrossRef, and keywords from OpenAlex when the keywords field is empty. Never changes a filled field unless Override existing is ticked.">&#x1F504; Enrich from DOI</button>
+        <label style="font-size:10px;color:var(--muted);cursor:pointer"><input type="checkbox" id="edit-doi-refetch-force" style="margin-right:4px">Override existing</label>
       </div>
+      <div style="font-size:10px;color:var(--muted);margin-top:3px"><span id="edit-doi-refetch-status">fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex)</span> <span id="edit-find-doi-status"></span></div>
+      <label style="font-size:10px;color:var(--muted);cursor:pointer;display:block;margin-top:3px"><input type="checkbox" id="edit-doi-none" style="margin-right:4px">No DOI exists for this work (stops the "no DOI" warning)</label>
       <div id="edit-find-doi-results" style="display:none;margin-top:6px;border:1px solid var(--border);border-radius:4px;padding:8px;background:var(--bg);max-height:260px;overflow-y:auto"></div>
     </div>
     <div class="edit-field" id="edit-isbn-row" style="display:none"><label>ISBN <span style="font-weight:normal;color:var(--muted);font-size:10px">— of the edition you read (page numbers follow the edition). Used for duplicate checks and book subject headings.</span></label>
       <div style="display:flex;gap:6px;align-items:center"><input id="edit-isbn" type="text" placeholder="978… or 10 digits" style="flex:1">
       <button class="btn-secondary" style="font-size:10px" onclick="findIsbn(editingFilename, document.getElementById('edit-isbn-results'))" data-tooltip="Search Open Library: pick the work, then the edition. Saves only the ISBN you pick.">Find ISBN</button></div>
       <div id="edit-isbn-results" style="display:none;margin-top:6px;border:1px solid var(--border);border-radius:4px;padding:8px;background:var(--bg);max-height:280px;overflow-y:auto"></div>
-    </div>
-    <div class="edit-field" style="display:flex;gap:12px;align-items:flex-end">
-      <div style="flex:1"><label style="cursor:pointer"><input type="checkbox" id="edit-secondary" style="margin-right:4px">Secondary citation (not read directly)</label></div>
-      <div style="flex:1"><label>Cited via <span style="font-weight:normal;color:var(--muted);font-size:10px">— cite key of the source you read</span></label><input id="edit-cited-via" type="text" list="cite-key-suggestions"></div>
     </div>
     <datalist id="genre-suggestions"><option value="Master's thesis"><option value="PhD thesis"><option value="Technical report"><option value="Working paper"></datalist>
     <datalist id="cite-key-suggestions"></datalist>
@@ -942,10 +943,9 @@
       <div style="flex:1"><label>Pages</label><input id="edit-pages" type="text" placeholder="e.g. 45–67"></div>
       <div style="flex:2"><label>Publisher</label><input id="edit-publisher" type="text"></div>
     </div>
-    <div class="edit-field">
-      <button class="btn-secondary" id="edit-doi-refetch-btn" style="font-size:10px" onclick="doiRefetch(editingFilename)" data-tooltip="Fills blank fields from the DOI: citation fields (journal, volume, issue, pages, publisher, ISBN) from CrossRef, and keywords from OpenAlex when the keywords field is empty. Never changes a filled field unless Override existing is ticked.">&#x1F504; Enrich from DOI</button>
-      <label style="font-size:10px;color:var(--muted);margin-left:8px;cursor:pointer"><input type="checkbox" id="edit-doi-refetch-force" style="margin-right:4px">Override existing</label>
-      <span id="edit-doi-refetch-status" style="font-size:10px;color:var(--muted);margin-left:8px">fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex)</span>
+    <div class="edit-field" style="display:flex;gap:12px;align-items:flex-end">
+      <div style="flex:1"><label style="cursor:pointer"><input type="checkbox" id="edit-secondary" style="margin-right:4px">Secondary citation (not read directly)</label></div>
+      <div style="flex:1"><label>Cited via <span style="font-weight:normal;color:var(--muted);font-size:10px">— cite key of the source you read</span></label><input id="edit-cited-via" type="text" list="cite-key-suggestions"></div>
     </div>
     <div class="edit-field" style="display:flex;gap:12px">
       <div style="flex:1"><label>Status</label>
