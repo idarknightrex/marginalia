@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.30.1210-2337
+Marginalia — app.py  v1.8.30.1212-1745
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,15 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.30 patch 1212-1745:
+  - Response highlighting walks text nodes (one pattern per colour). The
+    old per-term replace over card HTML also matched inside the <mark
+    style="…"> tags it had inserted; harmless while the reference list was
+    always empty, but once 1.8.30 fixed that list it injected hundreds of
+    marks into tag attributes.
+  - References: activity window defaults to all time, labelled "↑ counts"
+    and explained as never hiding references (Raj).
 
 v1.8.30 changes (even: security audit) — Gemini, grounding part 2, weights:
   - Python 3.12 venv on Solaris (Dec 10; old 3.9 venv kept as .venv-py39).
@@ -386,7 +395,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.30.1210-2337"
+APP_VERSION = "1.8.30.1212-1745"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.

@@ -738,7 +738,7 @@ function _weightScope() {
   const s = (document.getElementById('ref-project-filter')?.value || '').trim();
   return (s && s !== '__none__') ? s : '';
 }
-function _activityDays() { return parseInt(document.getElementById('ref-activity-window')?.value || '30', 10); }
+function _activityDays() { return parseInt(document.getElementById('ref-activity-window')?.value || '0', 10); }   // default: all time (Raj)
 async function loadActivity() {
   const scope = _weightScope(), days = _activityDays();
   try {
@@ -3919,6 +3919,38 @@ function extractSurnames(authorsString) {
   return surnames;
 }
 
+// Wrap every whole-word match of `terms` in text nodes of `root` in a <mark>.
+// Text already inside a <mark> is left alone; markup is never re-scanned.
+function _markTermsIn(root, terms, style) {
+  const list = [...new Set((terms || []).map(t => String(t || '').trim()).filter(t => t.length >= 3))]
+    .sort((a, b) => b.length - a.length).slice(0, 3000);
+  if (!list.length || !root) return;
+  const re = new RegExp('\\b(' + list.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')\\b', 'gi');
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: n => (n.parentNode && n.parentNode.closest && n.parentNode.closest('mark')) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  nodes.forEach(node => {
+    const text = node.nodeValue;
+    re.lastIndex = 0;
+    if (!re.test(text)) return;
+    re.lastIndex = 0;
+    const frag = document.createDocumentFragment();
+    let last = 0, m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const mk = document.createElement('mark');
+      mk.style.cssText = style;
+      mk.textContent = m[0];
+      frag.appendChild(mk);
+      last = m.index + m[0].length;
+      if (m[0].length === 0) re.lastIndex++;
+    }
+    if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+    node.parentNode.replaceChild(frag, node);
+  });
+}
+
 // ── Author/reference highlighting in model responses ─────────────────────────
 async function highlightAuthorsInResponses() {
   try {
@@ -3963,52 +3995,34 @@ async function highlightAuthorsInResponses() {
       'metacognition','self-efficacy',
     ].filter(c => !libraryConceptsSet.has(c));
 
-    // Highlight in all response cards
+    // v1.8.30 patch: highlight by walking text nodes with one pattern per
+    // colour. The old code ran one string replace per term over the card's
+    // HTML, so later terms also matched inside the <mark style="…"> tags it
+    // had just inserted ("color", "style", "border", "background"…). Once
+    // 1.8.30 fixed the empty reference list, ~600 surnames plus every keyword
+    // went through that loop and the markup grew until the tab froze.
+    const conceptStoplist = new Set([
+      'learning','teaching','research','practice','knowledge','theory',
+      'student','students','teacher','teachers','education','educational',
+      'social','cultural','human','people','world','study','studies',
+      'approach','process','experience','context','system','systems',
+      'model','models','method','methods','analysis','framework',
+      'based','using','through','within','across','about','their',
+      'these','those','other','which','where','while','after',
+      'understanding','development','thinking','reading','writing',
+      'academic','university','school','course','class','program',
+      'data','results','findings','evidence','review','literature',
+    ]);
+    const concepts = [...libraryConceptsSet].filter(c => c.length >= 5 && !conceptStoplist.has(c));
+    const passes = [
+      { terms: [...surnames], style: 'background:rgba(200,146,42,0.25);color:var(--accent);border-radius:2px;padding:0 2px' },
+      { terms: concepts, style: 'background:rgba(61,139,55,0.15);color:#3d8b37;border-radius:2px;padding:0 2px' },
+      { terms: coreConceptsNotInLibrary, style: 'background:rgba(201,66,98,0.15);color:#c94262;border-radius:2px;padding:0 2px' },
+    ];
     document.querySelectorAll('.response-text').forEach(el => {
       if (el.dataset.highlighted) return;
       el.dataset.highlighted = '1';
-      let html = el.innerHTML;
-
-      // Author surnames — amber
-      surnames.forEach(s => {
-        const escaped = s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const re = new RegExp(`\\b(${escaped})\\b`, 'gi');
-        html = html.replace(re, `<mark style="background:rgba(200,146,42,0.25);color:var(--accent);border-radius:2px;padding:0 2px">$1</mark>`);
-      });
-
-      // Library concepts (tags/themes) — green tint
-      libraryConceptsSet.forEach(c => {
-        if (c.length < 5) return;  // skip short noise
-        // Stoplist: high-frequency academic words too generic to signal anything.
-        // A highlight on "learning" fires on every response and means nothing.
-        // Same principle as the rose candidate skip list -- length alone doesn't
-        // distinguish "enactivism" from "learning".
-        const conceptStoplist = new Set([
-          'learning','teaching','research','practice','knowledge','theory',
-          'student','students','teacher','teachers','education','educational',
-          'social','cultural','human','people','world','study','studies',
-          'approach','process','experience','context','system','systems',
-          'model','models','method','methods','analysis','framework',
-          'based','using','through','within','across','about','their',
-          'these','those','other','which','where','while','after',
-          'understanding','development','thinking','reading','writing',
-          'academic','university','school','course','class','program',
-          'data','results','findings','evidence','review','literature',
-        ]);
-        if (conceptStoplist.has(c)) return;
-        const escaped = c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const re = new RegExp(`\\b(${escaped})\\b`, 'gi');
-        html = html.replace(re, `<mark style="background:rgba(61,139,55,0.15);color:#3d8b37;border-radius:2px;padding:0 2px">$1</mark>`);
-      });
-
-      // Core concepts not in library — rose tint, signals gap
-      coreConceptsNotInLibrary.forEach(c => {
-        const escaped = c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const re = new RegExp(`\\b(${escaped})\\b`, 'gi');
-        html = html.replace(re, `<mark style="background:rgba(201,66,98,0.15);color:#c94262;border-radius:2px;padding:0 2px">$1</mark>`);
-      });
-
-      el.innerHTML = html;
+      passes.forEach(p => _markTermsIn(el, p.terms, p.style));
     });
   } catch(e) {}
 }

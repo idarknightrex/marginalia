@@ -446,11 +446,11 @@
           <option value="anchor-quiet">anchor, but quiet</option>
           <option value="context-busy">context, but busy</option>
         </select>
-        <select id="ref-activity-window" title="Activity window for the ↑ chips, the seeing-action sort and the quiet/busy filters" style="padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px;width:110px" onchange="loadActivity().then(filterRefs)">
-          <option value="7">activity: 7 d</option>
-          <option value="30" selected>activity: 30 d</option>
-          <option value="90">activity: 90 d</option>
-          <option value="0">activity: all</option>
+        <select id="ref-activity-window" title="How far back the ↑ activity counts on each card look (and the seeing-action sort and quiet/busy filters). It never hides references." style="padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px;width:150px" onchange="loadActivity().then(filterRefs)">
+          <option value="0" selected>↑ counts: all time</option>
+          <option value="90">↑ counts: 90 days</option>
+          <option value="30">↑ counts: 30 days</option>
+          <option value="7">↑ counts: 7 days</option>
         </select>
         <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="resetAllRefFilters()">Clear all</button>
       </div>
