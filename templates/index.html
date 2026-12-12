@@ -412,7 +412,19 @@
           <button class="format-btn"        data-sev="critical" onclick="setAuditSev(this)" style="color:#c84b4b">Critical</button>
           <button class="format-btn"        data-sev="warning"  onclick="setAuditSev(this)" style="color:#c9a832">Warning</button>
           <button class="format-btn"        data-sev="noise"    onclick="setAuditSev(this)" style="color:var(--muted)">Noise</button>
+          <button class="format-btn"        data-sev="apa"      onclick="setAuditSev(this)" style="color:var(--muted)" title="APA 7 checks only. Quiet (info) until a Writing file cites the reference.">APA 7</button>
         </div>
+        <!-- v1.8.31: words APA output keeps capitalized -->
+        <details id="apa-keep-details" style="margin-bottom:8px;font-family:monospace;font-size:10px;color:var(--muted)" ontoggle="if(this.open)loadApaKeepWords()">
+          <summary style="cursor:pointer">APA: names kept capitalized in titles</summary>
+          <div style="margin-top:6px;line-height:1.5">Zettlr prints every title in sentence case and lowercases any word it is not told is a name. Marginalia already keeps acronyms (SoTL, AI), the capitals you kept in titles you wrote in sentence case, and a starter list of names. Add the rest here, one per line or separated by commas (e.g. Anishinaabe, Membertou, Two-Eyed Seeing).</div>
+          <textarea id="apa-keep-words" rows="4" style="width:100%;margin-top:6px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;font-family:monospace;font-size:11px;padding:6px"></textarea>
+          <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
+            <button class="btn-secondary" style="font-size:10px" onclick="saveApaKeepWords(this)">Save list</button>
+            <span id="apa-keep-status"></span>
+          </div>
+          <div id="apa-keep-learned" style="margin-top:6px;line-height:1.5"></div>
+        </details>
         <div id="audit-result"></div>
       </div>
     </div>
@@ -918,7 +930,8 @@
         <button type="button" class="btn-secondary" style="font-size:9px;padding:1px 6px;margin-right:6px" onclick="wrapAuthorInstitution('edit-authors')" data-tooltip="Wrap the selected name (or the whole field, if one author) in braces">{ } institution</button>
         Institution as author (university, government, commission, society): wrap the whole name in braces, e.g. <b>{Truth and Reconciliation Commission of Canada}</b>.
         Without braces it is read as a person, so citations print "Saskatchewan, U. of." and an "and" inside the name splits it in two. People stay <b>Surname, Given</b>; separate authors with <b>;</b>
-      </div></div>
+      </div>
+      <label id="edit-aae-row" style="font-size:10px;color:var(--muted);cursor:pointer;display:none;margin-top:3px"><input type="checkbox" id="edit-authors-are-editors" style="margin-right:4px" onchange="updateTypeFields('edit')">These people are the book's editors (an edited book: prints "Bresler, L. (Ed.).")</label></div>
     <div class="edit-field" style="display:flex;gap:12px">
       <div style="flex:1"><label>Year</label><input id="edit-year" type="text"></div>
       <div style="flex:2"><label>Type</label>
@@ -958,6 +971,20 @@
     <div class="edit-field" style="display:flex;gap:12px">
       <div style="flex:1"><label>Pages</label><input id="edit-pages" type="text" placeholder="e.g. 45–67"></div>
       <div style="flex:2"><label>Publisher</label><input id="edit-publisher" type="text"></div>
+    </div>
+    <!-- v1.8.31: APA 7 elements. Rows show for the types that use them, or when filled. -->
+    <div class="edit-field" id="edit-editors-row" style="display:none"><label>Editors <span style="font-weight:normal;color:var(--muted);font-size:10px">— of the book or proceedings the chapter or paper is in. Surname, Given; separate with ;</span></label><input id="edit-editors" type="text" placeholder="Hayhoe, Ruth; Pan, Julia"></div>
+    <div class="edit-field" id="edit-event-row" style="display:none">
+      <div style="display:flex;gap:12px">
+        <div style="flex:3"><label>Conference name</label><input id="edit-event-title" type="text" placeholder="ISSOTL 2024 Conference"></div>
+        <div style="flex:2"><label>Place</label><input id="edit-event-place" type="text" placeholder="Kelowna, BC, Canada"></div>
+        <div style="flex:2"><label>Dates</label><input id="edit-event-date" type="text" placeholder="2024-10-23/2024-10-26"></div>
+      </div>
+      <div style="font-size:10px;color:var(--muted);margin-top:3px">A talk or poster that was not published: APA prints the dates of the whole conference, its name and place. A paper published in proceedings uses Journal / Venue (the proceedings) instead.</div>
+    </div>
+    <div class="edit-field" style="display:flex;gap:12px">
+      <div style="flex:1;display:none" id="edit-artno-row"><label>Article number <span style="font-weight:normal;color:var(--muted);font-size:10px">— when there are no pages (prints "Article e0349778")</span></label><input id="edit-article-number" type="text"></div>
+      <div style="flex:1;display:none" id="edit-orig-row"><label>Original year <span style="font-weight:normal;color:var(--muted);font-size:10px">— a translation or reprint: cites as (1970/2000)</span></label><input id="edit-original-year" type="text" placeholder="1970"></div>
     </div>
     <div class="edit-field" style="display:flex;gap:12px;align-items:flex-end">
       <div style="flex:1"><label style="cursor:pointer"><input type="checkbox" id="edit-secondary" style="margin-right:4px">Secondary citation (not read directly)</label></div>

@@ -1231,8 +1231,30 @@ function renderRefs() {
         cardAuditReasons.textContent = '◆ ' + shown.slice(0, 3).map(i => short(i.reason)).join(' · ') + (shown.length > 3 ? ' · +' + (shown.length - 3) + ' more (hover the badge)' : '');
       }
     }
+    // v1.8.31: APA 7 chip. Quiet (grey) until a Writing file cites the ref,
+    // then amber (missing or capitalization) or red (prints wrong).
+    let cardApaReasons = null;
+    const apa = Array.isArray(ref.apa) ? ref.apa : [];
+    if (apa.length) {
+      const APA_COLORS = { critical: '#c0392b', warning: '#c9a832', info: '#888' };
+      const lvl = ref.apa_worst || 'info';
+      const apEl = document.createElement('span');
+      apEl.style.cssText = `font-family:monospace;font-size:9px;color:${APA_COLORS[lvl] || '#888'};cursor:help`;
+      const cited = (ref.cited_in || []).length;
+      apEl.textContent = 'APA ' + apa.length + (cited ? ' · cited' : '');
+      apEl.title = (cited ? 'Cited in: ' + ref.cited_in.join(', ') + '\n' : 'Not cited in any Writing file yet — these become warnings once it is.\n')
+                 + apa.map(i => '• ' + i.reason).join('\n');
+      badgeGroup.appendChild(apEl);
+      if (cited && (lvl === 'warning' || lvl === 'critical')) {
+        cardApaReasons = document.createElement('div');
+        cardApaReasons.style.cssText = 'font-family:monospace;font-size:9px;color:' + (APA_COLORS[lvl] || '#888') + ';margin-top:4px;line-height:1.5';
+        const short = r => r.split(' — ')[0].replace(/^prints in sentence case: /, 'prints as: ');
+        cardApaReasons.textContent = 'APA · ' + apa.slice(0, 2).map(i => short(i.reason)).join(' · ') + (apa.length > 2 ? ' · +' + (apa.length - 2) + ' more' : '');
+      }
+    }
     topRow.appendChild(left);
     if (cardAuditReasons) left.appendChild(cardAuditReasons);
+    if (cardApaReasons) left.appendChild(cardApaReasons);
     topRow.appendChild(badgeGroup);
     card.appendChild(topRow);
 
@@ -1709,6 +1731,29 @@ async function runLibraryAudit() {
   btn.textContent = 'Run'; btn.disabled = false;
 }
 
+// v1.8.31: the researcher's list of names APA output keeps capitalized
+async function loadApaKeepWords() {
+  try {
+    const d = await (await fetch('/api/apa/keep-words')).json();
+    document.getElementById('apa-keep-words').value = (d.words || []).join('\n');
+    const l = document.getElementById('apa-keep-learned');
+    if (l) l.textContent = 'Already kept, learned from your sentence-case titles: ' + ((d.learned || []).join(', ') || 'none yet') +
+      (d.word_list ? '' : ' · (this machine has no word list, so unknown names are not guessed)');
+  } catch (e) {}
+}
+async function saveApaKeepWords(btn) {
+  const st = document.getElementById('apa-keep-status');
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/apa/keep-words', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ words: document.getElementById('apa-keep-words').value }) });
+    const d = await r.json();
+    document.getElementById('apa-keep-words').value = (d.words || []).join('\n');
+    if (st) { st.textContent = '✓ saved (' + (d.words || []).length + ') — applies to the next export'; st.style.color = 'var(--accent)'; }
+  } catch (e) { if (st) { st.textContent = 'save failed'; st.style.color = '#c84b4b'; } }
+  btn.disabled = false;
+}
+
 // ── renderAuditTable ──────────────────────────────────────────────────────────
 // Builds the Library Health audit table: one row per ref with issues,
 // filterable by severity (critical / warning / noise).  Each row shows
@@ -1717,7 +1762,10 @@ function renderAuditTable() {
   const result = document.getElementById('audit-result');
   const rows   = _auditSev === 'all'
     ? _auditData
-    : _auditData.filter(r => r.worst === _auditSev || r.issues.some(i => i.severity === _auditSev));
+    : _auditSev === 'apa'
+      ? _auditData.filter(r => r.issues.some(i => String(i.field || '').startsWith('APA')))
+                  .map(r => Object.assign({}, r, { issues: r.issues.filter(i => String(i.field || '').startsWith('APA')) }))
+      : _auditData.filter(r => r.worst === _auditSev || r.issues.some(i => i.severity === _auditSev));
 
   if (!rows.length) {
     result.style.display = 'block';
@@ -1943,6 +1991,15 @@ function updateTypeFields(prefix) {
   if (acc) acc.style.display = (type === 'web' || (document.getElementById(prefix + '-accessed')?.value || '')) ? '' : 'none';
   const lbl = document.getElementById(prefix + '-issue-label');
   if (lbl) lbl.textContent = type === 'report' ? 'Report no.' : 'Issue';
+  // v1.8.31: APA 7 elements, by type (always shown when already filled)
+  const val = id => (document.getElementById(prefix + '-' + id)?.value || '').trim();
+  const show = (id, on) => { const r = document.getElementById(prefix + '-' + id); if (r) r.style.display = on ? '' : 'none'; };
+  const conf = ['conference', 'conference paper', 'conference presentation', 'keynote', 'talk', 'poster'].includes(type);
+  show('editors-row', ['chapter', 'conference', 'conference paper'].includes(type) || !!val('editors'));
+  show('event-row', conf || !!(val('event-title') || val('event-place') || val('event-date')));
+  show('artno-row', ['journal', 'journal article'].includes(type) || !!val('article-number'));
+  show('orig-row', ['book', 'chapter', 'essay', 'other'].includes(type) || !!val('original-year'));
+  show('aae-row', type === 'book' || !!document.getElementById(prefix + '-authors-are-editors')?.checked);
 }
 
 function fillCiteKeySuggestions() {
@@ -1981,6 +2038,12 @@ function openEditModal(ref, runAnnotate) {
   setSelectSafe('edit-status',  ref.verification_status, 'surfaced');
   setSelectSafe('edit-holding', ref.physical_holding,    'none');
   document.getElementById('edit-genre').value              = ref.genre || '';
+  // v1.8.31: APA 7 elements
+  [['edit-editors', 'editors'], ['edit-event-title', 'event_title'], ['edit-event-place', 'event_place'],
+   ['edit-event-date', 'event_date'], ['edit-article-number', 'article_number'], ['edit-original-year', 'original_year']]
+    .forEach(([id, k]) => { const el = document.getElementById(id); if (el) el.value = ref[k] || ''; });
+  const _aae = document.getElementById('edit-authors-are-editors');
+  if (_aae) _aae.checked = String(ref.authors_are_editors || '').toLowerCase() === 'true';
   // <input type=date> only accepts YYYY-MM-DD; a partial date stays visible in the tooltip
   const _acc = (ref.accessed || '').trim();
   editingAccessed = _acc;
@@ -2056,6 +2119,14 @@ async function saveEdit() {
     doi_none:           document.getElementById('edit-doi-none').checked ? 'true' : '',
     cited_via:          document.getElementById('edit-cited-via').value.trim(),
     isbn:               (document.getElementById('edit-isbn')?.value || '').trim(),
+    // v1.8.31: APA 7 elements
+    editors:            (document.getElementById('edit-editors')?.value || '').trim(),
+    event_title:        (document.getElementById('edit-event-title')?.value || '').trim(),
+    event_place:        (document.getElementById('edit-event-place')?.value || '').trim(),
+    event_date:         (document.getElementById('edit-event-date')?.value || '').trim(),
+    article_number:     (document.getElementById('edit-article-number')?.value || '').trim(),
+    original_year:      (document.getElementById('edit-original-year')?.value || '').trim(),
+    authors_are_editors: document.getElementById('edit-authors-are-editors')?.checked ? 'true' : '',
   };
   // Belt and braces for the type-wipe bug: never send an empty type.
   if (!payload.source_type) delete payload.source_type;
@@ -2876,6 +2947,9 @@ async function loadWriting() {
     return;
   }
   list.innerHTML = '';
+  // v1.8.31: reference check per piece — APA problems of the refs it cites
+  let refcheck = {};
+  try { refcheck = await (await fetch('/api/writing/refcheck')).json(); } catch (e) { refcheck = {}; }
   data.forEach(w => {
     const card = document.createElement('div');
     card.style.cssText = 'border:1px solid var(--border);border-radius:6px;padding:14px 16px;margin-bottom:10px;background:var(--surface)';
@@ -2904,8 +2978,67 @@ async function loadWriting() {
     } else {
       card.appendChild(top); card.appendChild(meta);
     }
+    const rc = refcheck[w.slug || (w._filename || '').replace(/\.md$/, '')];
+    if (rc) card.appendChild(renderWritingRefcheck(rc));
     list.appendChild(card);
   });
+}
+
+// v1.8.31: "this needs attention" grows as a piece cites more references.
+// Every APA problem of a cited ref is a warning here; anything that prints
+// wrong (pasted citation, duplicate, broken link, secondary @-cited) is
+// critical, and so is an @key no reference answers to (Pandoc prints ???).
+function renderWritingRefcheck(rc) {
+  const box = document.createElement('div');
+  box.style.cssText = 'margin-top:8px;font-family:monospace;font-size:10px;color:var(--muted)';
+  const n = (rc.cited || []).length, unk = (rc.unknown_keys || []).length, att = rc.attention || 0;
+  if (!n && !unk) { box.textContent = 'References: none cited yet'; return box; }
+  const head = document.createElement('div');
+  head.style.cursor = (att || unk) ? 'pointer' : 'default';
+  const col = unk || (rc.cited || []).some(x => x.worst === 'critical') ? '#c0392b' : (att ? '#c9a832' : 'var(--accent)');
+  head.innerHTML = 'References: ' + n + ' cited · <span style="color:var(--accent)">' + (n - att) + ' clean</span>' +
+    (att ? ' · <span style="color:' + col + '">' + att + ' need attention</span>' : '') +
+    (unk ? ' · <span style="color:#c0392b">' + unk + ' key' + (unk > 1 ? 's' : '') + ' not in the library</span>' : '') +
+    ((att || unk) ? ' <span style="opacity:.7">▾</span>' : '');
+  box.appendChild(head);
+  if (!att && !unk) return box;
+  const body = document.createElement('div');
+  body.style.cssText = 'display:none;margin-top:6px;border-top:1px solid var(--border);padding-top:6px';
+  head.onclick = () => { body.style.display = body.style.display === 'none' ? 'block' : 'none'; };
+  (rc.unknown_keys || []).forEach(k => {
+    const d = document.createElement('div');
+    d.style.cssText = 'color:#c0392b;margin-bottom:4px';
+    d.textContent = '✖ @' + k + ' — no reference has this key; Zettlr prints it as ???';
+    body.appendChild(d);
+  });
+  const SEV = { critical: '#c0392b', warning: '#c9a832' };
+  (rc.cited || []).filter(x => x.worst === 'warning' || x.worst === 'critical')
+    .sort((a, b) => (a.worst === 'critical' ? 0 : 1) - (b.worst === 'critical' ? 0 : 1))
+    .forEach(x => {
+      const row = document.createElement('div');
+      row.style.cssText = 'margin-bottom:6px';
+      const t = document.createElement('div');
+      t.style.cssText = 'color:var(--text)';
+      t.textContent = '@' + x.key + ' · ' + String(x.title || '').slice(0, 70) + (String(x.title || '').length > 70 ? '…' : '') + ' ';
+      const fix = document.createElement('button');
+      fix.className = 'ref-action'; fix.style.cssText = 'font-size:9px;padding:0 5px;margin-left:4px';
+      fix.textContent = 'Fix'; fix.onclick = () => openFix(x.filename);
+      const go = document.createElement('button');
+      go.className = 'ref-action'; go.style.cssText = 'font-size:9px;padding:0 5px;margin-left:4px';
+      go.textContent = '→'; go.title = 'Find in References';
+      go.onclick = () => auditOpenRef(x.filename, x.title || '');
+      t.appendChild(fix); t.appendChild(go);
+      row.appendChild(t);
+      x.issues.filter(i => i.severity === 'warning' || i.severity === 'critical').forEach(i => {
+        const d = document.createElement('div');
+        d.style.cssText = 'color:' + (SEV[i.severity] || 'var(--muted)') + ';padding-left:10px';
+        d.textContent = (i.severity === 'critical' ? '✖ ' : '◆ ') + String(i.reason || '').replace(/^review: /, '');
+        row.appendChild(d);
+      });
+      body.appendChild(row);
+    });
+  box.appendChild(body);
+  return box;
 }
 
 let _editingWritingSlug = null;
@@ -4144,6 +4277,10 @@ async function renderSynthesisRefsChunk(promptText, responsesText, synthesisText
     const roseContextMap = {};
 
     const allResponseSentences = (responsesText + ' ' + synthesisText).split(/[.!?]+/);
+    // v1.8.31: a capitalized word that also appears in lowercase in the
+    // answers is a concept (Relevance, Relationships in a list of the Rs),
+    // not a person, unless a citation pattern names it as an author.
+    const lowerSeen = new Set((fullText.match(/\b[a-z][a-z\-]{3,}\b/g) || []));
     const tokens = (responsesText + ' ' + synthesisText).match(/\b[A-Z][a-z]{3,}(?:-[A-Z][a-z]{2,})?\b/g) || [];
 
     tokens.forEach(t => {
@@ -4205,7 +4342,8 @@ async function renderSynthesisRefsChunk(promptText, responsesText, synthesisText
       const isConceptBySignal = !!conceptSignalWeight[tl];
       const isAuthorBySignal  = !!authorSignalWeight[tl];
 
-      if (CONCEPT_SUFFIXES.test(tl) || KNOWN_CONCEPTS.has(tl) || (isConceptBySignal && !isAuthorBySignal)) {
+      if (CONCEPT_SUFFIXES.test(tl) || KNOWN_CONCEPTS.has(tl) || (isConceptBySignal && !isAuthorBySignal) ||
+          (lowerSeen.has(tl) && !isAuthorBySignal)) {
         roseConcepts[tl] = (roseConcepts[tl] || 0) + 1 + (conceptSignalWeight[tl] || 0);
       } else {
         // Apply author signal boost
@@ -5820,22 +5958,9 @@ async function applySettingsDefaults() {
   } catch(e) {}
 }
 
-// ── RAG intent classification + pre-send firing ──────────────────────────────
-// Detects temporal/factual markers in the prompt before firing DDG.
-// Only fires if the rag-enable checkbox is checked.
-const RAG_TEMPORAL_PATTERNS = [
-  /\b(today|yesterday|this (morning|afternoon|evening|week|month|year))\b/i,
-  /\b(current(ly)?|right now|at the moment|as of|latest|recent(ly)?)\b/i,
-  /\b(who is|what is|where is|where was|who was|what happened)\b/i,
-  /\b(prime minister|president|premier|leader|ceo|minister)\b/i,
-  /\b(news|announced|released|published|elected|resigned|appointed)\b/i,
-  /\b(this \w+ (said|announced|proposed|released))\b/i,
-];
-
-function _ragShouldFire(prompt) {
-  return RAG_TEMPORAL_PATTERNS.some(re => re.test(prompt));
-}
-
+// ── RAG status ─────────────────────────────────────────────────────────────
+// v1.8.31: RAG_TEMPORAL_PATTERNS / _ragShouldFire removed (dead since RAG
+// became an explicit checkbox).
 function _ragSetStatus(msg, active) {
   const el = document.getElementById('rag-status-label');
   if (!el) return;
@@ -6121,9 +6246,11 @@ function _citeAPA(ref) {
   const E = s => escHtml(String(s || '').trim());
   const I = s => '<i>' + E(s) + '</i>';
   const type = String(ref.source_type || '').toLowerCase();
-  const auth = _apaAuthors(ref.authors);
+  const aae  = String(ref.authors_are_editors || '').toLowerCase() === 'true';
+  const auth = _apaAuthors(ref.authors) + (aae && ref.authors ? (String(ref.authors).includes(';') ? ' (Eds.)' : ' (Ed.)') : '');
   const year = '(' + (String(ref.year || '').trim() || 'n.d.') + ').';
-  const title = String(ref.title || 'Untitled').trim();
+  // v1.8.31: the sentence-case title Zettlr will print (server-side rule)
+  const title = String(ref.apa_title || ref.title || 'Untitled').trim();
   const italicTitle = ['book', 'report', 'thesis', 'web', 'audiobook', 'dataset'].includes(type);
   let t = italicTitle ? _endDot(I(title)) : E(_endDot(title));
   if (type === 'thesis') {
@@ -6133,9 +6260,11 @@ function _citeAPA(ref) {
   const pages = String(ref.pages || '').replace(/\s*-+\s*/g, '–');
   let src = '';
   if (['journal', 'journal article', 'preprint', 'essay'].includes(type) && ref.journal) {
-    src = I(ref.journal) + (ref.volume ? ', ' + I(ref.volume) : '') + (ref.issue ? '(' + E(ref.issue) + ')' : '') + (pages ? ', ' + E(pages) : '') + '.';
+    src = I(ref.journal) + (ref.volume ? ', ' + I(ref.volume) : '') + (ref.issue ? '(' + E(ref.issue) + ')' : '') +
+          (pages ? ', ' + E(pages) : (ref.article_number ? ', Article ' + E(ref.article_number) : '')) + '.';
   } else if (['chapter', 'conference', 'conference paper'].includes(type) && ref.journal) {
-    src = 'In ' + I(ref.journal) + (pages ? ' (pp. ' + E(pages) + ')' : '') + '.' + (ref.publisher ? ' ' + E(_endDot(ref.publisher)) : '');
+    const eds = ref.editors ? _apaEditors(ref.editors) : '';
+    src = 'In ' + (eds ? E(eds) + ', ' : '') + I(ref.journal) + (pages ? ' (pp. ' + E(pages) + ')' : '') + '.' + (ref.publisher ? ' ' + E(_endDot(ref.publisher)) : '');
   } else if (type === 'web') {
     const site = ref.journal || ref.publisher || '';
     if (site && site !== auth) src = E(_endDot(site));
@@ -6148,7 +6277,19 @@ function _citeAPA(ref) {
   const parts = auth ? [E(_endDot(auth)), year, t] : [t, year];
   if (src) parts.push(src);
   if (link) parts.push(E(link));
+  if (/^\d{3,4}$/.test(String(ref.original_year || '').trim())) parts.push('(Original work published ' + E(ref.original_year) + ')');
   return parts.join(' ');
+}
+// v1.8.31: "R. Hayhoe & J. Pan (Eds.)" — editors are given initials first
+function _apaEditors(str) {
+  const toks = String(str || '').split(';').map(t => t.trim()).filter(Boolean);
+  const names = toks.map(t => {
+    if (/^\{.*\}$/.test(t)) return t.slice(1, -1);
+    const p = t.split(',').map(x => x.trim());
+    return p.length > 1 ? (_apaInitials(p[1]) + ' ' + p[0]).trim() : t;
+  });
+  const joined = names.length <= 2 ? names.join(' & ') : names.slice(0, -1).join(', ') + ', & ' + names[names.length - 1];
+  return joined + (names.length > 1 ? ' (Eds.)' : ' (Ed.)');
 }
 
 function _escRef(ref) {
@@ -7230,9 +7371,15 @@ function renderSynthesisCheck(flags) {
   if (!flags.length) { el.style.display = 'none'; return; }
   el.style.cssText = 'display:block;border:1px solid #c9a832;border-radius:4px;padding:6px 10px;margin:6px 0;font-size:11px;color:var(--text)';
   const h = document.createElement('div'); h.style.fontWeight = 'bold';
-  h.textContent = '⚠ Synthesis check: the synthesis mentions terms that no model response contains';
+  h.textContent = '⚠ Synthesis check: terms the synthesis states that the answers do not back as stated';
   el.appendChild(h);
-  flags.forEach(f => { const d = document.createElement('div'); d.textContent = '• "' + f + '"'; el.appendChild(d); });
+  // v1.8.31: a flag is a term no answer contains (string), or a term the
+  // synthesis credits to the wrong model ({term, note})
+  flags.forEach(f => {
+    const d = document.createElement('div');
+    d.textContent = (typeof f === 'string') ? '• "' + f + '" — in no model\'s answer' : '• "' + (f.term || '') + '" — ' + (f.note || '');
+    el.appendChild(d);
+  });
   const n = document.createElement('div'); n.style.cssText = 'font-size:10px;color:var(--muted);margin-top:2px';
   n.textContent = 'These may be the synthesis model inventing detail. Read them against the responses before relying on the synthesis.';
   el.appendChild(n);

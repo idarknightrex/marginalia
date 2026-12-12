@@ -8,7 +8,7 @@ Update both when the version changes.
 
 ## Current version
 
-**1.8.30.1210-2337** (Dec 10 2026). Version-by-version detail lives in the app.py docstring changelog and the project handoff.
+**1.8.31.1212-1949** (Dec 12 2026). Version-by-version detail lives in the app.py docstring changelog and the project handoff.
 
 ---
 

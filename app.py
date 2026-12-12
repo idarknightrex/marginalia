@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.30.1212-1745
+Marginalia — app.py  v1.8.31.1212-1949
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,53 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.31 (odd: dead route audit) — APA 7 strict (Raj, Dec 12: lit review
+feedback; "we need to be strict on apa 7"):
+  - Exports: Zettlr reads the .bib through Pandoc, which sentence-cases
+    every BibTeX title and lowercases names unless braced (Indigenous,
+    Chile, First Nations, R's, U.S. all came out lowercase). Titles now go
+    out in sentence case with names braced; the CSL JSON export carries the
+    same sentence-case text. Output only: stored titles are not changed.
+    Kept capitalized: acronyms and mixed case, the seed list, capitals you
+    kept in titles you wrote in sentence case (single words only if no
+    title uses them in lowercase; runs as phrases, e.g. Community of
+    Inquiry), surnames of library authors (with the system word list, or
+    non-ASCII names without one), and your own keep-list (Library Audit >
+    APA: names kept capitalized). Later sentence starts ("Learn. Apply.")
+    are braced; $ % # in titles are escaped ("My $60 million…" was empty).
+  - New fields (additive, no migration): editors, authors are editors
+    (edited book), conference name / place / dates, article number,
+    original year. Exported as editor, booktitle (a chapter's or paper's
+    container; was journal), eventtitle / venue / date / type, "Article N",
+    origdate (CSL: editor, event-title, event-place, number, original-date,
+    issued from the conference dates). Presentations print "[Paper
+    presentation]" (poster, keynote by type). CrossRef fills editors,
+    article number and, for a presentation, the event.
+  - APA checks (_apa_check), worked out on read, never stored: Title Case
+    title (shows how it prints and which lowercased words may be names),
+    journal name case, required elements by type, proxy / login links,
+    garbled CrossRef publisher, "(Ed.)" in authors, cut-off titles, the
+    publisher pasted into a title. Severity by use: quiet (info) until a
+    Writing file cites the ref, then warning; prints-wrong becomes critical.
+    Shown as an APA chip on cards, in the Library Audit (APA 7 filter).
+  - Writing: each piece shows "References: N cited · clean · need
+    attention · keys not in the library", with the problems and Fix for
+    each (/api/writing/refcheck). Secondary citations cited with @, likely
+    duplicates and unknown @keys (Pandoc prints ???) are critical.
+  - Fix: sentence-case title (unticked; lists words to check), proxy link
+    to DOI or Handle, CrossRef publisher, "(Ed.)" out of authors, APA
+    elements from the DOI when any is missing (not only when all are).
+  - APA preview (copy APA) uses the printed title, editors, article number
+    and original year.
+  - Synthesis check: inflection tolerant ("expands" finds "expand"); terms
+    the synthesis credits to one model that only another model said are
+    flagged (per-model attribution).
+  - "Not in library — potential references": a capitalized word that the
+    answers also use in lowercase (Relevance, Relationships) is a concept.
+  - Dead route audit: 93 routes; /api/token-usage and /api/tags are not
+    called by the page (kept: read-only, may be used by hand); /assets
+    serves files. Dead JS removed: RAG_TEMPORAL_PATTERNS / _ragShouldFire.
 
 v1.8.30 patch 1212-1745:
   - Response highlighting walks text nodes (one pattern per colour). The
@@ -395,7 +442,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.30.1212-1745"
+APP_VERSION = "1.8.31.1212-1949"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -599,7 +646,14 @@ def write_canonical_reference(data: dict) -> Path:
                    ("s2_id", re.sub(r"[^\w]", "", str(data.get("s2_id") or ""))[:40]),
                    ("openalex_id", re.sub(r"[^\w]", "", str(data.get("openalex_id") or ""))[:40]),
                    ("abstract_source", re.sub(r"[\r\n]+", " ", str(data.get("abstract_source") or "")).strip()[:60]
-                    if str(data.get("abstract") or "").strip() else "")):
+                    if str(data.get("abstract") or "").strip() else ""),
+                   # v1.8.31: APA 7 elements (CrossRef supplies some of them)
+                   ("editors", _normalise_author_tokens(re.sub(r"[\r\n]+", " ", str(data.get("editors") or "")))),
+                   ("event_title", re.sub(r"[\r\n]+", " ", str(data.get("event_title") or "")).strip()[:200]),
+                   ("event_place", re.sub(r"[\r\n]+", " ", str(data.get("event_place") or "")).strip()[:120]),
+                   ("event_date", _norm_event_date(str(data.get("event_date") or ""))),
+                   ("article_number", re.sub(r"[\r\n]+", " ", str(data.get("article_number") or "")).strip()[:40]),
+                   ("original_year", str(data.get("original_year") or "").strip() if re.fullmatch(r"\d{3,4}", str(data.get("original_year") or "").strip()) else "")):
         if _v:
             _extra_fm += f"{_k}: {_v}\n"
 
@@ -1182,6 +1236,25 @@ def _norm_date(raw: str) -> str:
     return out
 
 
+def _norm_event_date(raw: str) -> str:
+    """v1.8.31: a conference date or range, "YYYY-MM-DD" or
+    "YYYY-MM-DD/YYYY-MM-DD" (also accepts "to", "–" and "--" between)."""
+    t = (raw or "").strip()
+    if not t:
+        return ""
+    parts = [p.strip() for p in re.split(r"\s*(?:/|--|–|—|\bto\b)\s*", t) if p.strip()]
+    d0 = _norm_date(parts[0])
+    if not d0:
+        return ""
+    d1 = ""
+    if len(parts) > 1:
+        if re.fullmatch(r"\d{1,2}", parts[1]) and len(d0) == 10:
+            d1 = d0[:8] + f"{int(parts[1]):02d}"
+        else:
+            d1 = _norm_date(parts[1])
+    return f"{d0}/{d1}" if d1 and d1 != d0 else d0
+
+
 def _decode_entities(v):
     """Decode HTML entities (&amp; → &) in a string; other types pass through.
 
@@ -1404,7 +1477,9 @@ def write_canonical_session(prompt: str, responses: dict, synthesis: str = "", p
         why_block += "\n## Library context supplied\n" + "\n".join(f"- @{k}" for k in library_keys) + "\n"
     elif library_ran:
         why_block += "\n## Library context supplied\n- none: the library check found no matching source (the models were told)\n"
-    check_block = ("\n## Synthesis check\n" + "\n".join(f"- ⚠ the synthesis mentions \"{f}\"; no model response contains it" for f in synth_flags) + "\n") if synth_flags else ""
+    check_block = ("\n## Synthesis check\n" + "\n".join(
+        (f"- ⚠ \"{f.get('term','')}\": {f.get('note','')}" if isinstance(f, dict)
+         else f"- ⚠ the synthesis mentions \"{f}\"; no model response contains it") for f in synth_flags) + "\n") if synth_flags else ""
     if attr_flags:
         check_block += "\n## Attribution check\n" + "\n".join(
             f"- {a.get('model', '').capitalize()}: {a.get('cite', '')} — {a.get('note', '')}" for a in attr_flags) + "\n"
@@ -2069,6 +2144,15 @@ def _lookup_crossref(doi: str) -> dict:
         abstract_raw = msg.get("abstract", "")
         if abstract_raw:
             abstract_raw = strip_jats(abstract_raw)
+        # v1.8.31: APA elements CrossRef carries when the publisher deposited them
+        editors = "; ".join(f"{e.get('family','')}, {e.get('given','')}".strip(", ")
+                            for e in (msg.get("editor") or []) if e.get("family"))
+        ev = msg.get("event") or {}
+        def _evd(k):
+            dp = ((ev.get(k) or {}).get("date-parts") or [[]])[0]
+            return "-".join(f"{int(x):02d}" if i else str(x) for i, x in enumerate(dp)) if dp else ""
+        _ev_dates = "/".join(d for d in (_evd("start"), _evd("end")) if d)
+        _has_container = bool(containers and containers[0])
         return {
             # v1.8.24 patch: CrossRef sends HTML entities (&amp;); decoded here,
             # at the source, so no caller can write them back.
@@ -2092,6 +2176,13 @@ def _lookup_crossref(doi: str) -> dict:
             # v1.8.30: stored as the Abstract (was: AI annotation section).
             "abstract": _decode_entities(strip_jats(abstract_raw)) if abstract_raw else "",
             "abstract_source": "CrossRef" if abstract_raw else "",
+            "editors": _decode_entities(editors),
+            "article_number": str(msg.get("article-number", "") or ""),
+            # Conference name/place/dates only for a presentation (no
+            # proceedings); a proceedings paper cites the proceedings.
+            "event_title": "" if _has_container else _decode_entities(str(ev.get("name", "") or "")),
+            "event_place": "" if _has_container else _decode_entities(str(ev.get("location", "") or "")),
+            "event_date": "" if _has_container else _norm_event_date(_ev_dates),
         }
     except Exception as e:
         return {"_error": str(e), "url_doi": doi}
@@ -2131,7 +2222,12 @@ def post_settings():
 
 @app.route("/api/references", methods=["GET"])
 def get_references():
-    return jsonify(read_all_references())
+    # v1.8.31: APA issues and where each ref is cited, worked out on read
+    try:
+        return jsonify(_apa_annotate(read_all_references()))
+    except Exception as e:
+        print(f"[marginalia] APA annotate failed: {e}")
+        return jsonify(read_all_references())
 
 @app.route("/api/references", methods=["POST"])
 def add_reference():
@@ -2579,6 +2675,550 @@ def _audit_cited_via(refs: list) -> dict:
                     "reason": "review: cited_via chain never reaches a source you read (all secondary, missing, or circular)"})
     return out
 
+# ─── APA 7 layer (v1.8.31) ──────────────────────────────────────────────────
+# Raj, Dec 12, lit review feedback: "we need to be strict on apa 7".
+# Zettlr reads Marginalia's .bib export through Pandoc. Pandoc puts every
+# BibTeX title into sentence case itself, which is right for APA, but it
+# also lowercases proper nouns (Indigenous, Canada, First Nations, R's,
+# U.S.) unless they are braced. So the export now writes titles in sentence
+# case with protected words braced, and the CSL JSON export writes the same
+# sentence-case text (apa.csl prints CSL titles exactly as given).
+# Output only: stored titles are never changed by the export.
+# Protected words: acronyms and mixed case (SoTL, AI, eLearning), "I",
+# single letters with 's (R's), dotted abbreviations (U.S.), the seed list
+# below, capitals the researcher already kept inside sentence-case titles
+# (learned from the library), the researcher's own keep-list (settings),
+# and, where the machine has /usr/share/dict/words, words that list only
+# ever capitalizes (Canada, Darwin).
+# The APA checks are computed when a page asks, never stored: whether a
+# problem matters depends on whether a Writing file cites the reference,
+# and citing changes nothing in the reference's file.
+
+_APA_SMALL = set("a an the and but or nor for so yet as at by in of on to up via with from into onto "
+                 "over per than vs versus off out".split())
+
+# Seed: proper nouns common in this library's fields. Phrases first (longest match wins).
+_APA_SEED_KEEP = [
+    "First Nations", "Two-Eyed Seeing", "Medicine Wheel", "Truth and Reconciliation Commission",
+    "Indigenous", "Indigeneity", "Métis", "Inuit", "Aboriginal", "Anishinaabe", "Anishinaabek",
+    "Cree", "Mi'kmaw", "Mi'kmaq", "Haudenosaunee", "Māori", "Maori", "Aotearoa", "Te Waipounamu",
+    "Canada", "Canadian", "Saskatchewan", "Alberta", "Edmonton", "Saskatoon", "Ontario", "Quebec",
+    "Australia", "Australian", "Chile", "Chinese", "Japanese", "English", "French", "Spanish",
+    "Western", "Eurocentric", "European", "Europe", "America", "American", "Africa", "African",
+    "Black", "Christian", "Hermetic", "Cartesian", "Socratic", "Bloom's", "Maslow's", "Marxist",
+    "Internet", "SAGE",
+]
+
+_APA_ABBREV = {"vs", "e.g", "i.e", "cf", "al", "etc", "dr", "st", "no", "vol", "ed", "eds", "pp", "p", "mr", "ms", "mrs", "jr", "sr"}
+
+
+def w_is_upper(w: str) -> bool:
+    return bool(w) and w[:1].isupper()
+
+
+_APA_TOKEN_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿĀ-ž0-9][\wÀ-ÖØ-öø-ÿĀ-ž'’\-\.]*")
+_APA_DICT = None
+
+
+def _apa_dict_load():
+    """(proper, lower): words the system word list only ever capitalizes,
+    and words it has in lowercase. macOS ships one; elsewhere both are empty
+    and nothing is guessed from it."""
+    global _APA_DICT
+    if _APA_DICT is None:
+        proper, lower = set(), set()
+        p = Path("/usr/share/dict/words")
+        try:
+            if p.exists():
+                caps = set()
+                for w in p.read_text(encoding="utf-8", errors="ignore").split():
+                    (caps if w[:1].isupper() else lower).add(w)
+                proper = {w for w in caps if w.lower() not in lower and len(w) > 2}
+        except Exception:
+            proper, lower = set(), set()
+        _APA_DICT = (proper, lower)
+    return _APA_DICT
+
+
+def _apa_dict_proper() -> set:
+    return _apa_dict_load()[0]
+
+
+def _apa_dict_has_lower(word: str) -> bool:
+    """True when the word list knows the word in lowercase (a common word)."""
+    return word.lower() in _apa_dict_load()[1]
+
+
+def _apa_core(tok: str) -> str:
+    return re.sub(r"(['’]s|['’])$", "", tok.strip(".,;:!?\"“”‘’()[]"))
+
+
+def _apa_part_acronymish(core: str) -> bool:
+    if not core:
+        return False
+    if core == "I" or re.fullmatch(r"[A-Z]", core) and core != "A":
+        return True
+    if re.fullmatch(r"[A-Z]s", core):
+        return True       # Rs, Cs (the four Cs)
+    if re.fullmatch(r"(?:[A-Z]\.){2,}", core + ("" if core.endswith(".") else ".")):
+        return True       # U.S. / U.K.
+    letters = [c for c in core if c.isalpha()]
+    if len(letters) >= 2 and any(c.isupper() for c in letters[1:]):
+        return True       # SoTL, AI, eLearning, COVID, LLMs
+    return False
+
+
+def _apa_is_acronymish(tok: str) -> bool:
+    """SoTL, AI, COVID-19, R's, U.S. — judged per hyphen part, so that
+    "Self-Efficacy" or "Pedagogy-Focused" are ordinary words."""
+    core = _apa_core(tok)
+    if "-" in core and not re.fullmatch(r"(?:[A-Z]\.){2,}", core):
+        return any(_apa_part_acronymish(p) for p in core.split("-") if p)
+    return _apa_part_acronymish(core)
+
+
+def _apa_title_style(title: str) -> str:
+    """'title' when most significant words after the first are capitalized,
+    'sentence' otherwise; 'short' when there are too few to tell."""
+    words = _APA_TOKEN_RE.findall(title or "")[1:]
+    cand = [w for w in words if w.lower() not in _APA_SMALL and not _apa_is_acronymish(w) and w[:1].isalpha()]
+    if len(cand) < 2:
+        return "short"
+    caps = sum(1 for w in cand if w[:1].isupper())
+    return "title" if caps / len(cand) >= 0.6 else "sentence"
+
+
+def _apa_learned_keep(refs: list) -> set:
+    """Names the researcher already capitalized inside titles written in
+    sentence case (Indigenous, Chile, Community of Inquiry). A run of two or
+    more capitalized words is learned as a phrase. A single word is learned
+    only if no title in the library uses it in lowercase ("the Other" in one
+    title does not make "Other" a name everywhere), and, where the machine
+    has a word list, only if the list does not know it as a common word."""
+    titles = [str(r.get("title") or "") for r in refs]
+    lower_seen = set()
+    for t in titles:
+        for i, m in enumerate(_APA_TOKEN_RE.finditer(t)):
+            w = m.group(0)
+            if i and w[:1].islower():
+                lower_seen.add(_apa_core(w).lower())
+    singles, phrases = set(), set()
+    for t in titles:
+        if _apa_title_style(t) != "sentence":
+            continue
+        toks, start = [], True
+        for m in _APA_TOKEN_RE.finditer(t):
+            pre = t[max(0, m.start() - 3):m.start()]
+            st = start or bool(re.search(r"[:?!.]\s*[\"“‘'`]*$", pre)) or bool(re.search(r"[\"“‘'`]$", pre))
+            toks.append((m.group(0), st))   # after : ? ! . or a quote mark: not evidence of a name
+            start = False
+        run = []
+        def flush():
+            caps = [w for w in run if w[:1].isupper()]
+            while run and not run[-1][:1].isupper():
+                run.pop()
+            if len(caps) >= 2:
+                phrases.add(" ".join(_apa_core(w) if k == len(run) - 1 else w for k, w in enumerate(run)))
+            elif len(caps) == 1:
+                singles.add(_apa_core(caps[0]))
+            run.clear()
+        for w, st in toks:
+            if st or _apa_is_acronymish(w):
+                flush()
+                continue
+            if w[:1].isupper():
+                run.append(w)
+            elif run and w.lower() in ("of", "and", "the", "de", "la", "du", "von", "van"):
+                run.append(w)
+            else:
+                flush()
+        flush()
+    out = set()
+    for w in singles:
+        if len(w) < 2 or w.lower() in lower_seen or w.lower() in _APA_SMALL:
+            continue
+        if _apa_dict_proper() and _apa_dict_has_lower(w.lower()) and w not in _APA_SEED_KEEP:
+            continue
+        out.add(w)
+    return out | {p for p in phrases if len(p) > 3}
+
+
+def _apa_keep_context(refs: list = None) -> dict:
+    """Everything the sentence-case pass needs, built once per request."""
+    refs = refs if refs is not None else read_all_references()
+    st = load_settings() or {}
+    user = [str(w).strip() for w in (st.get("apa_keep_words") or []) if str(w).strip()]
+    words, phrases = {}, []
+    for w in list(_APA_SEED_KEEP) + sorted(_apa_learned_keep(refs)) + user:
+        if " " in w.strip():
+            phrases.append(w.strip())
+        else:
+            words[_apa_core(w).lower()] = _apa_core(w)
+    for w in user:   # the researcher's spelling wins
+        if " " not in w:
+            words[_apa_core(w).lower()] = _apa_core(w)
+    # Surnames of authors in the library (Abramović, Levinas, Wynter) when
+    # no title uses the word in lowercase (so "Brown" or "Young" stay common).
+    lower_seen = set()
+    for r in refs:
+        for k, m in enumerate(_APA_TOKEN_RE.finditer(str(r.get("title") or ""))):
+            if k and m.group(0)[:1].islower():
+                lower_seen.add(_apa_core(m.group(0)).lower())
+    for r in refs:
+        for tok in _export_author_tokens(str(r.get("authors") or "")):
+            fam = tok.split(",", 1)[0].strip(" {}")
+            if " " in fam and "," in tok and re.fullmatch(r"(?:[a-z]+ )+[A-Z][\wÀ-ÿ'’\-]+", fam):
+                phrases.append(fam)   # da Vinci, van Manen, de la Mora Velasco
+                continue
+            if " " in fam or len(fam) < 3 or not fam[:1].isupper():
+                continue
+            if fam.lower() in lower_seen or fam.lower() in _APA_SMALL or fam.lower() in words:
+                continue
+            if _apa_dict_proper():
+                if not _apa_dict_has_lower(fam.lower()):
+                    words[fam.lower()] = fam
+            elif any(ord(ch) > 127 for ch in fam):
+                words[fam.lower()] = fam   # no word list: only names no English word spells (Abramović)
+    phrases = sorted(set(phrases), key=len, reverse=True)
+    return {"words": words, "phrases": phrases, "user": user, "dict": _apa_dict_proper()}
+
+
+def _apa_sentence_case(text: str, ctx: dict) -> tuple:
+    """(sentence-case text, [(start, end) spans to protect]) for APA output.
+    First word and the first word after : ? ! are capitalized; protected
+    words keep their capitals; in a title already in sentence case every
+    capital is taken as deliberate."""
+    t = re.sub(r"\s+", " ", (text or "").replace(" ", " ").replace(" ", " ")).strip()
+    t = re.sub(r"\s+([:?!])", r"\1", t)
+    t = re.sub(r"``(.*?)''", "\u201c\\1\u201d", t)         # LaTeX quotes
+    t = re.sub(r"(?<=\d)--(?=\d)", "\u2013", t)            # 1972--1977
+    t = re.sub(r"\s+--\s+", " \u2013 ", t)
+    if not t:
+        return "", []
+    style = _apa_title_style(t)
+    # Phrase matches first (case-insensitive), recorded by span
+    taken = []
+    for ph in ctx.get("phrases", []):
+        for m in re.finditer(r"(?<![\w])" + re.escape(ph) + r"(?![\w])", t, re.I):
+            if not any(a < m.end() and m.start() < b for a, b, _p in taken):
+                taken.append((m.start(), m.end(), ph))
+    out, spans, pos, start = [], [], 0, True
+    toks = list(_APA_TOKEN_RE.finditer(t))
+    i = 0
+    while i < len(toks):
+        m = toks[i]
+        seg_start = m.start()
+        between = t[pos:seg_start]
+        if re.search(r"[:?!]", between):
+            start = True
+        elif i and (toks[i - 1].group(0).endswith(".") or "." in between) and w_is_upper(m.group(0)):
+            # "Learn. Apply. Repeat." — a new sentence, unless the period
+            # closes an abbreviation (vs., e.g., et al.) or an initial
+            prev = toks[i - 1].group(0).lower().rstrip(".")
+            if prev not in _APA_ABBREV and not re.fullmatch(r"[a-z]", prev):
+                start = True
+        out.append(between)
+        ph = next((x for x in taken if x[0] == seg_start), None)
+        if ph:
+            o0 = sum(len(s) for s in out)
+            out.append(ph[2])
+            spans.append((o0, o0 + len(ph[2])))
+            pos = ph[1]
+            while i < len(toks) and toks[i].start() < ph[1]:
+                i += 1
+            start = False
+            continue
+        w = m.group(0)
+        core = _apa_core(w)
+        o0 = sum(len(s) for s in out)
+        keep = ctx["words"].get(core.lower())
+        if keep and core.lower() not in _APA_SMALL:
+            new = w.replace(core, keep, 1) if core else w
+            spans.append((o0, o0 + len(new)))
+        elif _apa_is_acronymish(w):
+            new = w
+            spans.append((o0, o0 + len(new)))
+        elif style == "sentence" and w[:1].isupper() and not start:
+            new = w
+            spans.append((o0, o0 + len(new)))
+        elif w[:1].isupper() and not start and core in ctx.get("dict", ()):
+            new = w
+            spans.append((o0, o0 + len(new)))
+        elif start:
+            new = w[:1].upper() + w[1:] if style == "sentence" else w[:1].upper() + w[1:].lower()
+            if style == "title" and "-" in w:
+                parts = new.split("-")
+                new = "-".join([parts[0]] + [p.lower() for p in parts[1:]])
+            if i:   # a later sentence start: Pandoc would lowercase it in a .bib title
+                spans.append((o0, o0 + len(new)))
+        else:
+            if "-" in w:
+                new = "-".join(p if (_apa_part_acronymish(_apa_core(p)) or ctx["words"].get(_apa_core(p).lower()))
+                               else p.lower() for p in w.split("-"))
+            else:
+                new = w.lower() if w[:1].isupper() else w
+        out.append(new)
+        pos = m.end()
+        start = False
+        i += 1
+    out.append(t[pos:])
+    return "".join(out), spans
+
+
+def _apa_title_out(text: str, ctx: dict) -> str:
+    return _apa_sentence_case(text, ctx)[0]
+
+
+def _apa_bib_title(text: str, ctx: dict) -> str:
+    """Sentence-case title for the .bib export with protected words braced,
+    so Pandoc keeps their capitals. A lowercase word after an abbreviation
+    ("vs. digital", "e.g. the") is braced too: Pandoc would read the period
+    as the end of a sentence and capitalize it."""
+    s, spans = _apa_sentence_case(text, ctx)
+    # LaTeX specials Pandoc would read as markup ($ starts math: a title
+    # "My $60 million…" came out empty)
+    def _esc(x):
+        return re.sub(r"(?<!\\)([$%#])", r"\\\1", x)
+    for m in re.finditer(r"\.\s+([a-z][\w'’\-]*)", s):
+        if not any(a <= m.start(1) < b for a, b in spans):
+            spans.append((m.start(1), m.end(1)))
+    pieces, last = [], 0
+    for a, b in sorted(set(spans)):
+        if a < last:
+            continue
+        pieces.append(_esc(s[last:a])); pieces.append("{" + _esc(s[a:b]) + "}"); last = b
+    pieces.append(_esc(s[last:]))
+    return "".join(pieces)
+
+
+def _apa_lowered_words(text: str, ctx: dict) -> list:
+    """Capitalized words that the sentence-case pass lowercases and that may
+    be proper nouns (unknown to the word list, or no list on this machine)."""
+    s, _ = _apa_sentence_case(text, ctx)
+    src = {m.group(0).lower(): m.group(0) for m in _APA_TOKEN_RE.finditer(text or "")}
+    outw = [m.group(0) for m in _APA_TOKEN_RE.finditer(s)]
+    lowered = []
+    for w in outw:
+        orig = src.get(w.lower(), w)
+        if orig != w and orig[:1].isupper() and w[:1].islower() and w.lower() not in _APA_SMALL:
+            core = _apa_core(orig)
+            if ctx.get("dict") and _apa_dict_has_lower(core.lower()):
+                continue
+            if core not in lowered:
+                lowered.append(core)
+    return lowered
+
+
+_APA_PROXY_RE = re.compile(r"cyber\.usask\.ca|ezproxy|proxy\.|proquest\.com|scribd\.com|resolver\.scholarsportal|"
+                           r"\.idm\.oclc\.org|libproxy", re.I)
+_APA_PRESENTATION = {"conference presentation", "keynote", "talk", "poster"}
+_APA_JOURNAL = {"journal", "journal article"}
+
+
+def _apa_check(ref: dict, ctx: dict) -> list:
+    """APA 7 issues for one reference: {field, cls, reason}.
+    cls: prints (prints wrong), missing (APA element absent), case."""
+    out = []
+    def add(field, cls, reason):
+        out.append({"field": field, "cls": cls, "reason": reason})
+    g = lambda k: str(ref.get(k) or "").strip()
+    stype = g("source_type").lower()
+    title = g("title")
+    url = g("url_doi")
+
+    # ── Case ───────────────────────────────────────────────────────────────
+    if title and _apa_title_style(title) == "title":
+        pred = _apa_title_out(title, ctx)
+        low = _apa_lowered_words(title, ctx)
+        reason = f"prints in sentence case: \"{pred}\""
+        if low:
+            reason += " — check these are not names: " + ", ".join(low[:6])
+        add("title", "case", reason)
+    jn = g("journal")
+    if stype in _APA_JOURNAL and jn:
+        lowsig = [w for w in _APA_TOKEN_RE.findall(jn)[1:] if w[:1].islower() and w.lower() not in _APA_SMALL]
+        if lowsig:
+            add("journal", "case", f"journal name not in title case (APA keeps the journal's own capitals): \"{jn}\"")
+
+    # ── Prints wrong ───────────────────────────────────────────────────────
+    if title.endswith(":"):
+        add("title", "prints", "title ends with a colon — looks cut off")
+    if re.search(r"\.\s+[A-Z][\w&.' ]{0,40}\b(Press|Publishing|Publishers|Books|Verlag|Routledge|Sage|Wiley|Springer|Methuen|Autonomedia)\.?$", title):
+        add("title", "prints", "the publisher is pasted into the title — move it to Publisher")
+    if re.search(r"``|''|\s{2,}", title):
+        add("title", "prints", "stray markup or double spaces in the title")
+    a = g("authors")
+    if re.search(r"\(eds?\.?\)", a, re.I):
+        add("authors", "prints", "an editor is stored as an author with \"(Ed.)\" — prints \"(Ed. ).\"; use Authors are editors")
+    if url and _APA_PROXY_RE.search(url):
+        add("url_doi", "prints", "readers cannot open this link (library proxy, login or file host) — use the DOI or an open URL")
+    pub = g("publisher")
+    if re.search(r"Press(Oxford|New York|Cambridge|London)$", pub):
+        add("publisher", "prints", f"publisher garbled by CrossRef: \"{pub}\"")
+
+    # ── Missing APA elements, by type ──────────────────────────────────────
+    if stype in _APA_JOURNAL:
+        if not jn:
+            add("journal", "missing", "journal article with no journal name")
+        else:
+            if not g("volume"):
+                add("volume", "missing", "no volume")
+            if not g("pages") and not g("article_number"):
+                add("pages", "missing", "no page range or article number")
+    elif stype == "book":
+        if not pub:
+            add("publisher", "missing", "book with no publisher")
+    elif stype == "chapter":
+        miss = [n for n, k in (("book title (Journal / Venue)", "journal"), ("editors", "editors"),
+                               ("pages", "pages"), ("publisher", "publisher")) if not g(k)]
+        if miss:
+            add("chapter", "missing", "chapter missing " + ", ".join(miss))
+    elif stype in ("conference", "conference paper"):
+        if jn:
+            if not g("pages") and not g("article_number"):
+                add("pages", "missing", "proceedings paper with no pages")
+        else:
+            miss = [n for n, k in (("conference name", "event_title"), ("place", "event_place"),
+                                   ("conference dates", "event_date")) if not g(k)]
+            if miss:
+                add("event", "missing", "conference item with no proceedings: give " + ", ".join(miss)
+                    + " (or the proceedings in Journal / Venue)")
+    elif stype in _APA_PRESENTATION:
+        miss = [n for n, k in (("conference name", "event_title"), ("place", "event_place"),
+                               ("conference dates", "event_date")) if not g(k)]
+        if miss:
+            add("event", "missing", "presentation missing " + ", ".join(miss))
+    elif stype == "report" and not pub:
+        add("publisher", "missing", "report with no issuing organization (Publisher)")
+    return out
+
+
+# Severity by use: (not cited, cited in a Writing file)
+_APA_SEV = {"prints": ("warning", "critical"), "missing": ("info", "warning"), "case": ("info", "warning")}
+_APA_RANK = {"critical": 3, "warning": 2, "noise": 1, "info": 0}
+
+
+def _apa_level(issues: list, cited: bool) -> list:
+    return [dict(i, severity=_APA_SEV.get(i["cls"], ("info", "info"))[1 if cited else 0]) for i in issues]
+
+
+def _apa_worst(issues: list) -> str:
+    if not issues:
+        return ""
+    return max((i["severity"] for i in issues), key=lambda s: _APA_RANK.get(s, 0))
+
+
+def _apa_annotate(refs: list) -> list:
+    """Adds apa, apa_worst and cited_in to each ref dict (read time only)."""
+    ctx = _apa_keep_context(refs)
+    cited = _cited_in_writing(refs=refs)
+    for r in refs:
+        fn = r.get("_filename", "")
+        c = cited.get(fn, [])
+        r["cited_in"] = c
+        r["apa"] = _apa_level(_apa_check(r, ctx), bool(c))
+        r["apa_title"] = _apa_title_out(str(r.get("title") or ""), ctx)
+        r["apa_worst"] = _apa_worst(r["apa"])
+    return refs
+
+
+def _writing_refcheck(refs: list = None) -> dict:
+    """Per Writing file: cited references with their problems, and @keys
+    that no reference answers to (Pandoc prints those as ???)."""
+    refs = refs if refs is not None else read_all_references()
+    ctx = _apa_keep_context(refs)
+    key_to_ref = {}
+    for r in refs:
+        for k in [r.get("export_key", ""), _export_cite_key(r)[0]] + _aliases(r):
+            if k:
+                key_to_ref.setdefault(k, r)
+    feats = {r.get("_filename", ""): _dupe_features(r) for r in refs}
+    out = {}
+    for fp in sorted(WRITING_DIR.glob("*.md")):
+        try:
+            text = fp.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        slug = fp.stem
+        body = text
+        if text.startswith("---") and text.count("---") >= 2:
+            head, body = text.split("---", 2)[1], text.split("---", 2)[2]
+            for line in head.splitlines():
+                if line.startswith("slug: "):
+                    slug = line[6:].strip() or slug
+        keys, unknown = [], []
+        for k in _CITE_AT_RE.findall(body):
+            k = k.rstrip(".:")
+            if k in keys or k in unknown:
+                continue
+            (keys if k in key_to_ref else unknown).append(k)
+        rows, seen = [], set()
+        for k in keys:
+            r = key_to_ref[k]
+            fn = r.get("_filename", "")
+            if fn in seen:
+                continue
+            seen.add(fn)
+            issues = _apa_level(_apa_check(r, ctx), True)
+            ai = r.get("audit_issues") or []
+            if isinstance(ai, str):
+                try:
+                    ai = json.loads(ai)
+                except Exception:
+                    ai = []
+            for i in ai:
+                if isinstance(i, dict) and i.get("severity") in ("critical", "warning") and i.get("field") != "keywords":
+                    issues.append({"field": i.get("field", ""), "cls": "audit", "severity": i["severity"],
+                                   "reason": i.get("reason", "")})
+            if _is_secondary(r):
+                issues.append({"field": "secondary_citation", "cls": "prints", "severity": "critical",
+                               "reason": "secondary citation cited with @ — it is not in the export, so it prints as ???; "
+                                         "cite the source you read and write \"as cited in\""})
+            fa = feats.get(fn)
+            for r2 in refs:
+                fn2 = r2.get("_filename", "")
+                if fn2 == fn:
+                    continue
+                res = _dupe_compare(fa, feats.get(fn2))
+                if res:
+                    issues.append({"field": "library", "cls": "prints", "severity": "critical",
+                                   "reason": f"possible duplicate of {fn2} ({res[1]}) — two records print as 2001a / 2001b"})
+            rows.append({"key": k, "filename": fn, "title": r.get("title", ""), "year": r.get("year", ""),
+                         "authors": r.get("authors", ""), "issues": issues, "worst": _apa_worst(issues)})
+        out[slug] = {"file": fp.name, "cited": rows, "unknown_keys": unknown,
+                     "clean": sum(1 for x in rows if not x["issues"] or x["worst"] in ("info", "noise")),
+                     "attention": sum(1 for x in rows if x["worst"] in ("warning", "critical"))}
+    return out
+
+
+@app.route("/api/writing/refcheck", methods=["GET"])
+def writing_refcheck():
+    slug = (request.args.get("slug") or "").strip()
+    data = _writing_refcheck()
+    if slug:
+        data = {slug: data.get(slug, {"cited": [], "unknown_keys": [], "clean": 0, "attention": 0})}
+    return jsonify(data)
+
+
+@app.route("/api/apa/keep-words", methods=["GET", "POST"])
+def apa_keep_words():
+    """The researcher's list of words APA output keeps capitalized
+    (proper nouns the rules cannot know). Merged into settings."""
+    st = load_settings() or {}
+    if request.method == "POST":
+        raw = (request.json or {}).get("words", "")
+        items = raw if isinstance(raw, list) else re.split(r"[\n,;]+", str(raw))
+        clean = []
+        for w in items:
+            w = re.sub(r"\s+", " ", str(w)).strip()[:60]
+            if w and re.fullmatch(r"[\wÀ-ÖØ-öø-ÿĀ-ž'’\-\. ]+", w) and w not in clean:
+                clean.append(w)
+        st["apa_keep_words"] = clean[:500]
+        save_settings(st)
+    ctx = _apa_keep_context()
+    return jsonify({"words": st.get("apa_keep_words") or [], "learned": sorted(_apa_learned_keep(read_all_references())),
+                    "seed": _APA_SEED_KEEP, "word_list": bool(ctx["dict"])})
+
 
 @app.route("/api/references/audit", methods=["GET"])
 def audit_references():
@@ -2595,7 +3235,7 @@ def audit_references():
     except ValueError:
         limit = 200
 
-    severity_rank = {"critical": 0, "warning": 1, "noise": 2}
+    severity_rank = {"critical": 0, "warning": 1, "noise": 2, "info": 3}
     results = []
 
     all_refs = list(read_all_references())
@@ -2603,9 +3243,17 @@ def audit_references():
     # ── Field-quality audit ────────────────────────────────────────────────
     issue_map = {}   # filename → list of issues
     link_issues = _audit_cited_via(all_refs)
+    # v1.8.31: APA 7 checks, quiet (info) unless a Writing file cites the ref
+    try:
+        _apa_annotate(all_refs)
+    except Exception:
+        pass
     for ref in all_refs:
         fname  = ref.get("_filename", "")
-        issues = _audit_ref(ref) + link_issues.get(fname, [])
+        apa = [{"field": "APA " + i["field"], "severity": i["severity"],
+                "reason": i["reason"] + (" (cited in " + ", ".join(ref.get("cited_in") or []) + ")" if ref.get("cited_in") else "")}
+               for i in (ref.get("apa") or [])]
+        issues = _audit_ref(ref) + link_issues.get(fname, []) + apa
         if issues:
             issue_map[fname] = issues
 
@@ -3636,7 +4284,10 @@ def update_reference(ref_filename):
                "physical_holding","holding_location","verification_status","reading_status","needs_review","keywords",
                "genre","secondary_citation","cited_via","accessed","doi_none","isbn","key_year_ok",
                "cite_key_aliases","s2_id","openalex_id","author_orcids","pdf_file","pdf_sha256",
-               "weights","abstract_source"]
+               "weights","abstract_source",
+               # v1.8.31: APA 7 elements
+               "editors","authors_are_editors","event_title","event_place","event_date",
+               "article_number","original_year"]
     for field in tracked:
         if field in data:
             val = str(data[field]).strip() if data[field] is not None else ""
@@ -3674,8 +4325,14 @@ def update_reference(ref_filename):
                     val = _hv
                 _d = _norm_doi(val)
                 val = _d or ((_clean_url(val) or val) if val.startswith("http") else val)
-            if field in ("secondary_citation", "doi_none", "key_year_ok"):
+            if field in ("secondary_citation", "doi_none", "key_year_ok", "authors_are_editors"):
                 val = "true" if val.lower() in ("true", "1", "yes") else ""
+            if field == "editors" and val:
+                val = _normalise_author_tokens(val)
+            if field == "event_date" and val:
+                val = _norm_event_date(val) or val
+            if field == "original_year":
+                val = val if re.fullmatch(r"\d{3,4}", val) else ""
             if field == "accessed" and val:
                 val = _norm_date(val) or val
             if field == "cite_key_aliases":
@@ -4181,13 +4838,14 @@ def export_bibtex():
         "conference paper": "inproceedings", "conference": "inproceedings",
         "conference presentation": "inproceedings",
         "thesis": "phdthesis", "preprint": "misc", "essay": "misc",
-        "keynote": "misc", "poster": "misc", "talk": "misc",
+        "keynote": "inproceedings", "poster": "inproceedings", "talk": "inproceedings",
         "other": "misc", "web": "online", "report": "techreport",
         "dataset": "misc",
     }
 
     lines, errors = [], []
     all_refs = read_all_references()
+    _apa_ctx = _apa_keep_context(all_refs)   # v1.8.31: APA titles, proper nouns braced
     _incl_secondary = _export_includes_secondary()
     _live = {_export_cite_key(r)[0] for r in all_refs}
     _acct = {"exported": 0, "aliases": 0, "secondary": [], "failed": []}
@@ -4214,9 +4872,16 @@ def export_bibtex():
             # "Allen, J. L., Jr." would otherwise read as First = "Jr.".
             authors_bib = " and ".join((lambda b, sx: (b.split(",", 1)[0] + ", " + sx + "," + b.split(",", 1)[1]) if sx else b)(*_split_suffix(t))
                                        for t in _export_author_tokens(ref.get("authors","") or ""))
-            fields = [f"  author    = {{{authors_bib}}}",
-                      f"  title     = {{{_decode_entities(ref.get('title',''))}}}",
+            # v1.8.31: an edited book names its editors, not authors; the
+            # title goes out in sentence case with proper nouns braced, because
+            # Pandoc lowercases every unbraced word of a BibTeX title.
+            _name_field = "editor" if str(ref.get("authors_are_editors") or "").strip().lower() == "true" else "author"
+            fields = [f"  {_name_field:<9} = {{{authors_bib}}}",
+                      f"  title     = {{{_apa_bib_title(_decode_entities(ref.get('title','')), _apa_ctx)}}}",
                       f"  year      = {{{ref.get('year','')}}}"]
+            _eds_bib = " and ".join(_export_author_tokens(ref.get("editors","") or ""))
+            if _eds_bib and _name_field != "editor":
+                fields.append(f"  editor    = {{{_eds_bib}}}")
             if ref.get("url_doi"):
                 raw = ref["url_doi"].strip()
                 doi = _norm_doi(raw)
@@ -4228,10 +4893,34 @@ def export_bibtex():
                         fields.append(f"  url       = {{{url}}}")
             # Reports and theses name the issuer differently in BibTeX.
             pub_field = {"techreport": "institution", "mastersthesis": "school", "phdthesis": "school"}.get(entry_type, "publisher")
-            for bib_field, ref_key in [("journal","journal"),("volume","volume"),("number","issue"),("pages","pages"),(pub_field,"publisher")]:
+            # v1.8.31: a chapter's or a paper's container is a book title
+            # (booktitle), not a journal; an article number prints as
+            # "Article e0123" (Pandoc's BibTeX reader drops eid).
+            _cont_field = "booktitle" if entry_type in ("incollection", "inproceedings") else "journal"
+            for bib_field, ref_key in [(_cont_field,"journal"),("volume","volume"),("number","issue"),("pages","pages"),(pub_field,"publisher")]:
                 val = _decode_entities((ref.get(ref_key,"") or "").strip())
+                if bib_field == "booktitle" and val:
+                    val = _apa_bib_title(val, _apa_ctx)
                 if val:
                     fields.append(f"  {bib_field:<9} = {{{val}}}")
+            _an = (ref.get("article_number","") or "").strip()
+            if _an and entry_type == "article" and not (ref.get("pages","") or "").strip():
+                fields.append(f"  pages     = {{Article {_an}}}")
+            if entry_type == "inproceedings" and not (ref.get("journal","") or "").strip():
+                # A presentation: conference name, place, dates, and the
+                # bracketed description APA prints after the title.
+                if (ref.get("event_title","") or "").strip():
+                    fields.append(f"  eventtitle = {{{{{ref['event_title'].strip()}}}}}")
+                if (ref.get("event_place","") or "").strip():
+                    fields.append(f"  venue     = {{{ref['event_place'].strip()}}}")
+                _ed = _norm_event_date(ref.get("event_date","") or "")
+                if _ed:
+                    fields.append(f"  date      = {{{_ed}}}")
+                _desc = genre or {"keynote": "Keynote address", "poster": "Poster presentation"}.get(stype, "Paper presentation")
+                fields.append(f"  type      = {{{_desc}}}")
+            _oy = (ref.get("original_year","") or "").strip()
+            if re.fullmatch(r"\d{3,4}", _oy):
+                fields.append(f"  origdate  = {{{_oy}}}")
             if (ref.get("accessed") or "").strip():
                 fields.append(f"  urldate   = {{{ref['accessed'].strip()}}}")
             if _norm_isbn(ref.get("isbn") or ""):
@@ -4271,6 +4960,37 @@ def export_bibtex():
                     headers={"Content-Disposition": "inline; filename=marginalia.bib"})
 
 
+def _csl_names(raw_names: str) -> list:
+    """CSL name list from a stored authors/editors string (v1.8.31: shared)."""
+    author_list = []
+    for raw in _export_author_tokens(raw_names or ""):
+        raw = raw.strip()
+        if not raw:
+            continue
+        _base, _sfx = _split_suffix(raw)
+        if _sfx:
+            _fam, _giv = _base.split(",", 1)
+            author_list.append({"family": _fam.strip(), "given": _giv.strip(), "suffix": _sfx})
+            continue
+        if _is_institution_token(raw):
+            # {University of Saskatchewan} → one literal name, never
+            # split into family/given (Dec 3 rendering bug).
+            author_list.append({"literal": _institution_name(raw)})
+        elif "," not in raw and _SURNAME_INITIALS_RE.match(raw):
+            _m = _SURNAME_INITIALS_RE.match(raw)
+            author_list.append({"family": _m.group(1), "given": ". ".join(_m.group(2)) + "."})
+        elif "," in raw:
+            family, given = raw.split(",", 1)
+            author_list.append({"family": family.strip(), "given": given.strip()})
+        else:
+            parts = raw.rsplit(" ", 1)
+            if len(parts) == 2:
+                author_list.append({"family": parts[1], "given": parts[0]})
+            else:
+                author_list.append({"literal": raw})
+    return author_list
+
+
 @app.route("/api/export/csl-json", methods=["GET"])
 def export_csl_json():
     """Live CSL JSON export with three-phase pipeline: parse, validate, serialize.
@@ -4293,7 +5013,7 @@ def export_csl_json():
         "preprint":                  "article",
         "essay":                     "article",
         "keynote":                   "speech",
-        "poster":                    "paper-conference",
+        "poster":                    "speech",
         "talk":                      "speech",
         "web":                       "webpage",
         "other":                     "document",
@@ -4302,6 +5022,7 @@ def export_csl_json():
     }
     items, errors = [], []
     all_refs = read_all_references()
+    _apa_ctx = _apa_keep_context(all_refs)   # v1.8.31: sentence-case titles for APA
     _incl_secondary = _export_includes_secondary()
     _live = {_export_cite_key(r)[0] for r in all_refs}
     _acct = {"exported": 0, "aliases": 0, "secondary": [], "failed": []}
@@ -4319,36 +5040,18 @@ def export_csl_json():
             csl_type = csl_type_map.get(ref.get("source_type","").lower(), "document")
 
             # Phase 3: serialize
-            author_list = []
-            for raw in _export_author_tokens(ref.get("authors","") or ""):
-                raw = raw.strip()
-                if not raw:
-                    continue
-                _base, _sfx = _split_suffix(raw)
-                if _sfx:
-                    _fam, _giv = _base.split(",", 1)
-                    author_list.append({"family": _fam.strip(), "given": _giv.strip(), "suffix": _sfx})
-                    continue
-                if _is_institution_token(raw):
-                    # {University of Saskatchewan} → one literal name, never
-                    # split into family/given (Dec 3 rendering bug).
-                    author_list.append({"literal": _institution_name(raw)})
-                elif "," not in raw and _SURNAME_INITIALS_RE.match(raw):
-                    _m = _SURNAME_INITIALS_RE.match(raw)
-                    author_list.append({"family": _m.group(1), "given": ". ".join(_m.group(2)) + "."})
-                elif "," in raw:
-                    family, given = raw.split(",", 1)
-                    author_list.append({"family": family.strip(), "given": given.strip()})
-                else:
-                    parts = raw.rsplit(" ", 1)
-                    if len(parts) == 2:
-                        author_list.append({"family": parts[1], "given": parts[0]})
-                    else:
-                        author_list.append({"literal": raw})
+            author_list = _csl_names(ref.get("authors","") or "")
 
-            item = {"id": slug, "type": csl_type, "title": _decode_entities(ref.get("title","")) or slug}
+            item = {"id": slug, "type": csl_type,
+                    "title": _apa_title_out(_decode_entities(ref.get("title","")), _apa_ctx) or slug}
             if author_list:
-                item["author"] = author_list
+                if str(ref.get("authors_are_editors") or "").strip().lower() == "true":
+                    item["editor"] = author_list      # edited book: prints "Name (Ed.)."
+                else:
+                    item["author"] = author_list
+            _eds = _csl_names(ref.get("editors","") or "")
+            if _eds and "editor" not in item:
+                item["editor"] = _eds
             year = ref.get("year","").strip()
             if year and year.isdigit():
                 item["issued"] = {"date-parts": [[int(year)]]}
@@ -4382,6 +5085,26 @@ def export_csl_json():
                     item[csl_key] = val
             if (ref.get("genre","") or "").strip():
                 item["genre"] = ref["genre"].strip()
+            # v1.8.31: APA 7 elements
+            if _stype == "chapter" and item.get("container-title"):
+                item["container-title"] = _apa_title_out(item["container-title"], _apa_ctx)
+            _an = (ref.get("article_number","") or "").strip()
+            if _an and csl_type == "article-journal" and not item.get("page"):
+                item["number"] = _an
+            _presentation = csl_type == "speech" or (csl_type == "paper-conference" and not item.get("container-title"))
+            if (ref.get("event_title","") or "").strip():
+                item["event-title"] = ref["event_title"].strip()
+            if (ref.get("event_place","") or "").strip():
+                item["event-place"] = ref["event_place"].strip()
+            _ed = _norm_event_date(ref.get("event_date","") or "")
+            if _ed and _presentation:
+                _dp = [[int(x) for x in d.split("-")] for d in _ed.split("/")]
+                item["issued"] = {"date-parts": _dp}
+            if _presentation and not item.get("genre"):
+                item["genre"] = {"keynote": "Keynote address", "poster": "Poster presentation"}.get(_stype, "Paper presentation")
+            _oy = (ref.get("original_year","") or "").strip()
+            if re.fullmatch(r"\d{3,4}", _oy):
+                item["original-date"] = {"date-parts": [[int(_oy)]]}
             _acc = _norm_date(ref.get("accessed","") or "")
             if _acc:
                 item["accessed"] = {"date-parts": [[int(x) for x in _acc.split("-")]]}
@@ -5692,6 +6415,12 @@ def enrich_doi_refetch(ref_filename):
         "isbn": result.get("isbn", ""),
         "author_orcids": result.get("author_orcids", ""),
         "keywords": normalise_keywords(result.get("keywords", "") or ""),
+        # v1.8.31: APA elements, blanks only like the rest
+        "editors": _normalise_author_tokens(result.get("editors", "") or ""),
+        "article_number": result.get("article_number", "") or "",
+        "event_title": result.get("event_title", "") or "",
+        "event_place": result.get("event_place", "") or "",
+        "event_date": result.get("event_date", "") or "",
     }
     history_entries = []
     for field_name, new_val in refetch_fields.items():
@@ -6628,15 +7357,61 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
                 note="Ask a local model for 3 to 6 keywords from the title and abstract (prefers terms already in your library; nothing ticked).")
 
     # ── DOI / citation fields ──────────────────────────────────────────────
-    if has("citation fields blank") and doi and network:
+    # v1.8.31: also when an APA element is missing (a journal name, volume,
+    # pages, editors, article number), not only when all four are blank.
+    try:
+        _apa_ctx = _apa_keep_context()
+        _apa_issues = _apa_check(ref, _apa_ctx)
+    except Exception:
+        _apa_ctx, _apa_issues = None, []
+    _apa_missing = [i for i in _apa_issues if i["cls"] == "missing"]
+    if (has("citation fields blank") or _apa_missing) and doi and network:
         res = _doi(doi)
         if res.get("_error"):
             add("url_doi", "info", note=f"DOI lookup failed: {res['_error']}")
         else:
-            for f in ("journal", "volume", "issue", "pages", "publisher", "isbn"):
+            for f in ("journal", "volume", "issue", "pages", "publisher", "isbn",
+                      "editors", "article_number", "event_title", "event_place", "event_date"):
                 new = str(res.get(f) or "").strip()
                 if new and not str(ref.get(f) or "").strip():
-                    add(f, "set", _decode_entities(new), res.get("_source", "CrossRef"), True)
+                    add(f, "set", _decode_entities(new), res.get("_source", "CrossRef"), True,
+                        "APA 7 element from the DOI record." if f in ("editors", "article_number") or f.startswith("event_") else "")
+
+    # ── APA 7 (v1.8.31) ─────────────────────────────────────────────────────
+    _t = (ref.get("title") or "").strip()
+    if _apa_ctx and _t and _apa_title_style(_t) == "title" and not has("pasted citation"):
+        _sc = _apa_title_out(_t, _apa_ctx)
+        _low = _apa_lowered_words(_t, _apa_ctx)
+        if _sc and _sc != _t:
+            add("title", "set", _sc, "rule: APA sentence case", False,
+                "APA titles are in sentence case; Zettlr prints this one that way already. Storing it saves you "
+                "checking it each time. Names stay capitalized only if Marginalia knows them"
+                + (": check " + ", ".join(_low[:6]) + "." if _low else ".")
+                + " Fix any it missed in Edit after saving; Marginalia learns from titles you correct.")
+    _u = (ref.get("url_doi") or "").strip()
+    _m = re.search(r"doi-org\.[\w.-]*(?:cyber\.usask\.ca|proxy[\w.-]*)/(10\.\d{4,9}/\S+)", _u, re.I)
+    if _m:
+        add("url_doi", "set", _m.group(1), "rule: proxy link to DOI", True,
+            "Library proxy link; readers outside the U of S cannot open it. The DOI inside it is kept.")
+    else:
+        _m = re.search(r"hdl-handle-net\.[\w.-]+/(\S+)", _u, re.I)
+        if _m:
+            add("url_doi", "set", "https://hdl.handle.net/" + _m.group(1), "rule: proxy link to Handle", True,
+                "Library proxy link; this is the same Handle, open to everyone.")
+        elif _u and _APA_PROXY_RE.search(_u):
+            add("url_doi", "info", note="Readers cannot open this link (proxy, login or file host). Find the DOI, "
+                "or a public page for the work, and paste it in Edit.")
+    _pub = (ref.get("publisher") or "").strip()
+    _m = re.match(r"^(.*Press)(Oxford|New York|Cambridge|London)$", _pub)
+    if _m:
+        add("publisher", "set", _m.group(1), "rule: CrossRef publisher", True,
+            f"CrossRef joined the city to the name (\"{_pub}\").")
+    if re.search(r"\(eds?\.?\)", ref.get("authors") or "", re.I):
+        add("authors", "set", re.sub(r"\s*\(eds?\.?\)", "", ref.get("authors") or "", flags=re.I).strip(), "rule: editor marker", False,
+            "\"(Ed.)\" in the author field prints as \"(Ed. ).\". Remove it here, then tick Authors are editors in Edit.")
+    for i in _apa_missing:
+        if i["field"] in ("event", "chapter") or (i["field"] == "publisher" and not doi):
+            add("_apa", "info", note="APA 7: " + i["reason"] + ". Add it in Edit.")
     if has("no DOI", "url_doi") and str(ref.get("doi_none") or "") != "true":
         add("url_doi", "action", "find_doi", note="Search CrossRef for this work's DOI, or mark that none exists.")
     for r in has("not a clean URL — suggested:"):
@@ -8233,31 +9008,84 @@ _MODEL_WORDS = {"DEEPSEEK", "QWEN", "MISTRAL", "COHERE", "GEMMA", "LLAMA", "GEMI
                 "DESTABILIZED", "STILL", "OPEN", "NOTE", "AI", "SOTL", "OK", "USA", "UK", "PDF", "DOI", "APA"}
 
 
+def _claim_stem(w: str) -> str:
+    w = w.lower()
+    for suf in ("ing", "ed", "es", "s", "ly"):
+        if len(w) > len(suf) + 3 and w.endswith(suf):
+            return w[:-len(suf)]
+    return w
+
+
+def _claim_pattern(term: str):
+    """v1.8.31: inflection-tolerant match ("expands" finds "expand",
+    "expanded", "expanding"), word by word, in order."""
+    words = re.findall(r"[a-z0-9]+", (term or "").lower())
+    if not words:
+        return None
+    return re.compile(r"\b" + r"\W+".join(re.escape(_claim_stem(w)) + r"[a-z]{0,4}" for w in words) + r"\b")
+
+
 def _synthesis_claim_check(synthesis: str, results: dict, prompt: str) -> list:
-    """Terms the synthesis attributes to the models that no response contains.
+    """Terms the synthesis attributes to the models that no response contains,
+    and (v1.8.31) terms the synthesis credits to one model that only another
+    model's answer contains.
 
     Plain matching, no model: quoted terms and acronyms (3+ capitals) in the
-    synthesis are looked up in every response and the prompt.
+    synthesis are looked up in every response and the prompt. Returns
+    strings (term not found anywhere) and dicts {term, note} (credited to
+    the wrong model).
     """
     if not synthesis or not results:
         return []
-    pool = (" ".join(results.values()) + " " + (prompt or "")).lower()
-    cands = []
-    for q in re.findall(r'"([^"\n]{2,60})"|“([^”\n]{2,60})”', synthesis):
-        cands.append((q[0] or q[1]).strip())
-    body = "\n".join(l for l in synthesis.splitlines() if sum(c.islower() for c in l) > 3)   # skip ALL-CAPS headings
-    for a in re.findall(r"\b[A-Z]{3,}[a-z]?\b", body):
-        if a not in _MODEL_WORDS:
-            cands.append(a)
+    texts = {m: str(t or "").lower() for m, t in results.items() if t and not str(t).startswith("Error")}
+    pool = (" ".join(texts.values()) + " " + (prompt or "")).lower()
+
+    def cands_in(text):
+        out = []
+        for q in re.findall(r'"([^"\n]{2,60})"|“([^”\n]{2,60})”', text):
+            out.append((q[0] or q[1]).strip())
+        body = "\n".join(l for l in text.splitlines() if sum(c.islower() for c in l) > 3)   # skip ALL-CAPS headings
+        for a in re.findall(r"\b[A-Z]{3,}[a-z]?\b", body):
+            if a not in _MODEL_WORDS:
+                out.append(a)
+        return out
+
+    def found(term, hay):
+        pat = _claim_pattern(term)
+        return bool(pat and pat.search(hay))
+
     flags, seen = [], set()
-    for c in cands:
+    for c in cands_in(synthesis):
         k = c.lower().strip(" .,:;")
         if not k or k in seen:
             continue
         seen.add(k)
-        if k not in pool:
+        if not found(k, pool):
             flags.append(c)
-    return flags[:10]
+
+    # Per-model attribution: a sentence that names a model and a term
+    aliases = {}
+    for m in texts:
+        base = re.split(r"[^a-z]", m.lower())[0]
+        if len(base) >= 3:
+            aliases.setdefault(base, []).append(m)
+    seen_mis = set()
+    for sent in re.split(r"(?<=[.!?])\s+|\n+", synthesis):
+        named = [m for al, ms in aliases.items() if re.search(r"\b" + re.escape(al) + r"\b", sent, re.I) for m in ms]
+        if not named:
+            continue
+        for c in cands_in(sent):
+            k = c.lower().strip(" .,:;")
+            if not k or k in seen_mis or k in {a for a in aliases}:
+                continue
+            if any(found(k, texts[m]) for m in named):
+                continue
+            others = [m for m in texts if m not in named and found(k, texts[m])]
+            if others:
+                seen_mis.add(k)
+                flags.append({"term": c, "note": f"credited to {', '.join(sorted(set(named)))}, but only "
+                                                 f"{', '.join(others)} said it"})
+    return flags[:12]
 
 
 # ─── Source weights and ref activity (v1.8.30) ──────────────────────────────
@@ -8368,10 +9196,10 @@ def _read_activity() -> list:
 _CITE_AT_RE = re.compile(r"(?<![\w@])@([A-Za-z][\w:.\-]*[A-Za-z0-9])")
 
 
-def _cited_in_writing(scope: str = "") -> dict:
+def _cited_in_writing(scope: str = "", refs: list = None) -> dict:
     """{ref filename: [writing slugs]} for @keys / aliases in Writing files now."""
     key_to_file = {}
-    for r in read_all_references():
+    for r in (refs if refs is not None else read_all_references()):
         for k in [r.get("export_key", "")] + _aliases(r):
             if k:
                 key_to_file[k] = r["_filename"]
