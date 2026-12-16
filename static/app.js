@@ -1633,24 +1633,34 @@ async function checkDuplicates() {
   if (btn) { btn.textContent = 'Check dupes'; btn.disabled = false; }
 }
 
+// v1.8.32: the local CSL JSON file is rewritten on the server when the
+// library changes; this button writes it now and shows where it went.
 async function syncCslJson() {
   const btn = document.querySelector('[onclick="syncCslJson()"]');
   const statusEl = document.getElementById('csl-sync-status');
-  if (btn) { btn.textContent = 'Syncing...'; btn.disabled = true; }
-  if (statusEl) statusEl.textContent = 'Syncing...';
+  if (btn) { btn.textContent = 'Writing...'; btn.disabled = true; }
+  if (statusEl) statusEl.textContent = 'Writing...';
   try {
     const res  = await fetch('/api/export/csl-json/sync', { method: 'POST' });
     const data = await res.json();
-    if (data.ok) {
-      const d = new Date(data.synced_at);
-      if (statusEl) statusEl.textContent = 'Last synced: ' + d.toLocaleString();
-    } else {
-      if (statusEl) statusEl.textContent = data.error || 'Sync failed';
-    }
+    if (data.ok) await refreshCslSyncStatus();
+    else if (statusEl) statusEl.textContent = data.error || 'Write failed';
   } catch(e) {
-    if (statusEl) statusEl.textContent = 'Sync error: ' + e.message;
+    if (statusEl) statusEl.textContent = 'Write error: ' + e.message;
   }
-  if (btn) { btn.textContent = 'Sync now'; btn.disabled = false; }
+  if (btn) { btn.textContent = 'Write now'; btn.disabled = false; }
+}
+
+async function refreshCslSyncStatus() {
+  const statusEl = document.getElementById('csl-sync-status');
+  if (!statusEl) return;
+  try {
+    const d = await (await fetch('/api/export/csl-json/sync-status')).json();
+    statusEl.style.color = '';
+    if (!d.path) { statusEl.textContent = 'No file set: Settings \u2192 Zettlr / CSL JSON file' + (d.suggested ? ' (iCloud Drive suggested)' : ''); return; }
+    if (d.error) { statusEl.style.color = '#c94242'; statusEl.textContent = d.error; return; }
+    statusEl.textContent = d.path + (d.synced_at ? ' \u00b7 written ' + new Date(d.synced_at).toLocaleString() + ' \u00b7 ' + d.items + ' items' : ' \u00b7 waiting for the first write (within a minute)');
+  } catch (e) { statusEl.textContent = '—'; }
 }
 
 function escHtml(s) {
@@ -4161,6 +4171,17 @@ async function highlightAuthorsInResponses() {
 }
 
 
+// v1.8.32: helpers for the surfaced panels
+function _isSentenceStart(text, idx) {
+  let j = idx - 1;
+  while (j >= 0 && /[ \t*_#>`"\u201c\u2018(\[\-\u2013\u2014\u2022]/.test(text[j])) j--;
+  if (j < 0) return true;
+  return /[.!?:;\n\r]/.test(text[j]);
+}
+function _citeFollows(text, end) {
+  return /^(?:['\u2019]s)?(?:\s+(?:et al\.?|and|&)\s*[A-Za-z\.]*)?,?\s*\(?\s*(?:1[5-9]\d\d|20\d\d)\b/.test(text.slice(end, end + 40));
+}
+
 // ── Synthesis refs chunk ──────────────────────────────────────────────────────
 // Scans all model responses + synthesis for author surnames. Discounts names
 // already present in the prompt (known context). Shows frequency count with
@@ -4198,11 +4219,30 @@ async function renderSynthesisRefsChunk(promptText, responsesText, synthesisText
 
     // Count surname appearances across responses + synthesis
     const allText = (responsesText + ' ' + synthesisText).toLowerCase();
+    const rawText = responsesText + ' ' + synthesisText;
+    const lowerWords = new Set((rawText.match(/\b[a-z][a-z\-]{2,}\b/g) || []));
     const counts  = {};
     Object.keys(surnameMap).forEach(s => {
       if (promptSurnames.has(s)) return;  // discount prompt names
-      const re    = new RegExp(`\\b${s}\\b`, 'g');
-      const hits  = (allText.match(re) || []).length;
+      if (/\s/.test(s)) {   // van Manen, de la Mora: as before
+        const re    = new RegExp(`\\b${s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'g');
+        const hits  = (allText.match(re) || []).length;
+        if (hits > 0) counts[s] = hits;
+        return;
+      }
+      // v1.8.32: a name is a capitalized word in the middle of a sentence, or
+      // one followed by a year ("Learning (2019)"). "According" at the start
+      // of a sentence and "learning" the common word no longer count; a
+      // surname that the answers also use in lowercase needs a year.
+      const cap = s.charAt(0).toUpperCase() + s.slice(1);
+      const re  = new RegExp(`\\b${cap.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'g');
+      const common = lowerWords.has(s);
+      let hits = 0, m;
+      while ((m = re.exec(rawText)) !== null) {
+        const cite = _citeFollows(rawText, m.index + cap.length);
+        if ((common || _isSentenceStart(rawText, m.index)) && !cite) continue;
+        hits++;
+      }
       if (hits > 0) counts[s] = hits;
     });
 
@@ -4281,7 +4321,14 @@ async function renderSynthesisRefsChunk(promptText, responsesText, synthesisText
     // answers is a concept (Relevance, Relationships in a list of the Rs),
     // not a person, unless a citation pattern names it as an author.
     const lowerSeen = new Set((fullText.match(/\b[a-z][a-z\-]{3,}\b/g) || []));
-    const tokens = (responsesText + ' ' + synthesisText).match(/\b[A-Z][a-z]{3,}(?:-[A-Z][a-z]{2,})?\b/g) || [];
+    // v1.8.32: capitalized words at the start of a sentence, a list item or a
+    // heading ("According", "Focus", "**Learning**:") are not names or concepts.
+    const tokens = [];
+    { const tre = /\b[A-Z][a-z]{3,}(?:-[A-Z][a-z]{2,})?\b/g; let tm;
+      while ((tm = tre.exec(fullText)) !== null) {
+        if (_isSentenceStart(fullText, tm.index) && !authorSignalWeight[tm[0].toLowerCase()] && !_citeFollows(fullText, tm.index + tm[0].length)) continue;
+        tokens.push(tm[0]);
+      } }
 
     tokens.forEach(t => {
       const tl = t.toLowerCase();
@@ -4654,16 +4701,7 @@ function toggleBibTexPanel() {
   if (panel.style.display === 'block') {
     checkExportIncomplete();
     refreshExportReport();
-    // Refresh last-synced status from settings
-    fetch('/api/settings').then(r => r.json()).then(data => {
-      const statusEl = document.getElementById('csl-sync-status');
-      if (!statusEl) return;
-      if (data.csl_synced_at) {
-        try { statusEl.textContent = 'Last synced: ' + new Date(data.csl_synced_at).toLocaleString(); } catch(e) {}
-      } else if (!data.csl_sync_path) {
-        statusEl.textContent = 'Sync path not configured — set in Settings';
-      }
-    }).catch(() => {});
+    refreshCslSyncStatus();
   }
 }
 function copyBibTexUrl() {
@@ -5869,15 +5907,19 @@ async function openSettingsModal() {
     if (slmSel) slmSel.value   = data.slm_default || 'qwen2.5:0.5b';
     const cslPath = document.getElementById('settings-csl-sync-path');
     if (cslPath) cslPath.value = data.csl_sync_path || '';
-    // Update sync status in export panel
-    const syncStatus = document.getElementById('csl-sync-status');
-    if (syncStatus && data.csl_synced_at) {
+    const cslErr = document.getElementById('settings-csl-error'); if (cslErr) cslErr.style.display = 'none';
+    // v1.8.32: offer iCloud Drive when no file is set
+    const sug = document.getElementById('settings-csl-suggest');
+    if (sug) {
+      sug.style.display = 'none'; sug.innerHTML = '';
       try {
-        const d = new Date(data.csl_synced_at);
-        syncStatus.textContent = 'Last synced: ' + d.toLocaleString();
-      } catch(e) {}
-    } else if (syncStatus && !data.csl_sync_path) {
-      syncStatus.textContent = 'Sync path not configured';
+        const st = await (await fetch('/api/export/csl-json/sync-status')).json();
+        if (!data.csl_sync_path && st.suggested) {
+          const a = document.createElement('a'); a.href = '#'; a.textContent = 'Use iCloud Drive: ' + st.suggested;
+          a.onclick = (ev) => { ev.preventDefault(); if (cslPath) cslPath.value = st.suggested; };
+          sug.appendChild(a); sug.style.display = '';
+        }
+      } catch (e) {}
     }
     // Populate project dropdown
     if (defProj) {
@@ -5915,11 +5957,18 @@ async function saveSettings() {
     if (defProj) data.default_project = defProj.value;
     const cslPath = document.getElementById('settings-csl-sync-path');
     if (cslPath) data.csl_sync_path = cslPath.value.trim();
-    await fetch('/api/settings', {
+    const sres = await fetch('/api/settings', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify(data)
     });
+    if (!sres.ok) {   // v1.8.32: the CSL file path is checked before saving
+      const e = await sres.json().catch(() => ({}));
+      const el = document.getElementById('settings-csl-error');
+      if (el) { el.textContent = e.error || 'Settings not saved'; el.style.display = ''; }
+      return;
+    }
     closeSettingsModal();
+    if (data.csl_sync_path) fetch('/api/export/csl-json/sync', { method: 'POST' }).then(() => refreshCslSyncStatus()).catch(() => {});
     // Apply default project to session selector if set
     if (defProj) {
       const ss = document.getElementById('session-project-select');
@@ -6917,13 +6966,25 @@ async function findIsbn(filename, box, onPicked) {
         r2.appendChild(_el('div', '', [ed.title, ed.publishers, ed.date].filter(Boolean).join(' · ')));
         r2.appendChild(_el('div', 'font-size:10px;color:var(--muted)', [ed.isbn || 'no ISBN', ed.languages, ed.format, ed.pages ? ed.pages + ' pp.' : '', ed.subjects ? ed.subjects + ' subjects' : ''].filter(Boolean).join(' · ')));
         if (ed.isbn) {
-          const u = _el('button', 'font-size:10px;margin-top:2px', 'Use this ISBN'); u.className = 'btn-primary';
+          // v1.8.32: a blank publisher is filled from the edition you pick
+          const _ref = (typeof allRefs !== 'undefined' ? allRefs : []).find(r => r._filename === filename) || {};
+          const _pubField = (editingFilename === filename) ? document.getElementById('edit-publisher') : null;
+          const _curPub = String((_pubField ? _pubField.value : _ref.publisher) || '').trim();
+          const _edPub = String(ed.publishers || '').split(';')[0].trim();
+          const _fillPub = !_curPub && !!_edPub;
+          const _lab = _fillPub ? 'Use this ISBN + publisher' : 'Use this ISBN';
+          const u = _el('button', 'font-size:10px;margin-top:2px', _lab); u.className = 'btn-primary';
+          if (_fillPub) u.title = 'Also saves the publisher: ' + _edPub;
           u.onclick = async () => {
             u.disabled = true; u.textContent = 'Saving…';
-            const s = await (await fetch('/api/references/' + encodeURIComponent(filename), { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ isbn: ed.isbn, _source: 'Open Library' }) })).json();
-            if (s.error) { alert(s.error); u.disabled = false; u.textContent = 'Use this ISBN'; return; }
+            const body = { isbn: ed.isbn, _source: 'Open Library' };
+            if (_fillPub) body.publisher = _edPub;
+            const s = await (await fetch('/api/references/' + encodeURIComponent(filename), { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) })).json();
+            if (s.error) { alert(s.error); u.disabled = false; u.textContent = _lab; return; }
             const f = document.getElementById('edit-isbn'); if (f && editingFilename === filename) f.value = ed.isbn;
-            box.innerHTML = ''; box.appendChild(_el('div', 'color:var(--verified, #2e8b57)', '✓ ISBN ' + ed.isbn + ' saved.'));
+            if (_fillPub && _pubField) _pubField.value = _edPub;
+            if (_fillPub && _ref) _ref.publisher = _edPub;
+            box.innerHTML = ''; box.appendChild(_el('div', 'color:var(--verified, #2e8b57)', '✓ ISBN ' + ed.isbn + ' saved' + (_fillPub ? ', publisher ' + _edPub : '') + '.'));
             if (onPicked) await onPicked(ed.isbn);
           };
           r2.appendChild(u);
@@ -7295,17 +7356,22 @@ function _libScope() {
            writing: document.getElementById('session-writing-select')?.value || '' };
 }
 
-async function runLibraryCheck(prompt) {
+// v1.8.32: the prompt is compared trimmed (the send trims; the panel did not,
+// so every send re-ran the check). autotick=false: new matches are shown but
+// none is ticked — used at send time, when you have not seen them.
+async function runLibraryCheck(prompt, autotick = true) {
   const panel = document.getElementById('library-panel');
-  if (!prompt.trim()) { if (panel) panel.style.display = 'none'; _libState = { prompt: '', matches: [], ticked: new Set(), named: [] }; return; }
+  const key = String(prompt || '').trim();
+  if (!key) { if (panel) panel.style.display = 'none'; _libState = { prompt: '', matches: [], ticked: new Set(), named: [], unseen: false }; return; }
   let d;
-  try { d = await (await fetch('/api/library-check', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ prompt, ..._libScope() }) })).json(); }
+  try { d = await (await fetch('/api/library-check', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ prompt: key, ..._libScope() }) })).json(); }
   catch (e) { return; }
   const prev = _libState.matches || [];
-  // keep your ticks; newly matched refs with an abstract or your notes start ticked
+  // keep your ticks; newly matched refs start ticked when the check says so
+  // (abstract or your notes, or the author the prompt names)
   const keep = new Set([..._libState.ticked].filter(f => (d.matches || []).some(m => m.file === f)));
-  (d.matches || []).forEach(m => { if (!prev.some(x => x.file === m.file) && m.useful) keep.add(m.file); });
-  _libState = { prompt, matches: d.matches || [], ticked: keep, named: d.named || [] };
+  if (autotick) (d.matches || []).forEach(m => { const t = (m.tick !== undefined) ? m.tick : m.useful; if (!prev.some(x => x.file === m.file) && t) keep.add(m.file); });
+  _libState = { prompt: key, matches: d.matches || [], ticked: keep, named: d.named || [], unseen: !autotick };
   renderLibraryPanel();
 }
 
@@ -7332,13 +7398,18 @@ function renderLibraryPanel() {
     head.textContent = '◎ Library check: no matching source. The models will be told your library has nothing on this, and to flag claims they cannot verify.';
     panel.appendChild(head); return;
   }
-  head.textContent = '◎ In your library (' + ms.length + ') — ticked sources go to every model as library context (abstract, library description and your own notes; pasted model/web text and AI annotations are never sent). Title-only sources start unticked:';
+  head.textContent = '◎ In your library (' + ms.length + ') — ticked sources go to every model as library context (abstract, library description and your own notes; pasted model/web text and AI annotations are never sent). Title-only sources start unticked unless the prompt names their author:';
   panel.appendChild(head);
+  if (_libState.unseen) {
+    const u = document.createElement('div'); u.style.cssText = 'font-size:10px;color:#c9a832;margin-bottom:3px';
+    u.textContent = '\u26a0 The prompt changed after this list last updated. Only sources you had ticked were sent; tick any of these and send again if you want them.';
+    panel.appendChild(u);
+  }
   ms.forEach(m => {
     const row = document.createElement('div'); row.style.cssText = 'font-size:11px;padding:2px 0';
     const lab = document.createElement('label'); lab.style.cursor = 'pointer';
     const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = _libState.ticked.has(m.file); cb.style.marginRight = '4px';
-    cb.onchange = () => { if (cb.checked) _libState.ticked.add(m.file); else _libState.ticked.delete(m.file); };
+    cb.onchange = () => { if (cb.checked) _libState.ticked.add(m.file); else _libState.ticked.delete(m.file); _libState.unseen = false; };
     lab.appendChild(cb);
     const a = String(m.authors || '').split(';')[0].replace(/[{}]/g, '').split(',')[0].trim();
     lab.appendChild(document.createTextNode((a || 'Anon.') + ' ' + (m.year || 'n.d.') + ' — ' + String(m.title || '').slice(0, 90)));
@@ -7357,8 +7428,16 @@ function renderLibraryPanel() {
   });
 }
 
+// v1.8.32: only sources you saw ticked are sent. If the prompt changed after
+// the panel last ran, the check runs again for the record (and shows what it
+// found), but nothing new is ticked behind your back.
 async function _libraryPayload(prompt) {
-  if (_libState.prompt !== prompt) await runLibraryCheck(prompt);
+  const seen = new Set(_libState.ticked);
+  if ((_libState.prompt || '') !== String(prompt || '').trim()) {
+    await runLibraryCheck(prompt, false);
+    _libState.ticked = new Set([...seen].filter(f => (_libState.matches || []).some(m => m.file === f)));
+    renderLibraryPanel();
+  }
   return { library_check: true, library_refs: [..._libState.ticked], library_matched: (_libState.matches || []).map(m => m.file) };
 }
 

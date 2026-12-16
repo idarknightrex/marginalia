@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.31.1212-1949
+Marginalia — app.py  v1.8.32.1216-1642
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -17,6 +17,54 @@ Key subsystems:
   - Audit engine: _audit_ref() with severity levels and persistent flags
   - Session management: session lifecycle, model calls, cost tracking
   - Research Onion: method-layer tagging per reference
+
+v1.8.32 (even: security audit) — Zettlr's local file, APA follow-ups, the
+Freire run (Raj, Dec 12–16):
+  - CSL JSON as a local file for Zettlr ("zettlr won't look into
+    marginalia. I need a local file"). Settings > Zettlr / CSL JSON file;
+    iCloud Drive is offered when it exists on the server. The backup
+    worker rewrites the file within a minute of any change to the
+    references (atomic write; skipped when the bytes are the same, so
+    iCloud does not re-upload). References > Export shows the path, when
+    it was written and the item count; "Write now" writes at once.
+    Output only.
+  - APA names: surnames are read as CSL names, so "Sylvia Wynter" (given
+    name first) is protected like "Wynter, S."; editors count; full names
+    ("Sylvia Wynter") and particle names in both orders are phrases.
+  - APA "check these" lists: a capitalized word counts as common when the
+    word list knows its singular or stem (Practices, Studies, Planning,
+    Self-Efficacy).
+  - Publisher: Fix proposes the publisher of the ISBN's edition from Open
+    Library (ticked) for books with an ISBN and no publisher; Find ISBN's
+    "Use this ISBN + publisher" fills a blank publisher with the edition's.
+  - BibTeX import reads editor (an entry with only editors is an edited
+    book) and decodes LaTeX accents ({\\'e}, \\"{o}, {\\c{c}}, \\ss, \\&).
+  - Library check (Freire run, Dec 15): a quoted single lowercase word
+    ("reality") is not a named term; an author the prompt names (with the
+    year, if the prompt gives one) is the anchor: matched and ticked, even
+    title-only; with an anchor, matches on general words only start
+    unticked. Quoted spans are matched whole, then by length (a long quote
+    shifted every later pair, in the prompt terms and the synthesis check).
+  - Send: only sources you saw ticked go to the models. If the prompt
+    changed after the panel ran, the check runs again for the record but
+    ticks nothing new, and the panel says so. The prompt is compared
+    trimmed (every send re-ran the check). When matches existed but none
+    was ticked, the models are no longer told the library has nothing.
+  - References surfaced: capitalized words at a sentence, list or heading
+    start (According, Focus) are not names or concepts; a surname that the
+    answers also use in lowercase (Learning) counts only with a year.
+  - Ingest: the Export block is gone (a pointer to References > Export).
+  - Security audit: the CSL file must be a .json in the home folder, not
+    hidden, not in Marginalia's folders, and an existing file is replaced
+    only if it is already a JSON list (checked when settings are saved and
+    again before each write; symlinks refused). Settings must be a JSON
+    object. The PDF folder scan reads only folders in the home folder or
+    on an external drive (/Volumes), not hidden ones. Keep-words POST
+    tolerates a non-object body. Traversal fuzz over all 30 parameterised
+    routes: nothing outside canonical readable. Unchanged: no auth, all
+    interfaces.
+  - Speed: the APA phrase pass tests each phrase as a substring first
+    (about 300 phrases with library names; References load 0.13 s).
 
 v1.8.31 (odd: dead route audit) — APA 7 strict (Raj, Dec 12: lit review
 feedback; "we need to be strict on apa 7"):
@@ -442,7 +490,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.31.1212-1949"
+APP_VERSION = "1.8.32.1216-1642"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -649,6 +697,7 @@ def write_canonical_reference(data: dict) -> Path:
                     if str(data.get("abstract") or "").strip() else ""),
                    # v1.8.31: APA 7 elements (CrossRef supplies some of them)
                    ("editors", _normalise_author_tokens(re.sub(r"[\r\n]+", " ", str(data.get("editors") or "")))),
+                   ("authors_are_editors", "true" if str(data.get("authors_are_editors") or "").strip().lower() == "true" else ""),
                    ("event_title", re.sub(r"[\r\n]+", " ", str(data.get("event_title") or "")).strip()[:200]),
                    ("event_place", re.sub(r"[\r\n]+", " ", str(data.get("event_place") or "")).strip()[:120]),
                    ("event_date", _norm_event_date(str(data.get("event_date") or ""))),
@@ -1846,6 +1895,49 @@ def _bib_entry_type(entry_type: str) -> tuple:
     return _BIB_TYPE_MAP.get(t, "other"), genre
 
 
+# ─── LaTeX accents in imported BibTeX (v1.8.32) ──────────────────────────────
+# Zotero, Google Scholar and Gemini write {\'e}, \"{o}, {\c{c}}, \ss. Import
+# decodes them to the characters (Côté, Müller, Françoise), so titles and
+# names match the rest of the library and the duplicate check.
+_LATEX_ACCENT = {"'": "\u0301", "`": "\u0300", "^": "\u0302", '"': "\u0308", "~": "\u0303",
+                 "=": "\u0304", ".": "\u0307", "u": "\u0306", "v": "\u030c", "H": "\u030b",
+                 "c": "\u0327", "k": "\u0328", "r": "\u030a"}
+_LATEX_SPECIAL = {"ss": "ß", "o": "ø", "O": "Ø", "ae": "æ", "AE": "Æ", "oe": "œ", "OE": "Œ",
+                  "aa": "å", "AA": "Å", "l": "ł", "L": "Ł", "i": "ı", "j": "ȷ"}
+_LATEX_SYM_ACC = re.compile(r"\\([\'`^\"~=.])\s*(?:\{\s*(\\?[A-Za-z]{1,2})\s*\}|(\\?[A-Za-z]))")
+_LATEX_LET_ACC = re.compile(r"\\([uvHckr])(?:\s*\{\s*(\\?[A-Za-z]{1,2})\s*\}|\s+([A-Za-z]))")
+_LATEX_SPEC_RE = re.compile(r"\\(ss|ae|AE|oe|OE|aa|AA|[oOlLij])(?![A-Za-z])\s?")
+
+
+def _latex_decode(text: str) -> str:
+    """{\\'e} -> é, \\ss -> ß, \\& -> &. Leaves anything it does not know."""
+    t = str(text or "")
+    if "\\" not in t:
+        return t
+    def base(ch):
+        if ch.startswith("\\"):
+            return {"i": "i", "j": "j"}.get(ch[1:], _LATEX_SPECIAL.get(ch[1:], ch[1:]))
+        return ch
+    def acc(m):
+        b = base(m.group(2) or m.group(3) or "")
+        return unicodedata.normalize("NFC", b[:1] + _LATEX_ACCENT[m.group(1)] + b[1:])
+    for _ in range(2):   # nested forms: {\'{\i}}
+        t = _LATEX_SYM_ACC.sub(acc, t)
+        t = _LATEX_LET_ACC.sub(acc, t)
+    t = _LATEX_SPEC_RE.sub(lambda m: _LATEX_SPECIAL[m.group(1)], t)
+    t = re.sub(r"\\([&%$#_])", r"\1", t)
+    t = re.sub(r"\{([^\W\d_])\}", r"\1", t)        # {é} -> é
+    return t
+
+
+def _bib_people(raw: str) -> str:
+    """BibTeX "A and B" -> "A; B", accents decoded, tokens normalised."""
+    if not raw:
+        return ""
+    return _normalise_author_tokens("; ".join(_split_bib_and(_latex_decode(raw))))
+
+
+
 def parse_bibtex_import(text: str) -> list:
     """Parse BibTeX-formatted text into a list of reference dicts for import.
 
@@ -1871,9 +1963,10 @@ def parse_bibtex_import(text: str) -> list:
         return _parse_bibtex_minimal(text)
     records = []
     for entry in _entries:
-        authors_raw = entry.get("author", "")
-        authors = "; ".join(_split_bib_and(authors_raw)) if authors_raw else ""
-        authors = _normalise_author_tokens(authors)
+        entry = {k: (_latex_decode(v) if isinstance(v, str) and k not in ("ID", "ENTRYTYPE", "author", "editor") else v)
+                 for k, v in entry.items()}
+        authors = _bib_people(entry.get("author", ""))
+        editors = _bib_people(entry.get("editor", ""))   # v1.8.32: editors were dropped
         _stype, _genre = _bib_entry_type(entry.get("ENTRYTYPE", ""))
         abstract   = strip_jats(entry.get("abstract", "").strip())
         annote_raw = entry.get("annote", "").strip()
@@ -1906,7 +1999,10 @@ def parse_bibtex_import(text: str) -> list:
             "accessed":     entry.get("urldate", ""),
             "date":         entry.get("date", ""),
             "needs_review": truncated,
+            "editors":      editors,
         }
+        if editors and not authors:
+            rec["authors"], rec["editors"], rec["authors_are_editors"] = editors, "", "true"   # edited book
         # Preserve the BibTeX entry's own cite key so the researcher keeps
         # their existing citation identifiers through import/export round-trips.
         bib_id = entry.get("ID", "").strip()
@@ -1942,12 +2038,11 @@ def _parse_bibtex_minimal(text: str) -> list:
                     elif entry[i] == '}': depth -= 1
                     i += 1
                 val = entry[start:i-1].strip()
-                return re.sub(r'\s+', ' ', val)
+                return _latex_decode(re.sub(r'\s+', ' ', val))
             m2 = re.search(rf'\b{name}\s*=\s*"([^"]*)"', entry, re.IGNORECASE | re.DOTALL)
-            return re.sub(r'\s+', ' ', m2.group(1).strip()) if m2 else ""
-        authors_raw = field("author")
-        authors = "; ".join(_split_bib_and(authors_raw)) if authors_raw else ""
-        authors = _normalise_author_tokens(authors)
+            return _latex_decode(re.sub(r'\s+', ' ', m2.group(1).strip())) if m2 else ""
+        authors = _bib_people(field("author"))
+        editors = _bib_people(field("editor"))   # v1.8.32
         _etype = re.match(r'@(\w+)\{', entry)
         _stype, _genre = _bib_entry_type(_etype.group(1) if _etype else "")
         abstract   = strip_jats(field("abstract").strip())
@@ -1980,7 +2075,10 @@ def _parse_bibtex_minimal(text: str) -> list:
             "accessed":     field("urldate"),
             "date":         field("date"),
             "needs_review": truncated,
+            "editors":      editors,
         }
+        if editors and not authors:
+            rec["authors"], rec["editors"], rec["authors_are_editors"] = editors, "", "true"   # edited book
         # Extract cite key from @type{citekey, ...}
         ck_match = re.match(r'@\w+\{([^,]+)', entry)
         if ck_match:
@@ -2217,7 +2315,16 @@ def set_export_secondary():
 
 @app.route("/api/settings", methods=["POST"])
 def post_settings():
-    save_settings(request.json)
+    data = request.json
+    if not isinstance(data, dict):
+        return jsonify({"error": "Settings must be a JSON object"}), 400
+    # v1.8.32: the CSL sync file is checked before it is stored (see _csl_sync_target)
+    raw = str(data.get("csl_sync_path") or "").strip()
+    if raw:
+        _dest, err = _csl_sync_target(raw)
+        if err:
+            return jsonify({"error": err, "field": "csl_sync_path"}), 400
+    save_settings(data)
     return jsonify({"status": "saved"})
 
 @app.route("/api/references", methods=["GET"])
@@ -2749,6 +2856,37 @@ def _apa_dict_has_lower(word: str) -> bool:
     return word.lower() in _apa_dict_load()[1]
 
 
+def _apa_common_word(word: str) -> bool:
+    """v1.8.32: the word list knows this word, or its singular or stem, in
+    lowercase (Practices, Teachers, Learners, Self-Efficacy are common words
+    even though the list has only "practice", "teacher", "learner")."""
+    w = (word or "").lower().strip("'’")
+    if not w:
+        return False
+    if _apa_dict_has_lower(w):
+        return True
+    if "-" in w:
+        parts = [x for x in w.split("-") if x]
+        return bool(parts) and all(_apa_common_word(x) for x in parts)
+    cands = []
+    if w.endswith("ies") and len(w) > 4:
+        cands.append(w[:-3] + "y")
+    if w.endswith("es") and len(w) > 4:
+        cands.append(w[:-2])
+    if w.endswith("s") and not w.endswith("ss") and len(w) > 3:
+        cands.append(w[:-1])
+    for suf in ("ings", "ing", "ed", "ers", "er", "ly", "ness", "ments", "ment", "ities", "ity",
+                "isms", "ism", "ists", "ist", "ations", "ation", "als", "al", "ives", "ive"):
+        if w.endswith(suf) and len(w) - len(suf) >= 3:
+            base = w[:-len(suf)]
+            cands += [base, base + "e"]
+            if len(base) > 3 and base[-1] == base[-2]:
+                cands.append(base[:-1])          # planning -> plan
+            if base.endswith("i"):
+                cands.append(base[:-1] + "y")    # studied -> study
+    return any(_apa_dict_has_lower(c) for c in cands)
+
+
 def _apa_core(tok: str) -> str:
     return re.sub(r"(['’]s|['’])$", "", tok.strip(".,;:!?\"“”‘’()[]"))
 
@@ -2864,14 +3002,26 @@ def _apa_keep_context(refs: list = None) -> dict:
         for k, m in enumerate(_APA_TOKEN_RE.finditer(str(r.get("title") or ""))):
             if k and m.group(0)[:1].islower():
                 lower_seen.add(_apa_core(m.group(0)).lower())
+    # v1.8.32: names read through _csl_names, so "Sylvia Wynter" (given name
+    # first) protects Wynter as "Wynter, S." always did; editors count too.
+    _PART = r"(?:van|von|de|da|del|della|der|den|du|la|le|di|dos|das|ten|ter)"
     for r in refs:
-        for tok in _export_author_tokens(str(r.get("authors") or "")):
-            fam = tok.split(",", 1)[0].strip(" {}")
-            if " " in fam and "," in tok and re.fullmatch(r"(?:[a-z]+ )+[A-Z][\wÀ-ÿ'’\-]+", fam):
+        names = _csl_names(str(r.get("authors") or "")) + _csl_names(str(r.get("editors") or ""))
+        for nm in names:
+            fam = str(nm.get("family") or "").strip(" {}")
+            if not fam:
+                continue
+            giv = str(nm.get("given") or "")
+            tail = re.search(r"((?:\b" + _PART + r"\s+)+)$", giv)
+            if tail and " " not in fam:
+                fam = tail.group(1).strip() + " " + fam   # "Max van" + "Manen"
+            if " " in fam and re.fullmatch(r"(?:[a-z]+ )+[A-Z][\wÀ-ÿ'’\-]+", fam):
                 phrases.append(fam)   # da Vinci, van Manen, de la Mora Velasco
                 continue
             if " " in fam or len(fam) < 3 or not fam[:1].isupper():
                 continue
+            if re.fullmatch(r"[A-ZÀ-Þ][a-zà-ÿ'’\-]{2,}", giv.strip()):
+                phrases.append(giv.strip() + " " + fam)   # "Sylvia Wynter" in a title keeps both
             if fam.lower() in lower_seen or fam.lower() in _APA_SMALL or fam.lower() in words:
                 continue
             if _apa_dict_proper():
@@ -2898,7 +3048,10 @@ def _apa_sentence_case(text: str, ctx: dict) -> tuple:
     style = _apa_title_style(t)
     # Phrase matches first (case-insensitive), recorded by span
     taken = []
+    _tl = t.lower()
     for ph in ctx.get("phrases", []):
+        if ph.lower() not in _tl:
+            continue   # v1.8.32: cheap test first (about 300 phrases with library names)
         for m in re.finditer(r"(?<![\w])" + re.escape(ph) + r"(?![\w])", t, re.I):
             if not any(a < m.end() and m.start() < b for a, b, _p in taken):
                 taken.append((m.start(), m.end(), ph))
@@ -3002,7 +3155,7 @@ def _apa_lowered_words(text: str, ctx: dict) -> list:
         orig = src.get(w.lower(), w)
         if orig != w and orig[:1].isupper() and w[:1].islower() and w.lower() not in _APA_SMALL:
             core = _apa_core(orig)
-            if ctx.get("dict") and _apa_dict_has_lower(core.lower()):
+            if ctx.get("dict") and _apa_common_word(core):
                 continue
             if core not in lowered:
                 lowered.append(core)
@@ -3206,7 +3359,8 @@ def apa_keep_words():
     (proper nouns the rules cannot know). Merged into settings."""
     st = load_settings() or {}
     if request.method == "POST":
-        raw = (request.json or {}).get("words", "")
+        _body = request.get_json(silent=True)
+        raw = _body.get("words", "") if isinstance(_body, dict) else ""   # v1.8.32 audit: non-object body
         items = raw if isinstance(raw, list) else re.split(r"[\n,;]+", str(raw))
         clean = []
         for w in items:
@@ -3972,7 +4126,9 @@ def handle_prompt():
     # v1.8.29: library grounding. Ticked refs go to EVERY model (local and
     # cloud); when the check ran and nothing matched, the models are told so.
     lib_files = [f for f in (data.get("library_refs") or []) if isinstance(f, str) and _pen_path(f)]
-    lib_ran = bool(data.get("library_check"))
+    # v1.8.32: "your library has nothing on this" only when nothing matched;
+    # matches you left unticked are your choice, not an empty library.
+    lib_ran = bool(data.get("library_check")) and not data.get("library_matched")
     lib_text, lib_keys, lib_meta = _grounding_block(lib_files, lib_ran, full_prompt, project_tag or writing_tag)
     if lib_text:
         prompt_local = lib_text + "\n\n" + prompt_local
@@ -5140,31 +5296,141 @@ def export_csl_json():
                     })
 
 
+# ─── CSL JSON as a local file for Zettlr (v1.8.32) ───────────────────────────
+# Raj, Dec 12: "zettlr won't look into marginalia. I need a local file".
+# The CSL JSON export is written to settings.csl_sync_path and rewritten
+# automatically (checked every minute by the backup worker) whenever the
+# references change. Output only: canonical is never touched. The file is
+# written atomically (temp file + rename) so Zettlr never reads half a file,
+# and only when its bytes would change, so iCloud does not re-upload
+# identical copies.
+#
+# Security (v1.8.32 audit): the path comes from settings, which any browser
+# on the tailnet can POST. It must be a .json file under the home folder,
+# outside hidden folders and outside Marginalia's own folders, and an
+# existing file is only replaced if it already holds a JSON list (a CSL
+# library), so the setting cannot be used to overwrite an unrelated file.
+
+_CSL_SYNC = {"sig": None, "at": None, "path": "", "error": "", "items": 0, "written": False}
+_CSL_SYNC_LOCK = threading.Lock()
+
+
+def _csl_icloud_suggestion() -> str:
+    d = Path.home() / "Library" / "Mobile Documents" / "com~apple~CloudDocs"
+    return str(d / "Marginalia" / "marginalia.json") if d.is_dir() else ""
+
+
+def _csl_sync_target(raw: str):
+    """(Path, "") when the configured path is allowed, else (None, reason)."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None, "No sync file set. Set one in Settings."
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        return None, "Use a full path (starting with / or ~)."
+    if p.suffix.lower() != ".json":
+        return None, "The sync file must end in .json."
+    try:
+        home = Path.home().resolve()
+        rp = p.parent.resolve() / p.name
+        rel = rp.relative_to(home)
+    except Exception:
+        return None, "The sync file must be inside your home folder."
+    # "Library/Mobile Documents" (iCloud Drive) is allowed; hidden folders are not.
+    if any(part.startswith(".") for part in rel.parts):
+        return None, "The sync file cannot be in a hidden folder."
+    for own in (APP_ROOT, CANONICAL_DIR):
+        try:
+            rp.relative_to(Path(own).resolve())
+            return None, "The sync file cannot be inside Marginalia's own folders."
+        except Exception:
+            pass
+    if rp.exists():
+        if not rp.is_file() or rp.is_symlink():
+            return None, "That path is not a plain file."
+        try:
+            if rp.stat().st_size > 0 and not isinstance(json.loads(rp.read_text(encoding="utf-8")), list):
+                return None, "A different file already exists there. Marginalia only replaces its own CSL JSON."
+        except Exception:
+            return None, "A different file already exists there. Marginalia only replaces its own CSL JSON."
+    return rp, ""
+
+
+def _csl_refs_signature(dest) -> tuple:
+    """Changes when anything that shapes the export changes."""
+    newest, count = 0, 0
+    try:
+        for f in REFERENCES_DIR.glob("*.md"):
+            count += 1
+            m = f.stat().st_mtime_ns
+            if m > newest:
+                newest = m
+    except Exception:
+        pass
+    try:
+        st = SETTINGS_PATH.stat().st_mtime_ns if SETTINGS_PATH.exists() else 0
+    except Exception:
+        st = 0
+    return (count, newest, st, str(dest), dest.exists() if dest else False)
+
+
+def _csl_sync_write(force: bool = False) -> dict:
+    """Write the CSL JSON file if the library changed (or force). Never raises."""
+    with _CSL_SYNC_LOCK:
+        return _csl_sync_write_locked(force)
+
+
+def _csl_sync_write_locked(force: bool) -> dict:
+    import hashlib
+    st = load_settings() or {}
+    dest, err = _csl_sync_target(st.get("csl_sync_path") or "")
+    if not dest:
+        _CSL_SYNC.update({"error": err if (st.get("csl_sync_path") or "").strip() else "", "path": ""})
+        return {"ok": False, "error": err}
+    sig = _csl_refs_signature(dest)
+    if not force and sig == _CSL_SYNC["sig"]:
+        return {"ok": True, "skipped": True, "path": str(dest)}
+    try:
+        with app.test_request_context():
+            data = export_csl_json().get_data()
+        new_hash = hashlib.sha256(data).hexdigest()
+        old_hash = hashlib.sha256(dest.read_bytes()).hexdigest() if dest.exists() else ""
+        written = False
+        if new_hash != old_hash:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.parent / (".marginalia-csl-" + uuid.uuid4().hex[:8] + ".tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, dest)
+            written = True
+            _CSL_SYNC["at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        elif not _CSL_SYNC["at"]:
+            _CSL_SYNC["at"] = datetime.fromtimestamp(dest.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _CSL_SYNC.update({"sig": _csl_refs_signature(dest), "path": str(dest), "error": "",
+                          "items": len(json.loads(data)), "written": written})
+        return {"ok": True, "path": str(dest), "synced_at": _CSL_SYNC["at"], "written": written,
+                "items": _CSL_SYNC["items"]}
+    except Exception as e:
+        _CSL_SYNC["error"] = str(e)[:200]
+        return {"ok": False, "error": str(e)[:200]}
+
+
 @app.route("/api/export/csl-json/sync", methods=["POST"])
 def sync_csl_json():
-    """Write the CSL JSON library to a configured local path (e.g. iCloud folder).
-    Path is stored in settings JSON as csl_sync_path.
-    Records synced_at timestamp back to settings so the UI can show last-synced.
-    """
-    settings = load_settings()
-    sync_path = (settings.get("csl_sync_path") or "").strip()
-    if not sync_path:
-        return jsonify({"error": "No sync path configured. Set one in Settings."}), 400
-    dest = Path(sync_path).expanduser()
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        # Re-use export logic — call the internal function directly
-        from flask import current_app
-        with current_app.test_request_context():
-            resp = export_csl_json()
-        json_bytes = resp.get_data()
-        dest.write_bytes(json_bytes)
-        synced_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        settings["csl_synced_at"] = synced_at
-        save_settings(settings)
-        return jsonify({"ok": True, "path": str(dest), "synced_at": synced_at})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    """Write the CSL JSON file now (the Sync now button). Also runs on its own."""
+    res = _csl_sync_write(force=True)
+    if not res.get("ok"):
+        return jsonify({"error": res.get("error") or "Sync failed"}), 400
+    return jsonify(res)
+
+
+@app.route("/api/export/csl-json/sync-status", methods=["GET"])
+def csl_sync_status():
+    st = load_settings() or {}
+    raw = (st.get("csl_sync_path") or "").strip()
+    _dest, err = _csl_sync_target(raw) if raw else (None, "")
+    return jsonify({"path": raw, "valid": bool(raw) and not err, "error": err or _CSL_SYNC["error"],
+                    "synced_at": _CSL_SYNC["at"], "items": _CSL_SYNC["items"],
+                    "suggested": _csl_icloud_suggestion()})
 
 
 @app.route("/api/export/bibtex/sync", methods=["POST"])
@@ -6508,9 +6774,22 @@ def scan_pdf_folder():
     """
     import re
     pdf_dir = RESEARCH_PDF_DIR
-    custom_path = (request.json or {}).get("path", "")
+    _body = request.get_json(silent=True)
+    custom_path = str((_body or {}).get("path", "") if isinstance(_body, dict) else "")
     if custom_path:
         pdf_dir = Path(custom_path).expanduser()
+        # v1.8.32 audit: only folders inside the home folder, not hidden ones
+        # (this route reads every PDF in the folder into the library)
+        _ok = False
+        for _root in (Path.home().resolve(), Path("/Volumes")):   # home or an external drive
+            try:
+                _rel = pdf_dir.resolve().relative_to(_root)
+                _ok = not any(part.startswith(".") for part in _rel.parts)
+                break
+            except Exception:
+                continue
+        if not _ok:
+            return jsonify({"error": "Choose a folder in your home folder or on an external drive (not a hidden one).", "path": str(pdf_dir)}), 400
 
     if not pdf_dir.exists():
         return jsonify({"error": f"PDF folder not found: {pdf_dir}", "path": str(pdf_dir)}), 404
@@ -7008,6 +7287,7 @@ def _backup_worker():
         try:
             if tick % 10 == 0:
                 _mirror_sync()
+            _csl_sync_write()   # v1.8.32: Zettlr's local file, when the library changed
             if tick % 30 == 0 and tick > 0:
                 _write_delta()
             _backup_state["last_error"] = ""
@@ -7176,16 +7456,18 @@ def _ol_book_subjects(isbn: str) -> dict:
         return {"subjects": [], "level": "", "work": "", "error": f"Open Library: {e}"}
     works = [w.get("key", "") for w in (ed.get("works") or []) if isinstance(w, dict)]
     wk = works[0] if works else ""
+    pubs = [str(x).strip() for x in (ed.get("publishers") or []) if str(x).strip()]   # v1.8.32
     subj = _ol_subjects_clean(ed.get("subjects"))
     if subj:
-        return {"subjects": subj, "level": "edition", "work": wk, "error": ""}
+        return {"subjects": subj, "level": "edition", "work": wk, "error": "", "publishers": pubs}
     if re.match(r"^/works/OL\d{1,12}W$", wk):
         try:
             w = _ol_get(wk + ".json")
-            return {"subjects": _ol_subjects_clean(w.get("subjects")), "level": "work", "work": wk, "error": ""}
+            return {"subjects": _ol_subjects_clean(w.get("subjects")), "level": "work", "work": wk, "error": "",
+                    "publishers": pubs}
         except Exception as e:
-            return {"subjects": [], "level": "", "work": wk, "error": f"Open Library: {e}"}
-    return {"subjects": [], "level": "", "work": wk, "error": ""}
+            return {"subjects": [], "level": "", "work": wk, "error": f"Open Library: {e}", "publishers": pubs}
+    return {"subjects": [], "level": "", "work": wk, "error": "", "publishers": pubs}
 
 
 @app.route("/api/references/<ref_filename>/isbn/search", methods=["POST"])
@@ -7285,6 +7567,12 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
             _doi_cache[d] = lookup_doi(d)
         return _doi_cache[d]
 
+    _ol_cache = {}
+    def _ol_isbn(i):
+        if i not in _ol_cache:
+            _ol_cache[i] = _ol_book_subjects(i)
+        return _ol_cache[i]
+
     issues = ref.get("audit_issues") or []
     if isinstance(issues, str):
         try:
@@ -7326,7 +7614,7 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
                     keywords_source="openalex")
                 filled = True
         if not filled and book and isbn and network:
-            res = _ol_book_subjects(isbn)
+            res = _ol_isbn(isbn)
             if res["subjects"]:
                 vocab = vocab if vocab is not None else _library_vocab()
                 cands = []
@@ -7409,9 +7697,24 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
     if re.search(r"\(eds?\.?\)", ref.get("authors") or "", re.I):
         add("authors", "set", re.sub(r"\s*\(eds?\.?\)", "", ref.get("authors") or "", flags=re.I).strip(), "rule: editor marker", False,
             "\"(Ed.)\" in the author field prints as \"(Ed. ).\". Remove it here, then tick Authors are editors in Edit.")
+    # v1.8.32: a book with an ISBN and no publisher gets the edition's
+    # publisher from Open Library (148 books had none on Dec 12).
+    _pub_proposed = False
+    if book and isbn and network and not (ref.get("publisher") or "").strip() \
+            and not any(p["field"] == "publisher" and p["kind"] == "set" for p in props):
+        _olr = _ol_isbn(isbn)
+        _pubs = _olr.get("publishers") or []
+        if _pubs:
+            add("publisher", "set", _pubs[0], "Open Library (edition)", True,
+                "Publisher of the edition with this ISBN."
+                + (" Open Library also lists: " + "; ".join(_pubs[1:4]) + "." if len(_pubs) > 1 else ""))
+            _pub_proposed = True
     for i in _apa_missing:
+        if i["field"] == "publisher" and _pub_proposed:
+            continue
         if i["field"] in ("event", "chapter") or (i["field"] == "publisher" and not doi):
-            add("_apa", "info", note="APA 7: " + i["reason"] + ". Add it in Edit.")
+            add("_apa", "info", note="APA 7: " + i["reason"] + ". Add it in Edit."
+                + (" Find ISBN can fill it from the edition you read." if i["field"] == "publisher" and book and not isbn else ""))
     if has("no DOI", "url_doi") and str(ref.get("doi_none") or "") != "true":
         add("url_doi", "action", "find_doi", note="Search CrossRef for this work's DOI, or mark that none exists.")
     for r in has("not a clean URL — suggested:"):
@@ -8602,11 +8905,28 @@ def _rs_numbers(text: str) -> set:
     return out - {0}
 
 
+def _quoted_spans(text: str, lo: int = 2, hi: int = 60) -> list:
+    """v1.8.32: every quoted span, then the ones of usable length. Matching
+    only short spans let a long quote's closing mark pair with the next
+    opening mark, so every later "term" was the text between two quotes."""
+    out = []
+    for a, b in re.findall(r'"([^"\n]{1,600})"|“([^”\n]{1,600})”', text or ""):
+        t = (a or b).strip()
+        if lo <= len(t) <= hi:
+            out.append(t)
+    return out
+
+
+def _single_common_word(t: str) -> bool:
+    """A quoted single lowercase word ('reality') is emphasis, not a name."""
+    return " " not in t.strip() and t == t.lower() and not re.search(r"\d", t)
+
+
 def _prompt_terms(prompt: str) -> list:
     q = _final_block(prompt)
     terms = []
-    for ph in re.findall(r'"([^"]{3,60})"|“([^”]{3,60})”', q):
-        t = (ph[0] or ph[1]).strip().lower()
+    for ph in _quoted_spans(q, 3, 60):
+        t = ph.lower()
         if t and t not in terms:
             terms.append(t)
     # "6Rs", "four R's", "7Rs": numbered-R frameworks are one family, so a
@@ -8639,8 +8959,9 @@ def _named_terms(prompt: str) -> list:
     out, seen = [], set()
     for n in sorted(_rs_numbers(q)):
         out.append({"label": f"{n}Rs", "kind": "rs", "n": n}); seen.add(f"{n}rs")
-    for ph in re.findall(r'"([^"]{3,60})"|“([^”]{3,60})”', q):
-        t = (ph[0] or ph[1]).strip()
+    for t in _quoted_spans(q, 3, 60):
+        if _single_common_word(t):
+            continue   # v1.8.32: "reality" in quotes is emphasis, not a named term
         if t.lower() not in seen and not _NUM_RS.fullmatch(t):
             out.append({"label": t, "kind": "text"}); seen.add(t.lower())
     for a in _ACRONYM_RE.findall(q):
@@ -8766,9 +9087,37 @@ def _library_check(prompt: str, project: str = "", writing: str = "", limit: int
 
     named_rs = {nt["n"] for nt in named if nt["kind"] == "rs"}
     named_txt = [nt["label"].lower() for nt in named if nt["kind"] == "text"]
+    # v1.8.32: a work the prompt names by its author ("Freire's dialectic")
+    # is the anchor. Its refs are matched and ticked even with nothing else
+    # in common; when there is an anchor, refs that match only on general
+    # words start unticked (the Dec 15 run sent Varela, Murakami and Odell
+    # for a question about Freire because the prompt quoted "reality").
+    q = _final_block(prompt)
+    q_years = set(re.findall(r"\b(1[5-9]\d\d|20\d\d)\b", q))
+    def _anchor(r):
+        fams = []
+        for nm in _csl_names(str(r.get("authors") or "")) + _csl_names(str(r.get("editors") or "")):
+            f = str(nm.get("family") or "").strip(" {}").split()[-1:] or [""]
+            fams.append(f[0])
+        for f in fams:
+            if len(f) < 3 or not f[:1].isupper() or f.lower() in _STOP:
+                continue
+            if not re.search(r"(?<![\w])" + re.escape(f) + r"(?:['’]s)?(?![\w])", q):
+                continue
+            yr = str(r.get("year") or "")
+            if q_years and yr not in q_years:
+                continue
+            if _apa_dict_proper() and _apa_common_word(f) and not (q_years and yr in q_years):
+                continue   # "Brown", "Learning": a common word needs the year too
+            return f
+        return ""
     out = []
     for r, tx, hits, abs_hits in rows:
         score, why = 0.0, {}
+        anchor = _anchor(r)
+        if anchor:
+            score += 6
+            why["author"] = [anchor]
         for t, (field, pts) in hits.items():
             w = idf(t)
             if t == "§rs-framework" or t in named_txt:
@@ -8807,7 +9156,9 @@ def _library_check(prompt: str, project: str = "", writing: str = "", limit: int
             thin.append("the AI annotation may be the publisher's abstract (older DOI imports put it there) — 🔧 Fix can check and copy it")
         elif not useful and ann:
             thin.append("only an AI annotation — model text, not sent")
-        if not useful:
+        if not useful and anchor:
+            thin.append("title only — ticked because the prompt names this author; the models are told only its title")
+        elif not useful:
             thin.append("title only — unticked; if you tick it, the models are told not to cite it for specifics")
         if "keywords" not in why and not tx["keywords"]:
             thin.append("no keywords — the flag is missing, so later searches may not find it")
@@ -8815,8 +9166,20 @@ def _library_check(prompt: str, project: str = "", writing: str = "", limit: int
                     "authors": r.get("authors", ""), "year": str(r.get("year") or ""),
                     "status": r.get("verification_status", ""), "secondary": _is_secondary(r),
                     "score": round(score, 1), "why": why, "thin": thin, "weight": weight,
-                    "useful": useful, "abstract_source": r.get("abstract_source", "")})
+                    "useful": useful, "abstract_source": r.get("abstract_source", ""),
+                    "anchor": bool(anchor),
+                    "specific": any(" " in t or t in named_txt or t == "§rs-framework" for t in hits)})
     out.sort(key=lambda m: -m["score"])
+    _anchors = [m for m in out if m["anchor"]]
+    for m in out:
+        if m["anchor"]:
+            m["tick"] = True
+        elif _anchors and not m["specific"]:
+            m["tick"] = False
+            m["thin"].append("matched only on general words — unticked because the prompt names "
+                             + ", ".join(sorted({x["why"]["author"][0] for x in _anchors})))
+        else:
+            m["tick"] = m["useful"]
     # Named terms: does ANY ref in the library mention them?
     named_out = []
     for nt in named:
@@ -9042,8 +9405,7 @@ def _synthesis_claim_check(synthesis: str, results: dict, prompt: str) -> list:
 
     def cands_in(text):
         out = []
-        for q in re.findall(r'"([^"\n]{2,60})"|“([^”\n]{2,60})”', text):
-            out.append((q[0] or q[1]).strip())
+        out.extend(_quoted_spans(text, 2, 60))   # v1.8.32: all spans first, then length
         body = "\n".join(l for l in text.splitlines() if sum(c.islower() for c in l) > 3)   # skip ALL-CAPS headings
         for a in re.findall(r"\b[A-Z]{3,}[a-z]?\b", body):
             if a not in _MODEL_WORDS:

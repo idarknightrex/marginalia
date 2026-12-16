@@ -8,7 +8,7 @@ Update both when the version changes.
 
 ## Current version
 
-**1.8.31.1212-1949** (Dec 12 2026). Version-by-version detail lives in the app.py docstring changelog and the project handoff.
+**1.8.32.1216-1642** (Dec 16 2026). Version-by-version detail lives in the app.py docstring changelog and the project handoff.
 
 ---
 
@@ -19,7 +19,7 @@ Update both when the version changes.
 - RAG layer: SLM (Qwen2.5:0.5b / Llama3.2:1b) → DDG Lite → `[RETRIEVED CONTEXT]` block
 - Canonical reference library (markdown + YAML frontmatter, one file per ref)
 - Import: BibTeX, RIS, CSV, DOI batch, plaintext (AI-parsed)
-- Export: BibTeX sync, CSL-JSON sync
+- Export: BibTeX sync, CSL-JSON sync; CSL JSON rewritten automatically to a local file for Zettlr (1.8.32)
 - CrossRef DOI lookup
 - Semantic Scholar + OpenAlex enrichment (two-step: search → human picks)
 - Library audit (field-quality + passive dedup scan, audit_worst frontmatter flag)
