@@ -1,0 +1,36 @@
+# Everything is private unless it is listed here.
+# Notes, handoffs, settings, seeds and research data can't be added by accident.
+/*
+!/.gitignore
+!/.gitattributes
+!/.env.example
+!/README.md
+!/CONTRIBUTING.md
+!/CONTRIBUTORS.md
+!/GETTING-STARTED.md
+!/app.py
+!/requirements.txt
+!/broadcast.json
+!/setup.sh
+!/bootstrap.sh
+!/bootstrap-linux.sh
+!/bootstrap-macos.sh
+!/bootstrap.command
+!/bootstrap.bat
+!/assets/
+!/static/
+!/templates/
+!/utils/
+/assets/*
+!/assets/marginalia-logo.svg
+/static/*
+!/static/app.css
+!/static/app.js
+!/static/favicon.svg
+/templates/*
+!/templates/index.html
+/utils/*
+!/utils/__init__.py
+!/utils/academic_sources.py
+!/utils/git_preflight.py
+!/utils/paths.py

@@ -1,0 +1,1458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Marginalia</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
+  <link rel="stylesheet" href="/static/app.css?v={{ app_version }}">
+</head>
+<body>
+
+<nav>
+  <div class="logo">
+    <span class="logo-top">largely local</span>
+    <span class="logo-main">Marginalia</span>
+    <span class="logo-bottom">slow down</span>
+  </div>
+  <button class="nav-btn active" onclick="showView('prompt', this)" data-tooltip="Fire prompts to multiple models simultaneously">&#9672; Prompt</button>
+  <button class="nav-btn" onclick="showView('references', this)" data-tooltip="Your source library — surfaced, located, verified">&#9678; References</button>
+  <button class="nav-btn" onclick="showView('ingest', this)" data-tooltip="Import references or capture your own documents via OCR">&#8853; Ingest</button>
+  <button class="nav-btn" onclick="showView('projects', this)" data-tooltip="Organise your work into scoped projects">&#9678; Projects</button>
+  <button class="nav-btn" onclick="showView('writing', this)" data-tooltip="Track writing pieces — drafting, in progress, submitted, published">&#10000; Writing</button>
+  <button class="nav-btn" onclick="showView('notes', this)" data-tooltip="Where your thinking lives — no status, no destination, nothing deleted">&#9670; Notes</button>
+  <button class="nav-btn" onclick="showView('intelligence', this)" data-tooltip="Synthesise across your references, sessions, and thinking">&#9672; Intelligence</button>
+  <div class="nav-right">
+    <button class="btn-secondary" id="save-break-btn" onclick="saveAndBreak()">&#8593; Save &amp; Take a Break</button>
+  </div>
+</nav>
+
+
+<!-- First-run setup warning -->
+<div id="setup-warning">
+  <div class="setup-inner">
+    <div class="setup-logo">Marginalia</div>
+    <div class="setup-tagline">slow down</div>
+    <div class="setup-heading">&#9888; Setup Required</div>
+    <div class="setup-body">
+      Marginalia needs at least one API key to run cloud models.
+      Local models (DeepSeek, Gemma, Llama) work without keys — but
+      you need Ollama running and models downloaded first.
+    </div>
+    <div class="setup-step">
+      <div class="setup-step-num">Step 1</div>
+      <div class="setup-step-title">Open setup.env in your marginalia folder</div>
+      <div class="setup-step-body">In Terminal:<br><code>open -e ~/Developer/marginalia/setup.env</code></div>
+    </div>
+    <div class="setup-step">
+      <div class="setup-step-num">Step 2</div>
+      <div class="setup-step-title">Paste your API keys — get them free at:</div>
+      <div class="setup-step-body">
+        <div class="setup-key-row"><span class="setup-key-name">GOOGLE_API_KEY</span><span class="setup-key-where">aistudio.google.com &#8594; Get API Key (free)</span></div>
+        <div class="setup-key-row"><span class="setup-key-name">ANTHROPIC_API_KEY</span><span class="setup-key-where">console.anthropic.com &#8594; API Keys (pay-as-you-go)</span></div>
+        <div class="setup-key-row"><span class="setup-key-name">OPENAI_API_KEY</span><span class="setup-key-where">platform.openai.com/api-keys (pay-as-you-go)</span></div>
+      </div>
+    </div>
+    <div class="setup-step">
+      <div class="setup-step-num">Step 3</div>
+      <div class="setup-step-title">Save setup.env and restart Marginalia</div>
+      <div class="setup-step-body"><code>Ctrl+C</code> in the terminal, then double-click <code>bootstrap.command</code> again.</div>
+    </div>
+    <div class="setup-step">
+      <div class="setup-step-num">Optional — Local models</div>
+      <div class="setup-step-title">For DeepSeek R1, Gemma 4, and Llama 3.1</div>
+      <div class="setup-step-body">
+        Requires Ollama installed and models pulled:<br>
+        <code>ollama pull deepseek-r1:8b</code><br>
+        <code>ollama pull gemma4</code><br>
+        <code>ollama pull llama3.1:8b</code><br><br>
+        If models are on an external drive, set <code>OLLAMA_MODELS_PATH</code> in setup.env.
+      </div>
+    </div>
+    <div style="margin-top:24px;font-family:monospace;font-size:10px;color:#5a4a2a">Already set your keys? Restart Marginalia — this screen won't appear again.</div>
+    <button class="setup-dismiss" onclick="dismissSetup()">I'll set this up later &#8594; continue anyway</button>
+  </div>
+</div>
+
+<div id="broadcast-banner" class="banner banner-green" style="display:none">
+  <span id="broadcast-text"></span>
+  <button class="banner-close" onclick="this.parentElement.style.display='none'">&#215;</button>
+</div>
+
+<main>
+
+<!-- ── Prompt view ── -->
+  <div id="view-prompt" class="view active">
+    <div class="page-header"><h1>Prompt</h1><small>Multi-model synthesis</small></div>
+
+    <div class="chips-toolbar">
+      <div class="model-chips" id="model-chips">
+        <div class="chip-wrapper">
+          <div class="model-chip inactive" data-model="gemini" data-local="false" style="background:rgba(66,133,244,.1);border-color:rgba(66,133,244,.3)" onclick="toggleModel(this)">
+            <div class="chip-dot" style="background:#4285f4"></div><span style="color:#4285f4">Gemini 3.8 Flash</span>
+          </div>
+          <span class="chip-tooltip">🌐 Web-aware · Google Gemini 3.8 Flash<br>Live internet access · Free tier available<br>Knowledge: Mar 2026</span>
+        </div>
+        <div class="chip-wrapper">
+          <div class="model-chip inactive" data-model="anthropic" data-local="false" style="background:rgba(201,100,66,.1);border-color:rgba(201,100,66,.3)" onclick="toggleModel(this)">
+            <div class="chip-dot" style="background:#c96442"></div><span style="color:#c96442">Claude Haiku</span>
+          </div>
+          <span class="chip-tooltip">☁️ Cloud · Anthropic Claude Haiku 4.5<br>Strong reasoning · Pay-as-you-go<br>No web search · Knowledge: Feb 2025</span>
+        </div>
+        <div class="chip-wrapper">
+          <div class="model-chip inactive" data-model="openai" data-local="false" style="background:rgba(16,163,127,.1);border-color:rgba(16,163,127,.3)" onclick="toggleModel(this)">
+            <div class="chip-dot" style="background:#10a37f"></div><span style="color:#10a37f">GPT-4o</span>
+          </div>
+          <span class="chip-tooltip">☁️ Cloud · OpenAI GPT-4o<br>Broad capability · Pay-as-you-go<br>No web search · Knowledge: Oct 2023</span>
+        </div>
+        <div class="chip-wrapper">
+          <div class="model-chip active" data-model="deepseek" data-local="true" style="background:rgba(82,196,26,.1);border-color:rgba(82,196,26,.3)" onclick="toggleModel(this)">
+            <div class="chip-dot" style="background:#52c41a"></div><span style="color:#52c41a">DeepSeek R1</span>
+          </div>
+          <span class="chip-tooltip">🔒 Local · DeepSeek R1 8B · China<br>Runs on your machine · Private · No internet<br>Reasoning model · Also runs the synthesis pass<br>Knowledge date not published<br>Models unload after each response to free RAM</span>
+        </div>
+        <div class="chip-wrapper">
+          <div class="model-chip inactive" data-model="qwen" data-local="true" style="background:rgba(8,145,178,.1);border-color:rgba(8,145,178,.3)" onclick="toggleModel(this)">
+            <div class="chip-dot" style="background:#e8490f"></div><span style="color:#e8490f">Qwen 2.5</span>
+          </div>
+          <span class="chip-tooltip">🔒 Local · Qwen 2.5 14B · Asia / Global South<br>Alibaba · Runs on your machine · Private · No internet<br>Immense Asian cultural, historical &amp; academic training data<br>Knowledge date not published<br>~9GB · Models unload after each response</span>
+        </div>
+        <div class="chip-wrapper">
+          <div class="model-chip inactive" data-model="mistral" data-local="true" style="background:rgba(255,112,0,.1);border-color:rgba(255,112,0,.3)" onclick="toggleModel(this)">
+            <div class="chip-dot" style="background:#ff7000"></div><span style="color:#ff7000">Mistral</span>
+          </div>
+          <span class="chip-tooltip">🔒 Local · Mistral 7B · Europe<br>Mistral AI Paris · Runs on your machine · Private · No internet<br>European legal, pedagogical &amp; societal training data<br>Knowledge date not published<br>~4GB</span>
+        </div>
+        <div class="chip-wrapper">
+          <div class="model-chip inactive" data-model="cohere" data-local="true" style="background:rgba(13,148,136,.1);border-color:rgba(13,148,136,.3)" onclick="toggleModel(this)">
+            <div class="chip-dot" style="background:#0d9488"></div><span style="color:#0d9488">Command R7B</span>
+          </div>
+          <span class="chip-tooltip">🔒 Local · Cohere Command R7B · Canada<br>Cohere · Toronto · Runs on your machine · Private · No internet<br>Strong RAG and tool use · 23 languages<br>Knowledge: mid 2024<br>~5.1GB · 8K context window</span>
+        </div>
+        <div class="chip-wrapper">
+          <div class="model-chip inactive" data-model="gemma" data-local="true" style="background:rgba(255,171,0,.1);border-color:rgba(255,171,0,.3)" onclick="toggleModel(this)">
+            <div class="chip-dot" style="background:#ffab00"></div><span style="color:#ffab00">Gemma 4</span>
+          </div>
+          <span class="chip-tooltip">🔒 Local · Gemma 4 (Google)<br>Runs on your machine · Private · No internet<br>Multimodal capable — handles images and handwritten notes<br>Knowledge: Jan 2025<br>9.6GB — keep inactive on 16GB when DeepSeek is running</span>
+        </div>
+        <div class="chip-wrapper">
+          <div class="model-chip inactive" data-model="llama" data-local="true" style="background:rgba(156,106,222,.1);border-color:rgba(156,106,222,.3)" onclick="toggleModel(this)">
+            <div class="chip-dot" style="background:#9c6ade"></div><span style="color:#9c6ade">Llama 3.1</span>
+          </div>
+          <span class="chip-tooltip">🔒 Local · Llama 3.1 8B (Meta)<br>Runs on your machine · Private · No internet<br>General purpose · Knowledge: Dec 2023<br>Pull first: ollama pull llama3.1:8b</span>
+        </div>
+        <!-- dynamic local chips injected here by checkLocalModels() -->
+      </div>
+    </div>
+
+    <div class="chip-local-warning" id="local-warning">
+      &#9888; Local models fire sequentially — select as many as you need.
+    </div>
+
+    <!-- Session scope — set before firing, writes to canonical on save -->
+    <div class="session-scope-row" id="session-scope-row">
+      <div class="session-scope-label" data-tooltip="Set your working context before firing — this labels the session in your canonical record">Working on</div>
+      <select id="session-project-select" class="session-scope-select" title="Project scope for this session" data-tooltip="Which project is this session for? Saved to session frontmatter on every run" onchange="updateFramingPreview();_onScopeChange()">
+        <option value="">No project</option>
+      </select>
+      <select id="session-writing-select" class="session-scope-select" title="Writing element for this session" data-tooltip="Which writing piece is this session feeding? Helps Intelligence scope later" onchange="updateFramingPreview();_onScopeChange()">
+        <option value="">No writing element</option>
+      </select>
+    </div>
+    <div id="framing-preview" style="display:none;font-family:monospace;font-size:10px;color:var(--muted);padding:5px 8px;background:var(--surface);border-left:2px solid var(--accent);border-radius:0 3px 3px 0;margin-bottom:6px;cursor:pointer;line-height:1.5" onclick="toggleFramingPreview()" title="Click to expand/collapse"></div>
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;font-family:monospace;font-size:10px;color:var(--muted)">
+      <span style="min-width:42px;color:var(--muted)">Build</span>
+      <input type="range" id="disposition-slider" min="0" max="2" step="1" value="1"
+        style="flex:1;accent-color:var(--accent)"
+        oninput="updateDisposition(this.value)">
+      <span style="min-width:42px;color:var(--muted);text-align:right">Challenge</span>
+      <span id="disposition-label" style="color:var(--accent);min-width:60px;text-align:right;font-weight:500">Balance</span>
+    </div>
+    <div id="disposition-desc" style="font-family:monospace;font-size:10px;color:var(--muted);margin-bottom:8px;font-style:italic"></div>
+
+    <!-- Researcher context — collapsible, above prompt -->
+    <div id="researcher-context-bar" style="margin-bottom:6px">
+      <div style="display:flex;align-items:center;gap:6px;cursor:pointer" onclick="toggleResearcherContextEdit()">
+        <span style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em">&#9670; Researcher context</span>
+        <span id="researcher-context-preview" style="font-family:monospace;font-size:10px;color:var(--muted);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+        <span style="font-family:monospace;font-size:10px;color:var(--muted)">&#9662;</span>
+      </div>
+      <div id="researcher-context-edit" style="display:none;margin-top:6px">
+        <textarea id="researcher-context-input" maxlength="4000" oninput="this.dataset.dirty='1'" onchange="saveResearcherContext()" rows="3" placeholder="Tell the council who you are — your field, your question, what kind of answer helps. Sent with every prompt. Each project can have its own." style="width:100%;font-family:monospace;font-size:11px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);padding:6px 8px;box-sizing:border-box;resize:vertical"></textarea>
+        <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:4px">
+          <span id="researcher-context-scope" style="font-family:monospace;font-size:10px;color:var(--muted);align-self:center;flex:1"></span>
+          <span id="researcher-context-status" style="font-family:monospace;font-size:10px;color:var(--muted);align-self:center"></span>
+          <button class="btn-secondary" style="font-size:10px;padding:3px 10px" onclick="saveResearcherContext()">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <textarea id="prompt-input" placeholder="Enter your research question or prompt..."></textarea>
+    <!-- v1.8.39: ~50 words is sounding, no line; from ~200 one line first. seeds: the-compass -->
+    <div id="line-box" style="margin-top:4px;font-size:11px;color:var(--muted)">
+      <div id="line-sounding" style="font-family:monospace;font-size:10px;padding:2px 2px">Sounding: about 50 words, rough is fine. No line needed, and no synthesis unless you ask for one.</div>
+      <div id="line-form" style="display:none">
+        <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">
+          <select id="line-kind" onchange="updateLineBox()" style="font-size:11px;padding:4px 6px;border:1px solid var(--border);border-radius:3px;background:var(--bg);color:var(--text)"><option value="connect">Connect</option><option value="read">Read</option></select>
+          <span style="flex:1;min-width:130px;position:relative"><input id="line-a" type="text" maxlength="160" placeholder="@source" style="width:100%;box-sizing:border-box;font-size:11px;padding:4px 6px;border:1px solid var(--border);border-radius:3px;background:var(--bg);color:var(--text)"></span>
+          <select id="line-sure" class="line-connect" style="font-size:11px;padding:4px 6px;border:1px solid var(--border);border-radius:3px;background:var(--bg);color:var(--text)"><option value="">how sure?</option><option>clearly</option><option>probably</option><option>maybe</option><option>doubtfully</option></select>
+          <select id="line-verb" class="line-connect" style="font-size:11px;padding:4px 6px;border:1px solid var(--border);border-radius:3px;background:var(--bg);color:var(--text)"><option value="">does what?</option><option>extends</option><option>supports</option><option>contradicts</option><option>depends on</option><option>is the same idea as</option><option value="other">relates to (other)</option></select>
+          <span class="line-connect" style="flex:1;min-width:130px;position:relative"><input id="line-b" type="text" maxlength="160" placeholder="@source, or an idea" style="width:100%;box-sizing:border-box;font-size:11px;padding:4px 6px;border:1px solid var(--border);border-radius:3px;background:var(--bg);color:var(--text)"></span>
+        </div>
+        <input id="line-because" class="line-connect" type="text" maxlength="1000" placeholder="because…" style="width:100%;box-sizing:border-box;margin-top:4px;font-size:11px;padding:4px 6px;border:1px solid var(--border);border-radius:3px;background:var(--bg);color:var(--text)">
+        <div class="line-read" style="display:none;gap:5px;align-items:center;margin-top:4px">
+          <span>means</span><input id="line-x" type="text" maxlength="500" placeholder="this" style="flex:1;min-width:0;font-size:11px;padding:4px 6px;border:1px solid var(--border);border-radius:3px;background:var(--bg);color:var(--text)"><span>or</span><input id="line-y" type="text" maxlength="500" placeholder="that" style="flex:1;min-width:0;font-size:11px;padding:4px 6px;border:1px solid var(--border);border-radius:3px;background:var(--bg);color:var(--text)"><span>?</span>
+        </div>
+        <div id="line-note" style="font-family:monospace;font-size:10px;margin-top:3px">Your line, before the longer answers. Saved with the session; no model sees it.</div>
+      </div>
+    </div>
+    <div id="library-panel" style="display:none;margin-top:4px;padding:5px 8px;border:1px solid var(--border);border-radius:3px;background:var(--bg)"></div>
+    <!-- v1.8.35: always visible. seeds: council-as-peer -->
+    <div id="council-knows-note" style="font-family:monospace;font-size:10px;color:var(--muted);margin:4px 0 0;padding-left:2px;line-height:1.45">
+      The council knows your sources about as well as a well-read colleague would, and less on the less-known ones, where it still sounds sure. What it gets from your library (abstract, keywords, your notes) is what it actually knows.
+    </div>
+    <div style="font-family:monospace;font-size:10px;color:var(--muted);margin:3px 0 4px;padding-left:2px">
+      Tip: use <em style="color:var(--text);font-style:normal">+++</em> to stack context layers — everything before the last +++ informs, the final block is the prompt.
+    </div>
+    <div class="prompt-footer">
+      <span class="token-estimate" id="token-estimate">~0 tokens</span>
+      <button class="cancel-btn" id="cancel-btn" onclick="cancelPrompt()" data-tooltip="Cancel the current model run">&#9632; Cancel</button>
+      <button class="hide-inactive-btn" onclick="promptPressureTest()" data-tooltip="Examine this prompt before firing — what are you assuming? what are you not asking?" style="color:var(--accent);border-color:var(--accent)">&#9670; Test prompt</button>
+      <button class="hide-inactive-btn" onclick="setLocalOnly()" data-tooltip="Deactivate all cloud chips — activate installed local models only">Local only</button>
+      <button class="hide-inactive-btn" id="hide-inactive-btn" onclick="toggleHideInactive(this)" data-tooltip="Hide chips for models not currently selected">Hide inactive</button>
+      <div style="display:flex;align-items:center;gap:6px;font-family:monospace;font-size:10px;color:var(--muted)" data-tooltip="Approximate response length — ~50 words for a spark, ~200 for a paragraph, ~500 for a page">
+        <span>&#9636;</span>
+        <select id="output-length-select" onchange="updateLineBox()" style="font-family:monospace;font-size:10px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--text);padding:2px 4px">
+          <option value="-1">Unlimited</option>
+          <option value="75" selected>~50 words (sounding)</option>
+          <option value="300">~200 words</option>
+          <option value="750">~500 words</option>
+        </select>
+      </div>
+      <div style="display:flex;align-items:center;gap:5px;font-family:monospace;font-size:10px;color:var(--muted)" data-tooltip="Web RAG — fires a local SLM to build a search query, fetches snippets from DuckDuckGo, prepends retrieved context to local model calls">
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+          <input type="checkbox" id="rag-enable" style="accent-color:var(--accent);cursor:pointer">
+          <span id="rag-status-label">&#9741; RAG</span>
+        </label>
+        <select id="slm-model-select" style="font-family:monospace;font-size:10px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--text);padding:2px 4px">
+          <option value="qwen2.5:0.5b">qwen2.5:0.5b</option>
+          <option value="llama3.2:1b">llama3.2:1b</option>
+        </select>
+      </div>
+      <button class="btn-primary" id="send-btn" onclick="sendPrompt()" data-tooltip="Send prompt to all active model chips">Send to Active Models &#8594;</button>
+    </div>
+
+    <div class="response-grid" id="response-grid"></div>
+
+    <div class="synthesis-panel" id="synthesis-panel" style="display:none">
+      <!-- Small "Currently: X" mode indicator at top — always visible -->
+      <div id="synthesis-current-mode" style="font-family:monospace;font-size:10px;color:var(--muted);margin-bottom:6px;padding-left:2px">
+        Currently: <span id="synthesis-mode-label" style="color:var(--text)">Survey</span>
+      </div>
+      <div id="synthesis-text"></div>
+      <div id="synth-cycle-nudge" style="display:none;margin-top:10px;padding:7px 10px;background:var(--surface);border:1px solid var(--border);border-radius:3px;font-family:monospace;font-size:10px;color:var(--muted)">
+        &#8635; Before saving — consider cycling this through a follow-up prompt. What's missing? What would your examiner challenge? Try <span onclick="document.getElementById('synthesis-mode-select').value='pressure'; updateSynthesisModeDescription();" style="color:var(--accent);cursor:pointer;text-decoration:underline dotted">Pressure Test</span> mode for a sharper pass.
+        <span onclick="document.getElementById('synth-cycle-nudge').style.display='none'" style="float:right;cursor:pointer;color:var(--accent)">×</span>
+      </div>
+      <div style="margin-top:10px;display:flex;gap:6px;align-items:center">
+        <button class="ref-action" data-tooltip="Highlight references mentioned in the synthesis">Flag Reference</button>
+        <select id="synth-save-project" style="padding:4px 8px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--text);font-family:monospace;font-size:10px" data-tooltip="Save this synthesis to a project in your canonical record">
+          <option value="">Save to project…</option>
+        </select>
+        <button class="ref-action" id="synth-save-btn" onclick="saveSynthesisToProject()">Save</button>
+        <span id="synth-save-status" style="font-family:monospace;font-size:10px;color:var(--verified);display:none">Saved ✓</span>
+      </div>
+      <!-- Synthesis inject checkbox — adds synthesis as context layer for next prompt -->
+      <div id="synth-inject-row" style="display:none;margin-top:10px;padding:8px 10px;background:var(--surface);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:4px">
+        <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-family:monospace;font-size:10px;color:var(--text)">
+          <input type="checkbox" id="synth-inject-checkbox" style="margin-top:2px;cursor:pointer">
+          <span>Add synthesis to next prompt as context layer
+            <span style="display:block;color:var(--muted);margin-top:3px" id="synth-inject-warning"></span>
+          </span>
+        </label>
+      </div>
+      <div id="synth-refs-chunk" style="display:none;margin-top:10px;padding:10px 12px;background:var(--surface);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:4px"></div>
+      <div id="related-sessions-strip" style="display:none;margin-top:10px;padding-top:8px;border-top:1px solid var(--border)">
+        <span id="related-sessions-label" style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em">↗ recent sessions &nbsp;</span>
+        <span id="related-sessions-links" style="font-family:monospace;font-size:10px;color:var(--accent)"></span>
+        <span id="related-sessions-basis" style="font-family:monospace;font-size:9px;color:var(--muted);margin-left:6px;font-style:italic"></span>
+      </div>
+      <!-- Mode selector + model selector + Re-synthesise at bottom -->
+      <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border)">
+        <div class="synthesis-model-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <select class="synthesis-model-select" id="synthesis-mode-select" title="Synthesis format"
+            style="font-family:monospace;font-size:10px;background:var(--bg);border:1px solid var(--border);color:var(--text);padding:3px 6px;border-radius:3px"
+            onchange="updateSynthesisModeDescription()">
+            <option value="survey">Survey</option>
+            <option value="pressure">Pressure Test</option>
+            <option value="prompt_pressure">Prompt Pressure Test</option>
+          </select>
+          <select class="synthesis-model-select" id="synthesis-model-select"
+            data-tooltip="Model used for the synthesis pass — runs after all other models have responded"
+            title="Model used for synthesis pass">
+            <option value="deepseek">DeepSeek R1</option>
+            <option value="qwen">Qwen 2.5</option>
+            <option value="mistral">Mistral</option>
+            <option value="gemma">Gemma 4</option>
+            <option value="llama">Llama 3.1</option>
+            <option value="cohere">Cohere</option>
+          </select>
+          <button class="ref-action" id="resynth-btn" onclick="reSynthesise()"
+            data-tooltip="Re-run synthesis with the selected mode and model">&#8635; Re-synthesise</button>
+        </div>
+        <div id="synthesis-mode-desc" style="font-family:monospace;font-size:10px;color:var(--muted);margin-top:4px;padding-left:2px;font-style:italic">
+          All models respond independently — find consensus, divergence, and what's still open.
+        </div>
+      </div>
+    </div>
+  </div>
+
+
+  <!-- ── References view ── -->
+  <div id="view-references" class="view">
+    <div class="page-header" style="display:flex;align-items:baseline;justify-content:space-between">
+      <div><h1>References</h1><small id="ref-count">Loading...</small></div>
+      <div style="display:flex;gap:6px;align-items:center">
+        <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="toggleBibTexPanel()" data-tooltip="Export library as BibTeX or CSL JSON, and the local CSL JSON file Zettlr reads">↓ Export</button>
+        <button class="btn-secondary" id="fix-shown-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="fixShown()" data-tooltip="Look up fixes for the references shown (after your filters) that have audit issues or no keywords. Proposals go to Review; nothing is saved until you apply.">🔧 Fix shown</button>
+        <button class="btn-secondary" id="pen-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="openPen()" data-tooltip="Proposed fixes waiting for you to apply or reject">🔧 Review</button>
+        <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="openTrash()" data-tooltip="Deleted references and notes — restore or delete forever">🗑 Trash</button>
+      </div>
+    </div>
+    <div id="bibtex-panel" style="display:none;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:10px 12px;margin-bottom:10px;font-family:monospace;font-size:11px">
+      <label style="display:block;font-size:10px;color:var(--muted);margin-bottom:6px;cursor:pointer" title="APA: list only sources you read. Secondary citations stay in Marginalia (Intelligence, Writing) and are left out of the BibTeX/CSL export unless this is on.">
+        <input type="checkbox" id="export-secondary-toggle" onchange="setExportSecondary(this.checked)" style="margin-right:4px"><span id="export-secondary-label">Include secondary citations in export</span>
+      </label>
+      <div id="export-report" style="display:none;border:1px solid var(--border);border-radius:3px;padding:7px 10px;margin-bottom:8px;font-size:10px;font-family:var(--font-ui)"></div>
+      <div id="export-incomplete-banner" style="display:none;background:#fff3cd;border:1px solid #ffc107;border-radius:3px;padding:7px 10px;margin-bottom:8px;font-size:10px;color:#856404;font-family:var(--font-ui)"></div>
+      <div style="color:var(--muted);margin-bottom:8px;font-size:10px;text-transform:uppercase;letter-spacing:.06em">Export</div>
+      <div style="margin-bottom:8px">
+        <div style="color:var(--text);margin-bottom:3px">BibTeX <span style="color:var(--muted);font-size:10px">— Zettlr · Preferences → Citations</span></div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <code id="bibtex-url" style="background:var(--bg);border:1px solid var(--border);border-radius:3px;padding:3px 8px;color:var(--accent);flex:1;font-size:11px" data-self-url="/api/export/bibtex"></code>
+          <button class="btn-secondary" style="font-size:10px;padding:3px 8px" onclick="copyBibTexUrl()">Copy</button>
+          <a href="/api/export/bibtex" download="marginalia.bib" class="btn-primary" style="font-size:10px;padding:3px 8px;text-decoration:none">↓ .bib</a>
+        </div>
+      </div>
+      <div>
+        <div style="color:var(--text);margin-bottom:3px">CSL JSON <span style="color:var(--muted);font-size:10px">— Zettlr 2.x · Preferences → Citations (URL or file path)</span></div>
+        <div style="display:flex;gap:6px;align-items:center;margin-bottom:4px">
+          <code style="background:var(--bg);border:1px solid var(--border);border-radius:3px;padding:3px 8px;color:var(--accent);flex:1;font-size:11px" data-self-url="/api/export/csl-json"></code>
+          <button class="btn-secondary" style="font-size:10px;padding:3px 8px" onclick="navigator.clipboard.writeText(location.origin+'/api/export/csl-json')">Copy</button>
+          <a href="/api/export/csl-json" download="marginalia.json" class="btn-primary" style="font-size:10px;padding:3px 8px;text-decoration:none">↓ .json</a>
+        </div>
+        <div style="color:var(--text);margin:6px 0 3px">Local file for Zettlr <span style="color:var(--muted);font-size:10px">— rewritten automatically when your library changes · <a href="#" onclick="openSettingsAtCsl();return false">change where (Settings)</a></span></div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button class="btn-secondary" style="font-size:10px;padding:2px 8px" onclick="syncCslJson()">Write now</button>
+          <span id="csl-sync-status" style="font-family:monospace;font-size:9px;color:var(--muted)">—</span>
+        </div>
+      </div>
+    </div>
+
+    <div style="margin-bottom:16px">
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px">Quick DOI Import</div>
+      <div class="doi-row">
+        <input class="doi-input" id="doi-input" placeholder="10.xxxx/... or paste full DOI URL" onkeydown="if(event.key==='Enter') lookupDOI()">
+        <button class="btn-secondary" onclick="lookupDOI()">Look up</button>
+      </div>
+      <div class="doi-preview" id="doi-preview">
+        <div class="doi-title" id="doi-preview-title"></div>
+        <div class="doi-meta" id="doi-preview-meta"></div>
+        <div style="margin-top:8px;display:flex;gap:6px">
+          <button class="btn-primary" style="font-size:10px;padding:4px 10px" onclick="importDOIPreview()">Add to References</button>
+          <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="closeDOIPreview()">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Academic index search -->
+    <div style="margin-bottom:16px">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+        <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;flex:1">Search Academic Index</div>
+        <div style="display:flex;gap:4px;align-items:center">
+          <button class="filter-btn active" id="src-ss" onclick="setAcademicSource('semantic_scholar', this)" data-tooltip="Semantic Scholar — Allen Institute, nonprofit, free">S2</button>
+          <button class="filter-btn" id="src-oa" onclick="setAcademicSource('openalex', this)" data-tooltip="OpenAlex — OurResearch, nonprofit, free — failover">OA</button>
+        </div>
+        <div id="academic-health-indicators" style="display:flex;gap:5px;align-items:center" data-tooltip="Academic index availability">
+          <span id="health-ss" style="font-size:9px;font-family:monospace;color:var(--muted)">S2&#xB7;</span>
+          <span id="health-oa" style="font-size:9px;font-family:monospace;color:var(--muted)">OA&#xB7;</span>
+          <span id="health-cr" style="font-size:9px;font-family:monospace;color:var(--muted)">CR</span>
+        </div>
+      </div>
+      <div style="display:flex;gap:6px">
+        <input class="doi-input" id="academic-search-input" placeholder="Title, author keywords -- or paste a DOI for abstract" style="flex:1" onkeydown="if(event.key==='Enter') academicSearch()">
+        <button class="btn-secondary" onclick="academicSearch()">Search</button>
+      </div>
+      <div id="academic-preview" style="display:none;margin-top:10px;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:6px">
+        <div style="font-size:11px;font-family:monospace;color:var(--muted);margin-bottom:4px" id="academic-preview-source"></div>
+        <div style="font-weight:600;font-size:12px;margin-bottom:4px" id="academic-preview-title"></div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:8px" id="academic-preview-meta"></div>
+        <div style="font-size:11px;line-height:1.5;margin-bottom:10px;max-height:80px;overflow:hidden;position:relative">
+          <div id="academic-preview-abstract-text"></div>
+          <div style="position:absolute;bottom:0;left:0;right:0;height:24px;background:linear-gradient(transparent,var(--surface))"></div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <button class="btn-primary" style="font-size:10px;padding:4px 10px" onclick="academicSaveToReferences()">Save to References</button>
+          <button class="btn-secondary" style="font-size:10px;padding:4px 10px" id="academic-leads-btn" onclick="academicFetchLeads()">Citation Leads</button>
+          <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="closeAcademicPreview()">Cancel</button>
+        </div>
+      </div>
+      <div id="academic-leads-panel" style="display:none;margin-top:10px;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:6px">
+        <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:4px">Citation Leads <span id="leads-count" style="font-weight:normal;text-transform:none"></span></div>
+        <div style="font-size:10px;color:var(--muted);margin-bottom:8px">Signals from Crossref -- the researcher decides what to chase</div>
+        <div id="leads-list" style="max-height:260px;overflow-y:auto"></div>
+        <div style="display:flex;gap:6px;align-items:center;margin-top:8px;flex-wrap:wrap">
+          <button class="btn-primary" id="leads-save-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="saveCheckedLeads()">Save checked as leads</button>
+          <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="toggleAllLeads()">Select all</button>
+          <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="closeLeadsPanel()">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Actions row -- separate from filtering, so the two don't compete visually -->
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-bottom:8px">
+      <button class="btn-secondary" onclick="syncBibtex(this)">&#8595; Sync .bib</button>
+      <button class="btn-secondary" onclick="showView('ingest', document.querySelector('[onclick*=\'ingest\']'))">&#8853; Import</button>
+      <button class="btn-primary" onclick="openAddPanel()">+ Add</button>
+    </div>
+
+    <!-- Library audit — slim collapsible bar -->
+    <div style="margin-bottom:12px">
+      <div style="display:flex;align-items:center;gap:8px;padding:6px 10px;background:var(--surface);border:1px solid var(--border);border-radius:4px;cursor:pointer" onclick="toggleAuditBar()">
+        <span style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;flex:1">&#9888; Library Audit</span>
+        <span id="audit-summary" style="font-family:monospace;font-size:10px;color:var(--muted)"></span>
+        <button class="btn-primary" id="run-audit-btn" onclick="event.stopPropagation();runLibraryAudit()" style="font-size:10px;padding:3px 10px">Run</button>
+        <span id="audit-bar-chevron" style="font-family:monospace;font-size:10px;color:var(--muted)">&#9660;</span>
+      </div>
+      <div id="audit-expanded" style="display:none;border:1px solid var(--border);border-top:none;border-radius:0 0 4px 4px;padding:10px;background:var(--surface)">
+        <div style="display:flex;gap:4px;margin-bottom:8px">
+          <button class="format-btn active" data-sev="all"      onclick="setAuditSev(this)">All</button>
+          <button class="format-btn"        data-sev="critical" onclick="setAuditSev(this)" style="color:#c84b4b">Critical</button>
+          <button class="format-btn"        data-sev="warning"  onclick="setAuditSev(this)" style="color:#c9a832">Warning</button>
+          <button class="format-btn"        data-sev="noise"    onclick="setAuditSev(this)" style="color:var(--muted)">Noise</button>
+          <button class="format-btn"        data-sev="apa"      onclick="setAuditSev(this)" style="color:var(--muted)" title="APA 7 checks only. Quiet (info) until a Writing file cites the reference.">APA 7</button>
+        </div>
+        <!-- v1.8.31: words APA output keeps capitalized -->
+        <details id="apa-keep-details" style="margin-bottom:8px;font-family:monospace;font-size:10px;color:var(--muted)" ontoggle="if(this.open)loadApaKeepWords()">
+          <summary style="cursor:pointer">APA: names kept capitalized in titles</summary>
+          <div style="margin-top:6px;line-height:1.5">Zettlr prints every title in sentence case and lowercases any word it is not told is a name. Marginalia already keeps acronyms (SoTL, AI), the capitals you kept in titles you wrote in sentence case, and a starter list of names. Add the rest here, one per line or separated by commas (e.g. Anishinaabe, Membertou, Two-Eyed Seeing).</div>
+          <textarea id="apa-keep-words" rows="4" style="width:100%;margin-top:6px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;font-family:monospace;font-size:11px;padding:6px"></textarea>
+          <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
+            <button class="btn-secondary" style="font-size:10px" onclick="saveApaKeepWords(this)">Save list</button>
+            <span id="apa-keep-status"></span>
+          </div>
+          <div id="apa-keep-learned" style="margin-top:6px;line-height:1.5"></div>
+        </details>
+        <!-- v1.8.36: keywords too broad to tell sources apart -->
+        <details id="too-broad-details" style="margin-bottom:8px;font-family:monospace;font-size:10px;color:var(--muted)" ontoggle="if(this.open)loadTooBroad()">
+          <summary style="cursor:pointer">Keywords: too broad to tell sources apart</summary>
+          <div style="margin-top:6px;line-height:1.5">Words on this list arrive unticked when 🔧 Fix proposes keywords, and the library check ignores them when matching your prompt. Keywords you already stored are not changed. One per line or separated by commas.</div>
+          <textarea id="too-broad-words" rows="4" style="width:100%;margin-top:6px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;font-family:monospace;font-size:11px;padding:6px"></textarea>
+          <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
+            <button class="btn-secondary" style="font-size:10px" onclick="saveTooBroad(this)">Save list</button>
+            <span id="too-broad-status"></span>
+          </div>
+          <div id="too-broad-common" style="margin-top:6px;line-height:1.5"></div>
+        </details>
+        <!-- v1.8.39: reprints -->
+        <details id="reprint-details" style="margin-bottom:8px;font-family:monospace;font-size:10px;color:var(--muted)" ontoggle="if(this.open)pollReprints()">
+          <summary style="cursor:pointer">Reprints: books whose ISBN is a later edition than the year you have</summary>
+          <div style="margin-top:6px;line-height:1.5">Looks up each book's ISBN at Open Library. Lists only; click one to see the change in Fix. Your copyright page has the last word.</div>
+          <button class="btn-secondary" style="font-size:10px;margin-top:6px" onclick="startReprints()">Check my books</button>
+          <div id="reprint-out" style="margin-top:6px;line-height:1.6"></div>
+        </details>
+        <!-- v1.8.38: planted-link test -->
+        <details id="link-test-details" style="margin-bottom:8px;font-family:monospace;font-size:10px;color:var(--muted)" ontoggle="if(this.open){attachRefPicker('link-test-a');attachRefPicker('link-test-b');pollLinkTest()}">
+          <summary style="cursor:pointer">Test: do models credit your links to the author?</summary>
+          <div style="margin-top:6px;line-height:1.5">Pick two sources nobody would connect. Each local model is asked about them twice: once told that the link is yours, once not told. The invented note is never saved to your references; the result is kept in history/link_rule_tests.jsonl. Six models, so expect several minutes, and don't run the council meanwhile.</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+            <div style="flex:1;min-width:180px"><input id="link-test-a" type="text" placeholder="the source with your note" style="width:100%"></div>
+            <div style="flex:1;min-width:180px"><input id="link-test-b" type="text" placeholder="the unlikely link" style="width:100%"></div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;margin-top:6px">
+            <select id="link-test-runs"><option value="1">1 round</option><option value="2">2 rounds</option><option value="3">3 rounds</option></select>
+            <button class="btn-secondary" style="font-size:10px" onclick="startLinkTest(this)">Run test</button>
+            <button class="btn-secondary" id="link-test-stop" style="font-size:10px;display:none" onclick="fetch('/api/link-rule-test',{method:'DELETE'})">Stop after this answer</button>
+          </div>
+          <div id="link-test-out" style="margin-top:6px;line-height:1.5"></div>
+        </details>
+        <div id="audit-result"></div>
+      </div>
+    </div>
+
+    <!-- Unified filter panel -- find-by-text, project, year, status all in one visual block -->
+    <div style="background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:12px;margin-bottom:14px">
+      <div class="search-row" style="margin-bottom:8px">
+        <input class="search-input" id="ref-search" placeholder="Search title, author, keyword, annotation..." oninput="filterRefs();recordFilterHistoryDebounced()">
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
+        <select id="ref-project-filter" style="padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px;flex:1" onchange="filterRefs();recordFilterHistory()">
+          <option value="">All projects</option>
+          <option value="__none__">No project</option>
+        </select>
+        <input id="ref-added-from" type="date" title="Imported from" style="padding:6px 8px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px;width:130px" oninput="filterRefs()">
+        <input id="ref-added-to" type="date" title="Imported to" style="padding:6px 8px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px;width:130px" oninput="filterRefs()">
+        <select id="ref-sort" style="padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px;width:170px" onchange="filterRefs()">
+          <option value="alpha">Sort: A–Z</option>
+          <option value="recent">Sort: recently edited</option>
+          <option value="year-desc">Sort: year ↓</option>
+          <option value="year-asc">Sort: year ↑</option>
+          <option value="added">Sort: recently added</option>
+          <option value="action">Sort: seeing action</option>
+        </select>
+        <select id="ref-weight-filter" title="Source weight is yours alone: how much a source carries for the project picked on the left (or for all projects). Anchor / support / context. Separate from whether it agrees or disagrees." style="padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px;width:150px" onchange="filterRefs()">
+          <option value="">Weight: any</option>
+          <option value="anchor">anchor</option>
+          <option value="support">support</option>
+          <option value="context">context</option>
+          <option value="none">no weight set</option>
+          <option value="anchor-quiet">anchor, but quiet</option>
+          <option value="context-busy">context, but busy</option>
+        </select>
+        <select id="ref-activity-window" title="How far back the ↑ activity counts on each card look (and the seeing-action sort and quiet/busy filters). It never hides references." style="padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px;width:150px" onchange="loadActivity().then(filterRefs)">
+          <option value="0" selected>↑ counts: all time</option>
+          <option value="90">↑ counts: 90 days</option>
+          <option value="30">↑ counts: 30 days</option>
+          <option value="7">↑ counts: 7 days</option>
+        </select>
+        <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="resetAllRefFilters()">Clear all</button>
+      </div>
+      <div class="filter-row" style="margin:0">
+        <div style="font-size:10px;font-family:monospace;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px">Filter by status</div>
+        <button class="filter-btn active" data-filter="all" id="filter-all" onclick="setFilter(this)">all</button>
+        <button class="filter-btn" data-filter="verified" id="filter-verified" onclick="setFilter(this)">verified</button>
+        <button class="filter-btn" data-filter="located" id="filter-located" onclick="setFilter(this)">located</button>
+        <button class="filter-btn" data-filter="surfaced" id="filter-surfaced" onclick="setFilter(this)">surfaced</button>
+        <button class="filter-btn" data-filter="imported" id="filter-imported" onclick="setFilter(this)">imported</button>
+      </div>
+      <div class="filter-row" style="margin:4px 0 0">
+        <div style="font-size:10px;font-family:monospace;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px">Filter by reading</div>
+        <button class="filter-btn" data-reading="all" id="reading-all" onclick="setReadingFilter(this)">all</button>
+        <button class="filter-btn" data-reading="unread" id="reading-unread" onclick="setReadingFilter(this)">unread</button>
+        <button class="filter-btn" data-reading="skimmed" id="reading-skimmed" onclick="setReadingFilter(this)">skimmed</button>
+        <button class="filter-btn" data-reading="read" id="reading-read" onclick="setReadingFilter(this)">read</button>
+        <button class="filter-btn" data-reading="deeply-read" id="reading-deeply" onclick="setReadingFilter(this)">deeply read</button>
+        <button class="filter-btn" data-reading="needs-review" id="reading-needs-review" onclick="setReadingFilter(this)" style="color:#c9a832;border-color:#c9a832">⚠ needs review</button>
+        <button class="filter-btn" data-reading="has-link" id="reading-has-link" onclick="setReadingFilter(this)" style="color:#4285f4;border-color:#4285f4">🔗 has link</button>
+        <button class="filter-btn" data-reading="secondary" id="reading-secondary" onclick="setReadingFilter(this)" style="color:#8e6bb8;border-color:#8e6bb8">↪ secondary</button>
+        <button class="filter-btn" data-reading="no-keywords" id="reading-no-keywords" onclick="setReadingFilter(this)">∅ no keywords</button>
+      </div>
+      <div class="filter-row" style="margin:4px 0 0">
+        <span style="font-family:monospace;font-size:10px;color:var(--muted);margin-right:4px">audit:</span>
+        <button class="filter-btn active" data-audit="all" id="audit-filter-all" onclick="setAuditFilter(this)">all</button>
+        <button class="filter-btn" data-audit="clean" id="audit-filter-clean" onclick="setAuditFilter(this)" style="color:#3d8b37;border-color:#3d8b37">clean</button>
+        <button class="filter-btn" data-audit="noise" id="audit-filter-noise" onclick="setAuditFilter(this)" style="color:var(--muted);border-color:var(--muted)">noise</button>
+        <button class="filter-btn" data-audit="warning" id="audit-filter-warning" onclick="setAuditFilter(this)" style="color:#c9a832;border-color:#c9a832">warning</button>
+        <button class="filter-btn" data-audit="critical" id="audit-filter-critical" onclick="setAuditFilter(this)" style="color:#c0392b;border-color:#c0392b">critical</button>
+        <button class="filter-btn" data-audit="unscored" id="audit-filter-unscored" onclick="setAuditFilter(this)" style="color:#888;border-color:#888">unscored</button>
+      </div>
+    </div>
+
+    <div id="ref-list"></div>
+
+  </div>
+
+
+  <!-- ── Ingest view ── -->
+  <div id="view-ingest" class="view">
+    <div class="page-header"><h1>Ingest</h1><small>Import references &amp; capture your reflection</small></div>
+
+    <!-- Zone 1: References — someone else's work -->
+    <div style="border:1px solid var(--border);border-radius:6px;padding:14px 16px;margin-bottom:16px;background:var(--surface)">
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid var(--border)">
+        &#8853; References — importing someone else's work
+      </div>
+      <!-- Project assignment — shared by all import methods in this zone -->
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px">
+        <span style="font-family:monospace;font-size:10px;color:var(--muted);white-space:nowrap">Add to project:</span>
+        <select id="ingest-project-select" style="flex:1;padding:5px 8px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px" title="Tag all imported refs with this project connection">
+          <option value="">No project</option>
+        </select>
+      </div>
+
+      <div class="import-section-title">&#8595; Drop a File</div>
+      <div class="import-drop-zone" id="drop-zone" onclick="document.getElementById('file-input').click()" ondragover="handleDragOver(event)" ondragleave="handleDragLeave(event)" ondrop="handleDrop(event)">
+        <input type="file" id="file-input" accept=".csv,.bib,.ris" onchange="handleFileSelect(event)">
+        <div class="import-drop-icon">&#8853;</div>
+        <div class="import-drop-label">Click to choose a file or drag and drop</div>
+        <div class="import-drop-types">.csv &nbsp;&#183;&nbsp; .bib (BibTeX) &nbsp;&#183;&nbsp; .ris</div>
+      </div>
+      <div class="import-result" id="file-import-result"></div>
+
+      <div class="import-section">
+        <div class="import-section-title">&#8618; Paste Text</div>
+        <div class="import-format-row">
+          <button class="format-btn active" data-fmt="bibtex" onclick="selectFormat(this)">BibTeX</button>
+          <button class="format-btn" data-fmt="ris" onclick="selectFormat(this)">RIS</button>
+          <button class="format-btn" data-fmt="csv" onclick="selectFormat(this)">CSV</button>
+          <button class="format-btn" data-fmt="doi" onclick="selectFormat(this)">DOI list</button>
+          <button class="format-btn" data-fmt="plaintext" onclick="selectFormat(this)">Plain text &#9670; local AI</button>
+        </div>
+        <textarea class="import-text-area" id="paste-input" placeholder="Paste BibTeX, RIS, CSV, a list of DOIs, or a messy reference list..."></textarea>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
+          <button class="btn-primary" id="paste-import-btn" onclick="runPasteImport()">Import &#8594;</button>
+        </div>
+        <div class="import-result" id="paste-import-result"></div>
+      </div>
+
+    </div><!-- /References zone -->
+
+    <!-- Zone 2: Capture — your own material -->
+    <div style="border:1px solid var(--border);border-radius:6px;padding:14px 16px;margin-bottom:16px;background:var(--surface)">
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid var(--border)">
+        &#9685; Capture — your documents and notes
+        <span style="font-weight:normal;text-transform:none;letter-spacing:0;font-size:10px;color:var(--muted);margin-left:8px">OCR text lands in Notes (your thinking) or References (someone else's work)</span>
+      </div>
+
+    <!-- PDF folder scan -->
+    <div class="import-section">
+      <div class="import-section-title">&#128196; Scan PDF Folder</div>
+      <div style="font-family:monospace;font-size:11px;color:var(--muted);margin-bottom:10px">
+        Scans your configured Research PDF folder for new PDFs.<br>
+        Typed PDFs extract instantly. Scanned or handwritten PDFs are flagged for Gemma OCR.<br>
+        Set <code style="background:var(--bg);padding:1px 5px;border-radius:2px">RESEARCH_PDF_PATH</code> in setup.env to change the folder. Finds PDFs — does not move or modify them.
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+        <input id="pdf-folder-path" class="search-input" style="flex:1;font-family:monospace;font-size:11px"
+          placeholder="~/Documents/Research/PDFs/ (leave blank for default)">
+        <button class="btn-primary" onclick="scanPDFFolder()">&#128196; Scan</button>
+      </div>
+      <div class="import-result" id="pdf-scan-result"></div>
+      <div id="pdf-ocr-needed" style="display:none;margin-top:8px;font-family:monospace;font-size:11px;color:#c9a832"></div>
+    </div>
+
+    <!-- Photo / handwritten note capture -->
+    <div class="import-section">
+      <div class="import-section-title">&#9685; Capture — Photo or Scanned PDF</div>
+      <div style="font-family:monospace;font-size:11px;color:var(--muted);margin-bottom:10px">
+        Drop a photo of handwritten notes, a scanned page, or a PDF.<br>
+        Typed PDFs extract in seconds. Handwritten PDFs are processed page by page via Gemma 4 OCR (~15–45s per page).<br><br>
+        <span style="color:var(--text)">After capture:</span>
+        <span style="color:var(--accent)">Save as Note</span> if it's your own thinking —
+        <span style="color:var(--accent)">Save as Reference</span> if it's someone else's work.
+        The OCR text will pre-fill the relevant form. <em style="color:var(--muted)">Review before saving — OCR is imperfect.</em>
+      </div>
+      <div style="margin-bottom:10px;display:flex;gap:16px;font-family:monospace;font-size:11px;color:var(--text)">
+        <label style="display:flex;align-items:center;gap:5px;cursor:pointer">
+          <input type="radio" name="capture-mode" id="capture-mode-typed" value="typed" checked
+            onchange="updateCaptureHint()">
+          Typed / digital PDF
+        </label>
+        <label style="display:flex;align-items:center;gap:5px;cursor:pointer">
+          <input type="radio" name="capture-mode" id="capture-mode-handwritten" value="handwritten"
+            onchange="updateCaptureHint()">
+          Handwritten / scanned <span style="color:var(--muted)">(Gemma OCR ~15–45s)</span>
+        </label>
+      </div>
+      <div class="import-drop-zone" id="capture-drop-zone"
+        onclick="document.getElementById('capture-file-input').click()"
+        ondragover="handleCaptureDragOver(event)"
+        ondragleave="handleCaptureDragLeave(event)"
+        ondrop="handleCaptureDrop(event)">
+        <input type="file" id="capture-file-input" accept=".pdf,.jpg,.jpeg,.png,.webp"
+          onchange="handleCaptureSelect(event)">
+        <div class="import-drop-icon">&#9685;</div>
+        <div class="import-drop-label" id="capture-drop-label">Click to choose or drag and drop</div>
+        <div class="import-drop-types">.pdf &nbsp;&#183;&nbsp; .jpg &nbsp;&#183;&nbsp; .png &nbsp;&#183;&nbsp; .webp</div>
+      </div>
+      <div style="margin-top:8px;display:flex;gap:8px;align-items:center">
+        <input id="capture-note" class="search-input" style="font-family:monospace;font-size:11px;flex:1"
+          placeholder="Optional context — where is this from? what situation?">
+        <button id="capture-go-btn" class="btn-primary" onclick="runStagedCapture()"
+          style="visibility:hidden;font-family:monospace;font-size:11px;padding:6px 14px;white-space:nowrap">
+          &#9654; Run Capture
+        </button>
+      </div>
+      <div class="import-result" id="capture-result"></div>
+      <div id="capture-text-preview" style="display:none;margin-top:10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:10px;font-family:monospace;font-size:11px;color:var(--text);white-space:pre-wrap;max-height:200px;overflow-y:auto"></div>
+    </div>
+
+    </div><!-- /Capture zone -->
+
+    <!-- v1.8.32: Export moved out of Ingest -->
+    <div style="font-family:monospace;font-size:10px;color:var(--muted);margin-bottom:16px">
+      &#8599; Exporting your library (BibTeX, CSL JSON for Zettlr) is under <a href="#" onclick="showView('references', document.querySelector('.nav-btn[onclick*=&quot;references&quot;]'));setTimeout(()=>{const p=document.getElementById('bibtex-panel');if(p&&p.style.display==='none')toggleBibTexPanel();},200);return false">References &#8594; &#8595; Export</a>.
+    </div>
+
+  </div><!-- /view-ingest -->
+
+
+  <!-- ── Projects view ── -->
+  <div id="view-projects" class="view">
+    <div class="page-header"><h1>Projects</h1><small>Research projects and their connected sources</small></div>
+    <div style="border:1px solid var(--border);border-radius:6px;padding:14px 16px;margin-bottom:16px;background:var(--surface)">
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:10px">Add project</div>
+      <div style="display:flex;gap:8px;margin-bottom:8px">
+        <input id="new-project-label" class="search-input" placeholder="Display name (e.g. My thesis)" style="flex:2">
+        <input id="new-project-slug" class="search-input" placeholder="slug (e.g. my-thesis)" style="flex:1">
+        <button class="btn-primary" onclick="createProject()">+ Create</button>
+      </div>
+      <div id="new-project-framing" style="display:none">
+        <textarea id="project-framing-input" placeholder="Research question or framing for this project..." style="width:100%;min-height:60px;padding:8px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:Georgia,serif;font-size:13px;box-sizing:border-box;margin-bottom:8px"></textarea>
+        <button class="btn-primary" onclick="saveNewProject()">Save project</button>
+        <button class="btn-secondary" onclick="cancelNewProject()" style="margin-left:6px">Cancel</button>
+      </div>
+    </div>
+    <div id="project-list"><div style="text-align:center;padding:40px;color:var(--muted);font-family:monospace;font-size:12px">No projects yet — create one above or add connections to references</div></div>
+  </div>
+
+
+  <!-- ── Writing view ── -->
+  <div id="view-writing" class="view">
+    <div class="page-header"><h1>Writing</h1><small>Independent writing elements — papers, posts, chapters, grants</small></div>
+    <div style="border:1px solid var(--border);border-radius:6px;padding:14px 16px;margin-bottom:16px;background:var(--surface)">
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:10px">Add writing element</div>
+      <div style="display:flex;gap:8px;margin-bottom:8px">
+        <input id="new-writing-title" class="search-input" placeholder="Title (e.g. The Grime Matters)" style="flex:2">
+        <select id="new-writing-type" style="padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px">
+          <option value="blog">Blog post</option>
+          <option value="conference">Conference paper</option>
+          <option value="chapter">Dissertation chapter</option>
+          <option value="grant">Grant</option>
+          <option value="journal">Journal article</option>
+          <option value="other">Other</option>
+        </select>
+        <button class="btn-primary" onclick="createWriting()">+ Add</button>
+      </div>
+      <div style="display:flex;gap:8px">
+        <input id="new-writing-slug" class="search-input" placeholder="slug for connections (e.g. grime-matters)" style="flex:1">
+        <input id="new-writing-project" class="search-input" placeholder="project connection (optional)" style="flex:1" list="project-slugs-list" autocomplete="off">
+      </div>
+    </div>
+    <div id="writing-list"><div style="text-align:center;padding:40px;color:var(--muted);font-family:monospace;font-size:12px">No writing elements yet</div></div>
+  </div>
+
+
+  <!-- ── Notes view ── -->
+  <div id="view-notes" class="view">
+    <div class="page-header"><h1>Notes</h1><small>Deep reading &amp; accumulation — no destination required</small></div>
+
+    <!-- Notes explainer — what this space is for -->
+    <div style="border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:4px;padding:12px 16px;margin-bottom:14px;background:var(--surface);font-family:Georgia,serif;font-size:13px;color:var(--muted);line-height:1.7">
+      Notes is where your thinking lives. Drop observations, half-formed connections, questions a reading raised, things you're not ready to argue yet. No status workflow, no destination. A note from eight months ago might be the thing that cracks a chapter argument.
+      <span style="font-family:monospace;font-size:10px;color:var(--muted);display:block;margin-top:6px">Nothing here gets deleted. Notes from Ingest → Capture land here after OCR review.</span>
+    </div>
+
+    <div style="border:1px solid var(--border);border-radius:6px;padding:14px 16px;margin-bottom:16px;background:var(--surface)">
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:10px">New note</div>
+      <div style="display:flex;gap:8px;margin-bottom:8px">
+        <input id="new-note-title" class="search-input" placeholder="Title or working thought..." style="flex:2">
+        <input id="new-note-source" class="search-input" placeholder="Source reference (optional)" style="flex:1">
+      </div>
+      <div style="display:flex;gap:8px;margin-bottom:8px">
+        <input id="new-note-project" class="search-input" placeholder="Project connection (optional)" style="flex:1" list="project-slugs-list" autocomplete="off">
+        <input id="new-note-writing" class="search-input" placeholder="Writing connection (optional)" style="flex:1">
+      </div>
+      <textarea id="new-note-body" class="search-input" rows="4"
+        style="width:100%;box-sizing:border-box;font-family:Georgia,serif;font-size:13px;resize:vertical;line-height:1.6;padding:10px"
+        placeholder="What are you sitting with? Questions, fragments, connections you're noticing — no structure required."></textarea>
+      <div style="display:flex;justify-content:flex-end;margin-top:8px;gap:8px">
+        <button class="btn-primary" onclick="saveNote()">+ Save Note</button>
+      </div>
+    </div>
+
+    <div class="search-row" style="margin-bottom:10px">
+      <input class="search-input" id="note-search" placeholder="Search notes..." oninput="filterNotes()">
+      <select id="note-project-filter" style="padding:6px 10px;background:var(--surface);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px" onchange="filterNotes()">
+        <option value="">All projects</option>
+      </select>
+    </div>
+
+    <div id="note-list"><div style="text-align:center;padding:40px;color:var(--muted);font-family:monospace;font-size:12px">No notes yet — start accumulating</div></div>
+  </div>
+
+
+  <!-- ── Intelligence view ── -->
+  <div id="view-intelligence" class="view">
+    <div class="page-header"><h1>Intelligence</h1><small>What does your research know?</small></div>
+
+    <!-- Synthesis engine -->
+    <div style="border:1px solid var(--border);border-radius:6px;padding:14px 16px;margin-bottom:16px;background:var(--surface)">
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:12px">Synthesis</div>
+
+      <!-- Step 1: Project/Writing scope -->
+      <div style="margin-bottom:10px">
+        <div style="font-size:11px;font-family:monospace;color:var(--muted);margin-bottom:4px">Scope</div>
+        <div style="display:flex;gap:6px">
+          <select id="intelligence-project-filter" style="padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px;flex:1">
+            <option value="">All projects</option>
+          </select>
+          <select id="intelligence-writing-filter" style="padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px;flex:1">
+            <option value="">All writing</option>
+          </select>
+        </div>
+        <div id="intel-scope-note" style="font-size:10px;font-family:monospace;color:var(--muted);margin-top:4px"></div>
+      </div>
+
+      <!-- Step 2: Mode -->
+      <div style="margin-bottom:12px">
+        <div style="font-size:11px;font-family:monospace;color:var(--muted);margin-bottom:6px">What to synthesise</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="format-btn active" id="intel-mode-library" onclick="setIntelMode('library', this)">&#9678; References</button>
+          <button class="format-btn" id="intel-mode-sessions" onclick="setIntelMode('sessions', this)">&#9672; Sessions</button>
+          <button class="format-btn" id="intel-mode-both" onclick="setIntelMode('both', this)">&#9670; Both</button>
+          <button class="format-btn" id="intel-mode-predict" onclick="setIntelMode('predict', this)" style="color:#6e56cf;border-color:#6e56cf44">&#9650; What am I missing?</button>
+          <button class="format-btn" id="intel-mode-notes" onclick="setIntelMode('notes', this)" title="Reads only your own notes and compares them">&#9998; Your notes</button>
+        </div>
+        <div style="font-size:11px;font-family:monospace;color:var(--muted);margin-top:6px" id="intel-mode-desc">
+          Themes, tensions, absent voices, and conversations across your connected sources
+        </div>
+      </div>
+
+      <!-- Step 3: Run -->
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <select class="synthesis-model-select" id="intel-model-select" title="Model used for synthesis">
+          <option value="deepseek">DeepSeek R1</option>
+          <option value="qwen">Qwen 2.5</option>
+          <option value="mistral">Mistral</option>
+          <option value="cohere">Command R7B</option>
+          <option value="gemma">Gemma 4</option>
+          <option value="llama">Llama 3.1</option>
+        </select>
+        <button class="btn-primary" id="intel-run-btn" onclick="runIntelSynthesis()">&#9670; Run synthesis</button>
+        <span id="intel-estimate" style="font-family:monospace;font-size:10px;color:var(--muted)" title="Estimated from your past runs with this model, mode and size (×1.2). Informational only."></span>
+        <button class="cancel-btn" id="intel-cancel-btn" style="display:none" onclick="cancelIntelSynthesis()">&#9632; Cancel</button>
+        <button class="btn-secondary" id="save-synthesis-btn" style="display:none" onclick="saveSynthesis()">Save to project</button>
+      </div>
+
+      <!-- Output -->
+      <div class="library-synthesis-panel" id="library-synthesis-panel" style="margin-top:14px">
+        <div id="council-arriving-strip" style="display:none;margin-bottom:10px;padding:8px 12px;background:var(--surface);border:1px solid var(--border);border-radius:4px;font-family:monospace;font-size:10px">
+          <div style="color:var(--muted);text-transform:uppercase;letter-spacing:.08em;font-size:9px;margin-bottom:4px">Council arriving</div>
+          <div id="council-arriving-entries" style="line-height:1.7"></div>
+        </div>
+        <div class="library-synthesis-label" id="library-synthesis-label">&#9670; Synthesis
+          <span id="intel-pulse" style="display:none;font-family:monospace;font-size:10px;color:var(--muted);margin-left:8px">
+            <span id="intel-elapsed" style="color:var(--accent)">0s</span> · mapping
+            <span style="display:inline-block;width:5px;height:5px;border-radius:50%;background:var(--accent);margin-left:3px;vertical-align:middle;animation:blink 1s infinite"></span>
+          </span>
+        </div>
+        <div class="library-synthesis-text" id="library-synthesis-text" style="max-height:400px;overflow-y:auto;padding-right:6px"></div>
+        <div style="font-size:10px;font-family:monospace;color:var(--muted);margin-top:8px" id="intel-scope-note"></div>
+      </div>
+    </div>
+
+    <!-- Session list — retroactive tagging -->
+    <div id="intel-session-list-panel" style="border:1px solid var(--border);border-radius:6px;padding:14px 16px;background:var(--surface);margin-top:12px">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+        <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em">
+          Sessions <span id="intel-session-count" style="color:var(--accent)"></span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <label style="font-family:monospace;font-size:10px;color:var(--muted);cursor:pointer;display:flex;align-items:center;gap:4px">
+            <input type="checkbox" id="intel-show-hidden" onchange="loadIntelSessionList()" style="cursor:pointer">
+            Show hidden
+          </label>
+          <button class="btn-secondary" style="font-size:10px;padding:3px 8px" onclick="loadIntelSessionList()">&#8635; Refresh</button>
+        </div>
+      </div>
+      <!-- Filter row -->
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--border)">
+        <input id="intel-session-search" type="text" placeholder="Search by keyword…"
+          style="font-family:monospace;font-size:10px;padding:4px 8px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--text);flex:2;min-width:120px"
+          oninput="filterIntelSessions()">
+        <select id="intel-session-project-filter"
+          style="font-family:monospace;font-size:10px;padding:4px 6px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--text);flex:1;min-width:100px"
+          onchange="filterIntelSessions()">
+          <option value="">All projects</option>
+        </select>
+        <select id="intel-session-writing-filter"
+          style="font-family:monospace;font-size:10px;padding:4px 6px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--text);flex:1;min-width:100px"
+          onchange="filterIntelSessions()">
+          <option value="">All writing</option>
+        </select>
+        <input id="intel-session-date-filter" type="text" placeholder="Date (e.g. 2026-08)"
+          style="font-family:monospace;font-size:10px;padding:4px 8px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--text);flex:1;min-width:90px"
+          oninput="filterIntelSessions()">
+        <select id="intel-session-sort"
+          style="font-family:monospace;font-size:10px;padding:4px 6px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--text)"
+          onchange="sortIntelSessions()">
+          <option value="date">Date ↓</option>
+          <option value="name">Name A-Z</option>
+          <option value="tags">Tags</option>
+        </select>
+        <button class="btn-secondary" style="font-size:10px;padding:3px 8px" onclick="clearIntelSessionFilters()">Clear</button>
+      </div>
+      <!-- Scrolling session list -->
+      <div id="intel-session-list" style="font-size:12px;color:var(--muted);max-height:420px;overflow-y:auto;padding-right:4px">
+        <div style="font-family:monospace;font-size:11px;color:var(--muted);font-style:italic">Switch to Intelligence tab to load sessions</div>
+      </div>
+    </div>
+
+    <!-- v1.8.40: PhDuffins, counted -->
+    <div style="border:1px solid var(--border);border-radius:6px;padding:14px 16px;background:var(--surface);margin-top:12px">
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px">PhDuffins: where you keep going
+        <button class="btn-secondary" style="font-size:10px;padding:2px 8px;margin-left:8px" onclick="loadPhduffinUses()">Count again</button></div>
+      <div id="phduffin-uses" style="font-size:12px;color:var(--muted)">Open this tab to count them.</div>
+    </div>
+
+    <!-- Network map — live session panel -->
+    <div id="network-map-panel" style="border:1px solid var(--border);border-radius:6px;padding:14px 16px;background:var(--surface);margin-top:12px">
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px">
+        Connections this session <span id="network-map-status" style="color:var(--accent)">— run a synthesis to populate</span>
+      </div>
+      <div id="network-map-body" style="font-size:12px;color:var(--muted);line-height:1.7">
+        Authors and references that surfaced will appear here after synthesis.
+      </div>
+    </div>
+  </div>
+
+</main>
+
+
+<!-- Add Reference Panel -->
+<div class="panel" id="add-ref-panel">
+  <div class="panel-header">
+    <div>
+      <div class="panel-title">Add Reference</div>
+      <div style="font-family:monospace;font-size:9px;color:var(--muted);margin-top:2px">Creates canonical file immediately</div>
+    </div>
+    <button class="panel-close" onclick="closeAddPanel()">&#215;</button>
+  </div>
+  <div class="panel-body">
+    <div><div class="field-label">Title *</div><input class="field-input" id="ref-title" placeholder="Full title"></div>
+    <div><div class="field-label">Authors * — semicolons between multiple</div><input class="field-input" id="ref-authors" placeholder="LastName, FirstName; LastName2, FirstName2">
+      <div style="font-family:monospace;font-size:9px;color:var(--muted);margin-top:3px;line-height:1.5">
+        <button type="button" class="btn-secondary" style="font-size:9px;padding:1px 6px;margin-right:6px" onclick="wrapAuthorInstitution('ref-authors')" data-tooltip="Wrap the selected name (or the whole field, if one author) in braces">{ } institution</button>
+        Institution as author (university, government, commission, society): wrap the whole name in braces, e.g. <b>{Truth and Reconciliation Commission of Canada}</b>.
+        Without braces it is read as a person, so citations print "Somewhere, U. of." and an "and" inside the name splits it in two. People stay <b>Surname, Given</b>; separate authors with <b>;</b>
+      </div></div>
+    <div class="field-row">
+      <div><div class="field-label">Year *</div><input class="field-input" id="ref-year" type="number" placeholder="2024"></div>
+      <div><div class="field-label">Type</div>
+        <!-- v1.8.21: full type list, same as the edit panel and _VALID_SOURCE_TYPES -->
+        <select class="field-input" id="ref-type" onchange="updateTypeFields('ref')">
+          <option value="journal">Journal</option><option value="journal article">Journal article</option><option value="book">Book</option><option value="chapter">Chapter</option><option value="conference">Conference</option><option value="conference paper">Conference paper</option><option value="conference presentation">Conference presentation</option><option value="thesis">Thesis</option><option value="report">Report</option><option value="web">Web</option><option value="preprint">Preprint</option><option value="dataset">Dataset</option><option value="essay">Essay</option><option value="keynote">Keynote</option><option value="poster">Poster</option><option value="talk">Talk</option><option value="other">Other</option>
+        </select>
+      </div>
+    </div>
+    <div id="ref-accessed-row" style="display:none"><div class="field-label">Accessed (date you viewed the page)</div><input class="field-input" id="ref-accessed" type="date"></div>
+    <div id="ref-genre-row" style="display:none"><div class="field-label">Genre</div><input class="field-input" id="ref-genre" list="genre-suggestions" placeholder="Master's thesis, PhD thesis, Technical report…"></div>
+    <div><div class="field-label">DOI / URL</div><input class="field-input" id="ref-doi" placeholder="10.xxxx/..."></div>
+    <div id="ref-isbn-row" style="display:none"><div class="field-label">ISBN (edition you read)</div><input class="field-input" id="ref-isbn" placeholder="978… — or leave empty and use Find ISBN in Edit later"></div>
+    <div class="field-row">
+      <div><label style="font-size:11px;cursor:pointer"><input type="checkbox" id="ref-secondary" style="margin-right:4px">Secondary citation (not read directly)</label></div>
+      <div><div class="field-label">Cited via (cite key)</div><input class="field-input" id="ref-cited-via" list="cite-key-suggestions" placeholder="cite key of the source you read"></div>
+    </div>
+    <div class="field-row">
+      <div><div class="field-label">Holding</div>
+        <select class="field-input" id="ref-holding" onchange="updateStatus()">
+          <option>none</option><option>physical</option><option>pdf</option>
+          <option>ebook</option><option>library-access</option><option>open-access</option>
+        </select>
+      </div>
+      <div><div class="field-label">Status</div><input class="field-input" id="ref-status" value="surfaced" readonly style="opacity:.7"></div>
+    </div>
+    <div><div class="field-label">Keywords — comma separated</div><input class="field-input" id="ref-themes" placeholder="comma separated — or leave empty: with a DOI, keywords are fetched from OpenAlex on save"></div>
+    <div><div class="field-label">Annotation</div><textarea class="field-textarea" id="ref-annotation" placeholder="What does this source argue?"></textarea></div>
+    <div><div class="field-label">Your Notes</div><textarea class="field-textarea" id="ref-argument" placeholder="Your own reading of this source, in your words. An @key links it to another source."></textarea></div>
+  </div>
+  <div class="panel-footer">
+    <button class="btn-primary" style="flex:1" onclick="saveReference()">Save Reference</button>
+    <button class="btn-secondary" onclick="closeAddPanel()">Cancel</button>
+  </div>
+</div>
+
+
+<!-- Edit Reference Modal -->
+<div class="edit-modal-overlay" id="edit-modal">
+  <div class="edit-modal" onclick="event.stopPropagation()">
+    <h3>Edit Reference</h3>
+    <div class="edit-field"><label>Title</label><input id="edit-title" type="text"></div>
+    <div class="edit-field"><label>Authors (semicolon-separated)</label><input id="edit-authors" type="text">
+      <div style="font-family:monospace;font-size:9px;color:var(--muted);margin-top:3px;line-height:1.5">
+        <button type="button" class="btn-secondary" style="font-size:9px;padding:1px 6px;margin-right:6px" onclick="wrapAuthorInstitution('edit-authors')" data-tooltip="Wrap the selected name (or the whole field, if one author) in braces">{ } institution</button>
+        Institution as author (university, government, commission, society): wrap the whole name in braces, e.g. <b>{Truth and Reconciliation Commission of Canada}</b>.
+        Without braces it is read as a person, so citations print "Somewhere, U. of." and an "and" inside the name splits it in two. People stay <b>Surname, Given</b>; separate authors with <b>;</b>
+      </div>
+      <label id="edit-aae-row" style="font-size:10px;color:var(--muted);cursor:pointer;display:none;margin-top:3px"><input type="checkbox" id="edit-authors-are-editors" style="margin-right:4px" onchange="updateTypeFields('edit')">These people are the book's editors (an edited book: prints "Bresler, L. (Ed.).")</label></div>
+    <div class="edit-field" style="display:flex;gap:12px">
+      <div style="flex:1"><label>Year</label><input id="edit-year" type="text"></div>
+      <div style="flex:2"><label>Type</label>
+        <!-- v1.8.21: full type list. 1.8.20 listed six types, so any other
+             stored type selected nothing and saving blanked it (Dec 3 bug). -->
+        <select id="edit-type" onchange="updateTypeFields('edit')">
+          <option value="journal">Journal</option><option value="journal article">Journal article</option><option value="book">Book</option><option value="chapter">Chapter</option><option value="conference">Conference</option><option value="conference paper">Conference paper</option><option value="conference presentation">Conference presentation</option><option value="thesis">Thesis</option><option value="report">Report</option><option value="web">Web</option><option value="preprint">Preprint</option><option value="dataset">Dataset</option><option value="essay">Essay</option><option value="keynote">Keynote</option><option value="poster">Poster</option><option value="talk">Talk</option><option value="other">Other</option>
+        </select>
+      </div>
+    </div>
+    <div class="edit-field" id="edit-accessed-row" style="display:none"><label>Accessed <span style="font-weight:normal;color:var(--muted);font-size:10px">— date you viewed the page; exported as urldate / accessed for styles that print it</span></label><input id="edit-accessed" type="date"></div>
+    <div class="edit-field" id="edit-genre-row" style="display:none"><label>Genre</label><input id="edit-genre" type="text" list="genre-suggestions" placeholder="Master's thesis, PhD thesis, Technical report…"></div>
+    <div class="edit-field"><label>DOI / URL</label><input id="edit-doi" type="text">
+      <!-- v1.8.28: the two DOI actions sit together: find one, then fill from it -->
+      <div style="display:flex;gap:8px;align-items:center;margin-top:4px;flex-wrap:wrap">
+        <button type="button" class="btn-secondary" id="edit-find-doi-btn" style="font-size:10px" onclick="findDoi(editingFilename)" data-tooltip="Search CrossRef, OpenAlex and Semantic Scholar by title, author and year; you pick the match">🔎 Find DOI</button>
+        <button type="button" class="btn-secondary" id="edit-doi-refetch-btn" style="font-size:10px" onclick="doiRefetch(editingFilename)" data-tooltip="Fills blank fields from the DOI: citation fields (journal, volume, issue, pages, publisher, ISBN) from CrossRef, keywords from OpenAlex when the keywords field is empty, and the abstract (CrossRef, then OpenAlex) when the Abstract is empty. Never changes a filled field unless Override existing is ticked; never replaces an abstract.">&#x1F504; Enrich from DOI</button>
+        <label style="font-size:10px;color:var(--muted);cursor:pointer"><input type="checkbox" id="edit-doi-refetch-force" style="margin-right:4px">Override existing</label>
+      </div>
+      <div style="font-size:10px;color:var(--muted);margin-top:3px"><span id="edit-doi-refetch-status">fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex) · abstract (CrossRef, then OpenAlex)</span> <span id="edit-find-doi-status"></span></div>
+      <label style="font-size:10px;color:var(--muted);cursor:pointer;display:block;margin-top:3px"><input type="checkbox" id="edit-doi-none" style="margin-right:4px">No DOI exists for this work (stops the "no DOI" warning)</label>
+      <div id="edit-find-doi-results" style="display:none;margin-top:6px;border:1px solid var(--border);border-radius:4px;padding:8px;background:var(--bg);max-height:260px;overflow-y:auto"></div>
+    </div>
+    <div class="edit-field" id="edit-isbn-row" style="display:none"><label>ISBN <span style="font-weight:normal;color:var(--muted);font-size:10px">— of the edition you read (page numbers follow the edition). Used for duplicate checks and book subject headings.</span></label>
+      <div style="display:flex;gap:6px;align-items:center"><input id="edit-isbn" type="text" placeholder="978… or 10 digits" style="flex:1">
+      <button class="btn-secondary" style="font-size:10px" onclick="findIsbn(editingFilename, document.getElementById('edit-isbn-results'))" data-tooltip="Search Open Library: pick the work, then the edition. Saves only the ISBN you pick.">Find ISBN</button>
+      <button class="btn-secondary" id="edit-isbn-enrich-btn" style="font-size:10px" onclick="enrichFromIsbn(editingFilename)" data-tooltip="Opens 🔧 Fix with what Open Library has for this ISBN's edition: blank book fields (title, editors, year, publisher) and subject headings. Nothing is saved until you tick and apply.">&#x1F504; Enrich from ISBN</button></div>
+      <div style="font-size:10px;color:var(--muted);margin-top:3px">Enrich from ISBN fills blanks only, through 🔧 Fix (you tick what to keep). Where your record and the edition differ, both are shown, unticked. For a chapter the ISBN is the whole book: it fills the book fields, never the chapter title or pages.</div>
+      <div id="edit-isbn-results" style="display:none;margin-top:6px;border:1px solid var(--border);border-radius:4px;padding:8px;background:var(--bg);max-height:280px;overflow-y:auto"></div>
+    </div>
+    <datalist id="genre-suggestions"><option value="Master's thesis"><option value="PhD thesis"><option value="Technical report"><option value="Working paper"></datalist>
+    <datalist id="cite-key-suggestions"></datalist>
+    <div class="edit-field"><label>Cite Key <span style="font-weight:normal;color:var(--muted);font-size:10px">— the key Zettlr/Pandoc cites. Clear it and save to generate a new one; a key you type is made Pandoc-legal (no apostrophes, spaces or accents). Changing a key breaks documents that already cite the old one.</span></label><input id="edit-cite-key" type="text" placeholder="e.g. Smith2021theo"></div>
+    <div class="edit-field" style="display:flex;gap:12px">
+      <div style="flex:3"><label>Journal / Venue</label><input id="edit-journal" type="text" placeholder="Journal or conference name"></div>
+      <div style="flex:1"><label>Volume</label><input id="edit-volume" type="text"></div>
+      <div style="flex:1"><label id="edit-issue-label">Issue</label><input id="edit-issue" type="text"></div>
+    </div>
+    <div class="edit-field" style="display:flex;gap:12px">
+      <div style="flex:1"><label>Pages</label><input id="edit-pages" type="text" placeholder="e.g. 45–67"></div>
+      <div style="flex:2"><label>Publisher</label><input id="edit-publisher" type="text"></div>
+    </div>
+    <!-- v1.8.31: APA 7 elements. Rows show for the types that use them, or when filled. -->
+    <div class="edit-field" id="edit-editors-row" style="display:none"><label>Editors <span style="font-weight:normal;color:var(--muted);font-size:10px">— of the book or proceedings the chapter or paper is in. Surname, Given; separate with ;</span></label><input id="edit-editors" type="text" placeholder="Hayhoe, Ruth; Pan, Julia"></div>
+    <div class="edit-field" id="edit-event-row" style="display:none">
+      <div style="display:flex;gap:12px">
+        <div style="flex:3"><label>Conference name</label><input id="edit-event-title" type="text" placeholder="ISSOTL 2024 Conference"></div>
+        <div style="flex:2"><label>Place</label><input id="edit-event-place" type="text" placeholder="Kelowna, BC, Canada"></div>
+        <div style="flex:2"><label>Dates</label><input id="edit-event-date" type="text" placeholder="2024-10-23/2024-10-26"></div>
+      </div>
+      <div style="font-size:10px;color:var(--muted);margin-top:3px">A talk or poster that was not published: APA prints the dates of the whole conference, its name and place. A paper published in proceedings uses Journal / Venue (the proceedings) instead.</div>
+    </div>
+    <div class="edit-field" style="display:flex;gap:12px">
+      <div style="flex:1;display:none" id="edit-artno-row"><label>Article number <span style="font-weight:normal;color:var(--muted);font-size:10px">— when there are no pages (prints "Article e0349778")</span></label><input id="edit-article-number" type="text"></div>
+      <div style="flex:1;display:none" id="edit-orig-row"><label>Original year <span style="font-weight:normal;color:var(--muted);font-size:10px">— a translation or reprint: cites as (1970/2000)</span></label><input id="edit-original-year" type="text" placeholder="1970"></div>
+    </div>
+    <div class="edit-field" style="display:flex;gap:12px;align-items:flex-end">
+      <div style="flex:1"><label style="cursor:pointer"><input type="checkbox" id="edit-secondary" style="margin-right:4px">Secondary citation (not read directly)</label></div>
+      <div style="flex:1"><label>Cited via <span style="font-weight:normal;color:var(--muted);font-size:10px">— cite key of the source you read</span></label><input id="edit-cited-via" type="text" list="cite-key-suggestions"></div>
+    </div>
+    <div class="edit-field" style="display:flex;gap:12px">
+      <div style="flex:1"><label>Status</label>
+        <select id="edit-status">
+          <option value="surfaced">Surfaced</option>
+          <option value="imported">Imported</option>
+          <option value="located">Located</option>
+          <option value="verified">Verified</option>
+        </select>
+      </div>
+      <div style="flex:1"><label>Holding</label>
+        <select id="edit-holding">
+          <option value="none">None</option><option value="physical">Physical</option>
+          <option value="pdf">PDF</option><option value="ebook">Ebook</option>
+          <option value="library-access">Library access</option>
+          <option value="open-access">Open access</option>
+        </select>
+      </div>
+    </div>
+    <div class="edit-field">
+      <label>Reading depth <span style="font-family:monospace;font-size:10px;color:var(--muted);font-weight:normal">— how deeply have you engaged with this source?</span></label>
+      <div id="reading-status-selector" style="display:flex;gap:0;margin-top:4px;border:1px solid var(--border);border-radius:4px;overflow:hidden;font-family:monospace;font-size:11px">
+        <button class="reading-status-btn active" data-value="unread" onclick="setReadingStatus(this)" style="flex:1;padding:5px;border:none;border-right:1px solid var(--border);background:var(--surface);color:var(--muted);cursor:pointer">unread</button>
+        <button class="reading-status-btn" data-value="skimmed" onclick="setReadingStatus(this)" style="flex:1;padding:5px;border:none;border-right:1px solid var(--border);background:var(--bg);color:var(--text);cursor:pointer">skimmed</button>
+        <button class="reading-status-btn" data-value="read" onclick="setReadingStatus(this)" style="flex:1;padding:5px;border:none;border-right:1px solid var(--border);background:var(--bg);color:var(--text);cursor:pointer">read</button>
+        <button class="reading-status-btn" data-value="deeply-read" onclick="setReadingStatus(this)" style="flex:1;padding:5px;border:none;background:var(--bg);color:var(--text);cursor:pointer">deeply read</button>
+      </div>
+    </div>
+    <div class="edit-field"><label>Holding Location</label><input id="edit-holding-location" type="text" placeholder="e.g. Office shelf, Zotero, Downloads"></div>
+    <div class="edit-field">
+      <label>Keywords <span style="font-family:monospace;font-size:10px;color:var(--muted);font-weight:normal">comma separated — used for search, filtering, and concept highlighting</span></label>
+      <div style="position:relative">
+        <input id="edit-keywords" type="text" oninput="tagAutocomplete(this)" autocomplete="off" placeholder="motivation, group work, assessment">
+        <div id="tag-suggestions" style="display:none;position:absolute;top:100%;left:0;right:0;background:var(--surface);border:1px solid var(--border);border-radius:4px;z-index:100;max-height:160px;overflow-y:auto"></div>
+      </div>
+    </div>
+    <div class="edit-field">
+      <label>Connections <span style="font-weight:normal;color:var(--muted);font-size:10px">slug | note, one per line — links this ref to projects and writing pieces</span></label>
+      <div style="position:relative">
+        <textarea id="edit-connections" rows="3" oninput="connAutocomplete(this)" autocomplete="off"></textarea>
+        <div id="conn-suggestions" style="display:none;position:absolute;top:100%;left:0;right:0;background:var(--surface);border:1px solid var(--border);border-radius:4px;z-index:100;max-height:160px;overflow-y:auto"></div>
+      </div>
+    </div>
+    <div class="edit-field">
+      <label>Your Notes <span style="font-weight:normal;color:var(--muted);font-size:10px">researcher voice only — thinking in progress, your words not the model's</span>
+        <button type="button" class="btn-secondary" style="font-size:10px;padding:0 6px;margin-left:6px" onclick="notesInsertKey('edit-user-notes')" title="Find a reference and put its @key here. An @key in your notes links the two sources (shown under Connections on both cards).">&#xFF20; cite key</button></label>
+      <textarea id="edit-user-notes" rows="3" placeholder="Your own critical reading, questions, and connections — this is the layer that matters most"></textarea>
+      <div id="edit-user-notes-keypick" style="display:none;margin-top:4px"></div>
+      <div style="font-size:10px;color:var(--muted);margin-top:3px">An @key you type here links this source to that one (Connections, on both cards). Delete the key and the link goes. Lines starting Claude:, Gemini, 'net or web are pasted text and never count as yours.</div>
+    </div>
+    <!-- v1.8.38: the source's own words, with a page -->
+    <div class="edit-field" id="edit-passages-field">
+      <label>Copied from source <span style="font-weight:normal;color:var(--muted);font-size:10px">the source's own words, not yours and not a model's</span>
+        <button type="button" class="btn-secondary" style="font-size:10px;padding:0 6px;margin-left:6px" onclick="addPassage()">+ passage</button></label>
+      <div id="edit-passages"></div>
+      <div style="font-size:10px;color:var(--muted);margin-top:3px">Up to about two pages each, with the page number. When you tick this source under a prompt, its passages go to the council, which is told to trust them over memory. With a PDF attached, the text just before and after is read too and shown to you first. Passages stay in your library: never in an export.</div>
+    </div>
+    <!-- v1.8.36: note text that came in with an import (BibTeX note, RIS notes, CSV notes) -->
+    <div class="edit-field" id="edit-imported-field" style="display:none">
+      <label>Imported notes <span style="font-weight:normal;color:var(--muted);font-size:10px">came in with an import file; not your words. Copy any line that is yours into Your Notes.</span></label>
+      <textarea id="edit-imported-notes" rows="3"></textarea>
+    </div>
+
+    <div class="edit-field">
+      <label>Abstract <span style="font-weight:normal;color:var(--muted);font-size:10px">(machine-fetched, source-stamped -- the most trustworthy machine content)</span></label>
+      <textarea id="edit-abstract" rows="4"></textarea>
+      <div id="edit-abstract-meta" style="font-size:10px;color:var(--muted);margin-top:4px;display:none;white-space:pre-line"></div>
+      <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
+        <input id="edit-enrich-query" type="text" placeholder="Search query (defaults to title + author)" style="flex:1;min-width:160px;padding:5px 8px;background:var(--surface);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:10px">
+        <button class="btn-secondary" id="edit-enrich-btn" style="font-size:10px" onclick="searchEnrichCandidates(editingFilename)" data-tooltip="Search Semantic Scholar / OpenAlex for this reference's abstract">&#x1F50D; Search Index</button>
+      </div>
+      <div id="edit-enrich-candidates" style="display:none;margin-top:8px;border:1px solid var(--border);border-radius:4px;padding:8px;background:var(--bg);max-height:280px;overflow-y:auto"></div>
+    </div>
+
+    <div class="edit-field">
+      <label>AI Annotation <span style="font-weight:normal;color:var(--muted);font-size:10px">(model interpretation -- least trusted layer, verify before relying on it)</span></label>
+      <textarea id="edit-annotation" rows="4"></textarea>
+      <button class="btn-secondary" id="edit-annotate-btn" style="margin-top:6px;font-size:10px" onclick="annotateInModal(editingFilename)">&#9670; Generate</button>
+    </div>
+    <div class="edit-field" id="edit-argument-field" style="display:none">
+      <label>Argument Connection <span style="font-weight:normal;color:var(--muted);font-size:10px">older field, retired in v1.8.36: 🔧 Fix moves this text to Your Notes or Imported notes (your pick). Projects go in Connections.</span></label>
+      <div style="position:relative">
+        <textarea id="edit-argument" rows="3" placeholder="How does this source connect to your argument? Use // to add project-specific framings: core argument // project-slug: framing for this project" oninput="argConnectionAutocomplete(this)"></textarea>
+        <div id="arg-suggestions" style="display:none;position:absolute;top:100%;left:0;right:0;background:var(--surface);border:1px solid var(--border);border-radius:4px;z-index:100;max-height:160px;overflow-y:auto"></div>
+      </div>
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);margin-top:3px">Use <code>//</code> to add project-specific framings: <em>core argument // project-slug: how it serves that project</em></div>
+    </div>
+    <div class="edit-modal-actions">
+      <button class="btn-secondary" onclick="closeEditModal()">Cancel</button>
+      <button class="btn-primary" id="edit-save-btn" onclick="saveEdit()">Save</button>
+    </div>
+  </div>
+</div>
+
+
+<!-- Project Edit Modal -->
+<div class="edit-modal-overlay" id="proj-edit-modal" onclick="if(event.target===this)closeProjectEdit()">
+  <div class="edit-modal" onclick="event.stopPropagation()">
+    <h3>Edit Project</h3>
+    <div class="edit-field"><label>Label</label><input id="proj-edit-label" type="text"></div>
+    <div class="edit-field"><label>Slug</label><input id="proj-edit-slug" type="text"></div>
+    <div class="edit-field"><label>Framing <span style="font-family:monospace;font-size:10px;color:var(--muted);font-weight:normal">research question or lens</span></label><textarea id="proj-edit-framing" rows="3"></textarea></div>
+    <div class="edit-field">
+      <label>Researcher context <span style="font-family:monospace;font-size:10px;color:var(--muted);font-weight:normal">who you are in this project; sent with every prompt under it. Empty: your general one is used</span></label>
+      <textarea id="proj-edit-context" rows="3" maxlength="4000"></textarea>
+    </div>
+    <div class="edit-field">
+      <label>Abstract <span style="font-family:monospace;font-size:10px;color:var(--muted);font-weight:normal">2–4 sentences — argument, scope, intended venue</span></label>
+      <textarea id="proj-edit-abstract" rows="4" placeholder="What this project argues, its scope, and where it's headed..."></textarea>
+    </div>
+    <div style="border-top:1px solid var(--border);margin-top:12px;padding-top:12px">
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:10px;cursor:pointer" onclick="document.getElementById('onion-edit-body').style.display=document.getElementById('onion-edit-body').style.display==='none'?'block':'none'">
+        &#9656; Research Onion <span style="font-weight:normal;text-transform:none">(Saunders et al.)</span>
+      </div>
+      <div id="onion-edit-body" style="display:none;font-size:12px">
+        <div class="onion-layer-edit" data-layer="philosophy">
+          <label style="font-weight:600;font-size:11px;display:block;margin-bottom:3px">Philosophy</label>
+          <select id="onion-sel-philosophy" multiple style="width:100%;height:56px;font-size:11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 4px">
+            <option value="positivism">Positivism</option><option value="critical_realism">Critical Realism</option>
+            <option value="interpretivism">Interpretivism</option><option value="postmodernism">Postmodernism</option>
+            <option value="pragmatism">Pragmatism</option><option value="critical_inquiry">Critical Inquiry</option>
+          </select>
+          <input id="onion-custom-philosophy" class="search-input" placeholder="Custom position..." style="margin-top:3px;font-size:11px;padding:4px 6px">
+          <input id="onion-rat-philosophy" class="search-input" placeholder="Rationale..." style="margin-top:3px;font-size:11px;padding:4px 6px">
+        </div>
+        <div class="onion-layer-edit" data-layer="approach" style="margin-top:8px">
+          <label style="font-weight:600;font-size:11px;display:block;margin-bottom:3px">Approach</label>
+          <select id="onion-sel-approach" multiple style="width:100%;height:44px;font-size:11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 4px">
+            <option value="deduction">Deduction</option><option value="induction">Induction</option><option value="abduction">Abduction</option>
+          </select>
+          <input id="onion-custom-approach" class="search-input" placeholder="Custom position..." style="margin-top:3px;font-size:11px;padding:4px 6px">
+          <input id="onion-rat-approach" class="search-input" placeholder="Rationale..." style="margin-top:3px;font-size:11px;padding:4px 6px">
+        </div>
+        <div class="onion-layer-edit" data-layer="methodological_choice" style="margin-top:8px">
+          <label style="font-weight:600;font-size:11px;display:block;margin-bottom:3px">Methodological Choice</label>
+          <select id="onion-sel-methodological_choice" multiple style="width:100%;height:56px;font-size:11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 4px">
+            <option value="mono_method_quantitative">Mono method quantitative</option><option value="mono_method_qualitative">Mono method qualitative</option>
+            <option value="multi_method_quantitative">Multi-method quantitative</option><option value="multi_method_qualitative">Multi-method qualitative</option>
+            <option value="mixed_methods_simple">Mixed methods simple</option><option value="mixed_methods_complex">Mixed methods complex</option>
+          </select>
+          <input id="onion-custom-methodological_choice" class="search-input" placeholder="Custom position..." style="margin-top:3px;font-size:11px;padding:4px 6px">
+          <input id="onion-rat-methodological_choice" class="search-input" placeholder="Rationale..." style="margin-top:3px;font-size:11px;padding:4px 6px">
+        </div>
+        <div class="onion-layer-edit" data-layer="strategy" style="margin-top:8px">
+          <label style="font-weight:600;font-size:11px;display:block;margin-bottom:3px">Strategy</label>
+          <select id="onion-sel-strategy" multiple style="width:100%;height:68px;font-size:11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 4px">
+            <option value="experiment">Experiment</option><option value="survey">Survey</option>
+            <option value="archival_documentary">Archival / Documentary</option><option value="case_study">Case Study</option>
+            <option value="ethnography">Ethnography</option><option value="action_research">Action Research</option>
+            <option value="grounded_theory">Grounded Theory</option><option value="narrative_inquiry">Narrative Inquiry</option>
+          </select>
+          <input id="onion-custom-strategy" class="search-input" placeholder="Custom position..." style="margin-top:3px;font-size:11px;padding:4px 6px">
+          <input id="onion-rat-strategy" class="search-input" placeholder="Rationale..." style="margin-top:3px;font-size:11px;padding:4px 6px">
+        </div>
+        <div class="onion-layer-edit" data-layer="time_horizon" style="margin-top:8px">
+          <label style="font-weight:600;font-size:11px;display:block;margin-bottom:3px">Time Horizon</label>
+          <select id="onion-sel-time_horizon" multiple style="width:100%;height:32px;font-size:11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 4px">
+            <option value="cross_sectional">Cross-sectional</option><option value="longitudinal">Longitudinal</option>
+          </select>
+          <input id="onion-custom-time_horizon" class="search-input" placeholder="Custom position..." style="margin-top:3px;font-size:11px;padding:4px 6px">
+          <input id="onion-rat-time_horizon" class="search-input" placeholder="Rationale..." style="margin-top:3px;font-size:11px;padding:4px 6px">
+        </div>
+        <div class="onion-layer-edit" data-layer="techniques" style="margin-top:8px">
+          <label style="font-weight:600;font-size:11px;display:block;margin-bottom:3px">Techniques &amp; Procedures</label>
+          <select id="onion-sel-techniques" multiple style="width:100%;height:68px;font-size:11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 4px">
+            <option value="questionnaire">Questionnaire</option><option value="interview">Interview</option>
+            <option value="focus_group">Focus Group</option><option value="observation">Observation</option>
+            <option value="document_analysis">Document Analysis</option><option value="statistical_analysis">Statistical Analysis</option>
+            <option value="thematic_analysis">Thematic Analysis</option><option value="content_analysis">Content Analysis</option>
+          </select>
+          <input id="onion-custom-techniques" class="search-input" placeholder="Custom position..." style="margin-top:3px;font-size:11px;padding:4px 6px">
+          <input id="onion-rat-techniques" class="search-input" placeholder="Rationale..." style="margin-top:3px;font-size:11px;padding:4px 6px">
+        </div>
+      </div>
+    </div>
+    <div class="edit-modal-actions">
+      <button class="btn-secondary" onclick="closeProjectEdit()">Cancel</button>
+      <button class="btn-primary" id="proj-edit-save-btn" onclick="saveProjectEdit()">Save</button>
+    </div>
+  </div>
+</div>
+
+
+<!-- Writing Edit Modal -->
+<div class="edit-modal-overlay" id="writing-edit-modal" onclick="if(event.target===this)closeWritingEdit()">
+  <div class="edit-modal" onclick="event.stopPropagation()">
+    <h3>Edit Writing Element</h3>
+    <div class="edit-field"><label>Title</label><input id="writing-edit-title" type="text"></div>
+    <div class="edit-field"><label>Slug</label><input id="writing-edit-slug" type="text"></div>
+    <div class="edit-field" style="display:flex;gap:12px">
+      <div style="flex:1"><label>Type</label>
+        <select id="writing-edit-type">
+          <option value="blog">Blog post</option><option value="conference">Conference paper</option>
+          <option value="chapter">Dissertation chapter</option><option value="grant">Grant</option>
+          <option value="journal">Journal article</option><option value="other">Other</option>
+        </select>
+      </div>
+      <div style="flex:1"><label>Status</label>
+        <select id="writing-edit-status" style="width:100%;padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px">
+          <option value="drafting">Drafting</option><option value="in-progress">In progress</option>
+          <option value="submitted">Submitted</option><option value="published">Published</option>
+          <option value="archived">Archived</option>
+        </select>
+      </div>
+    </div>
+    <div class="edit-field"><label>Project Connection</label><input id="writing-edit-project" type="text" placeholder="project-slug (optional)"></div>
+    <div class="edit-field">
+      <label>Abstract <span style="font-family:monospace;font-size:10px;color:var(--muted);font-weight:normal">2–4 sentences — argument, scope, intended venue</span></label>
+      <textarea id="writing-edit-abstract" rows="4" placeholder="What this piece argues, its scope, and where it's headed..."></textarea>
+    </div>
+    <div class="edit-modal-actions">
+      <button class="btn-secondary" onclick="closeWritingEdit()">Cancel</button>
+      <button class="btn-primary" id="writing-edit-save-btn" onclick="saveWritingEdit()">Save</button>
+    </div>
+  </div>
+</div>
+
+
+<!-- Note Edit Modal -->
+<div class="edit-modal-overlay" id="note-edit-modal" onclick="if(event.target===this)closeNoteEdit()">
+  <div class="edit-modal" onclick="event.stopPropagation()">
+    <h3>Edit Note</h3>
+    <div class="edit-field"><label>Title</label><input id="note-edit-title" type="text"></div>
+    <div class="edit-field" style="display:flex;gap:12px">
+      <div style="flex:1"><label>Source reference</label><input id="note-edit-source" type="text" placeholder="reference slug or filename"></div>
+      <div style="flex:1"><label>Project</label><input id="note-edit-project" type="text"></div>
+    </div>
+    <div class="edit-field"><label>Writing connection</label><input id="note-edit-writing" type="text"></div>
+    <div class="edit-field"><label>What I'm sitting with</label><textarea id="note-edit-body" rows="6"></textarea></div>
+    <div class="edit-field"><label>Questions it raised</label><textarea id="note-edit-questions" rows="3"></textarea></div>
+    <div class="edit-field"><label>Connections I'm noticing</label><textarea id="note-edit-connections" rows="3"></textarea></div>
+    <div class="edit-modal-actions">
+      <button class="btn-secondary" onclick="closeNoteEdit()">Cancel</button>
+      <button class="btn-primary" id="note-edit-save-btn" onclick="saveNoteEdit()">Save</button>
+    </div>
+  </div>
+</div>
+
+
+<!-- Session Note Modal (2-hour prompt) -->
+<div class="edit-modal-overlay session-note-overlay" id="session-note-overlay" onclick="if(event.target===this)dismissSessionNote()">
+  <div class="edit-modal" style="max-width:480px" onclick="event.stopPropagation()">
+    <h3>Two hours in</h3>
+    <p style="color:var(--muted);font-size:13px;font-family:Georgia,serif;line-height:1.7;margin:0 0 16px">
+      Add a session note before continuing?<br>
+      <span style="font-size:11px;font-family:monospace">Where are you? What's shifting? Saves with your session log.</span>
+    </p>
+    <textarea id="session-note-input" rows="4"
+      style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:10px;color:var(--text);font-family:Georgia,serif;font-size:13px;resize:vertical;line-height:1.6"
+      placeholder="Optional — leave blank to save silently and continue"></textarea>
+    <div class="edit-modal-actions">
+      <button class="btn-secondary" onclick="dismissSessionNote()">Skip</button>
+      <button class="btn-primary" id="session-note-submit" onclick="submitSessionNote()">Save &amp; Continue</button>
+    </div>
+  </div>
+</div>
+
+
+<div id="status-bar">
+  <span class="status-online">&#9679; Marginalia running</span>
+  <span id="session-time">Session: 0m</span>
+  <span id="backup-status" title="Server-side backups: live mirror every 10 min, delta zip every 30 min"></span>
+  <span id="utc-clock" style="font-family:monospace;font-size:9px;color:var(--muted)" title="Current UTC time">UTC --:--</span>
+  <span class="status-cost" id="cost-display">Claude: $0.0000</span>
+  <span class="status-project">v{{ app_version }} &middot; LLM</span>
+  <span id="settings-cog" onclick="openSettingsModal()" title="Settings" style="margin-left:12px;cursor:pointer;font-size:14px;color:var(--muted);line-height:1;padding:0 4px;transition:color .2s" onmouseenter="this.style.color='var(--text)'" onmouseleave="this.style.color='var(--muted)'">&#9881;</span>
+</div>
+
+<!-- Settings Modal -->
+<div id="settings-modal-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:2000;align-items:center;justify-content:center" onclick="if(event.target===this)closeSettingsModal()">
+  <div style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:24px 28px;width:420px;max-width:94vw;box-shadow:0 8px 32px rgba(0,0,0,.3);position:relative">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px">
+      <span style="font-family:Georgia,serif;font-size:16px;font-weight:bold;color:var(--text)">&#9881; Settings</span>
+      <span onclick="closeSettingsModal()" style="cursor:pointer;font-size:18px;color:var(--muted);line-height:1;padding:0 4px" title="Close">&times;</span>
+    </div>
+
+    <!-- Font size -->
+    <div style="margin-bottom:18px">
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px">Text size</div>
+      <div style="display:flex;align-items:center;gap:10px">
+        <button class="btn-secondary" style="font-size:12px;padding:3px 12px;min-width:36px" onclick="adjustFontSize(-1)">−</button>
+        <span id="settings-font-size-label" style="font-family:monospace;font-size:11px;color:var(--text);min-width:40px;text-align:center">16px</span>
+        <button class="btn-secondary" style="font-size:12px;padding:3px 12px;min-width:36px" onclick="adjustFontSize(1)">+</button>
+        <button class="btn-secondary" style="font-size:10px;padding:3px 8px;margin-left:6px" onclick="resetFontSize()">Reset</button>
+      </div>
+    </div>
+
+    <!-- Default project -->
+    <div style="margin-bottom:18px">
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px">Default project</div>
+      <select id="settings-default-project" style="width:100%;padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px">
+        <option value="">No default</option>
+      </select>
+      <div style="font-family:monospace;font-size:9px;color:var(--muted);margin-top:4px">Applied automatically to new sessions on load</div>
+    </div>
+
+    <!-- RAG defaults -->
+    <div style="margin-bottom:18px">
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px">RAG defaults</div>
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-family:monospace;font-size:11px;color:var(--text);margin-bottom:8px">
+        <input type="checkbox" id="settings-rag-default" style="accent-color:var(--accent)">
+        RAG on by default
+      </label>
+      <div style="display:flex;align-items:center;gap:8px">
+        <span style="font-family:monospace;font-size:11px;color:var(--text)">Default SLM model</span>
+        <select id="settings-slm-default" style="padding:4px 8px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--text);font-family:monospace;font-size:10px">
+          <option value="qwen2.5:0.5b">qwen2.5:0.5b</option>
+          <option value="llama3.2:1b">llama3.2:1b</option>
+        </select>
+      </div>
+    </div>
+
+    <!-- Zettlr / CSL JSON sync path -->
+    <div style="margin-bottom:18px">
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px">Zettlr / CSL JSON file</div>
+      <input type="text" id="settings-csl-sync-path" placeholder="/path/to/folder/marginalia.json" style="width:100%;padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:10px;box-sizing:border-box">
+      <div id="settings-csl-error" style="display:none;font-family:monospace;font-size:9px;color:#c94242;margin-top:4px"></div>
+      <div style="font-family:monospace;font-size:9px;color:var(--muted);margin-top:4px;line-height:1.5">Marginalia rewrites this file within a minute of any change to your references.<br>
+        1. Make the folder for your apa.csl and this .json, in iCloud Drive.<br>
+        2. Copy its path: in Terminal, <code>cd</code> into the folder, then <code>pwd | pbcopy</code>.<br>
+        3. Paste it here and add <code>/marginalia.json</code> at the end. Save.<br>
+        4. Move apa.csl into the folder if it isn't there.<br>
+        5. In Zettlr (Settings &#8594; Citations), point the library and the CSL style at the two files.</div>
+    </div>
+
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
+      <button class="btn-secondary" style="font-size:11px;padding:5px 14px" onclick="closeSettingsModal()">Cancel</button>
+      <button class="btn-primary" style="font-size:11px;padding:5px 14px" onclick="saveSettings()">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Boulder/hill footer animation -->
+<div id="boulder-footer" style="position:fixed;bottom:28px;left:0;right:0;height:36px;pointer-events:none;overflow:hidden;z-index:5">
+  <svg id="boulder-svg" viewBox="0 0 1200 36" preserveAspectRatio="xMidYMid meet" style="width:100%;height:36px">
+    <!-- Hill: angular, rough, asymmetric — rises from right, crest near right edge -->
+    <polygon id="hill-line" points="0,36 600,36 780,28 850,18 900,10 940,6 980,8 1010,14 1050,24 1100,32 1200,36 1200,40 0,40" fill="var(--muted)" stroke="none" opacity="0.18"/>
+    <!-- Decorative flag at crest -->
+    <line x1="940" y1="6" x2="940" y2="18" stroke="var(--muted)" stroke-width="1" opacity="0.45"/>
+    <polygon points="940,6 951,9 940,12" fill="var(--muted)" opacity="0.4"/>
+    <!-- Boulder: filled circle, climbs toward crest on 2h cycle, rolls back -->
+    <circle id="boulder-circle" cx="0" cy="36" r="5" fill="var(--muted)" stroke="none" opacity="0.4"/>
+    <line id="boulder-crack" x1="0" y1="36" x2="0" y2="36" stroke="var(--muted)" stroke-width="0.8" opacity="0.4"/>
+  </svg>
+</div>
+
+<datalist id="project-slugs-list"></datalist>
+
+<!-- ── Ingest Confirmation Modal ──────────────────────────────────────── -->
+<div id="ingest-confirm-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.55);z-index:900;align-items:center;justify-content:center">
+  <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:24px 28px;max-width:420px;width:90%;box-shadow:0 8px 32px rgba(0,0,0,0.35)">
+    <div style="font-size:13px;font-family:monospace;font-weight:600;color:var(--text);margin-bottom:10px">Confirm Import</div>
+    <div id="ingest-confirm-body" style="font-size:12px;color:var(--muted);margin-bottom:18px;line-height:1.7"></div>
+    <div style="display:flex;justify-content:flex-end;gap:10px">
+      <button class="btn-secondary" onclick="cancelIngestConfirm()" style="font-size:11px;padding:6px 14px">Cancel</button>
+      <button class="btn-primary" id="ingest-confirm-ok" onclick="confirmAndImport()" style="font-size:11px;padding:6px 14px">Add to Library &#8594;</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── Ref View Panel ──────────────────────────────────────────────────── -->
+<div id="ref-view-panel" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.55);z-index:800;align-items:flex-start;justify-content:flex-end;overflow-y:auto">
+  <div style="background:var(--surface);border-left:1px solid var(--border);width:min(560px,100vw);min-height:100vh;padding:24px 24px 40px;box-shadow:-6px 0 32px rgba(0,0,0,0.25);overflow-y:auto">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">
+      <div>
+        <div id="rvp-authors" style="font-family:monospace;font-size:12px;color:var(--muted)"></div>
+        <div id="rvp-title" style="font-size:15px;font-weight:600;color:var(--text);margin-top:4px;line-height:1.4"></div>
+      </div>
+      <div style="display:flex;gap:8px;flex-shrink:0;margin-left:16px">
+        <button class="btn-secondary" onclick="openEditFromView()" style="font-size:11px;padding:5px 12px">Edit</button>
+        <button class="btn-secondary" onclick="closeRefView()" style="font-size:11px;padding:5px 12px">&times;</button>
+      </div>
+    </div>
+
+    <!-- Cite key + enriched fields -->
+    <div id="rvp-meta" style="background:var(--bg);border:1px solid var(--border);border-radius:5px;padding:10px 14px;margin-bottom:16px;font-family:monospace;font-size:11px;line-height:2;color:var(--muted)"></div>
+
+    <!-- Rendered citation block -->
+    <div style="font-size:10px;font-family:monospace;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-bottom:6px">Citation</div>
+    <div id="rvp-citation-tabs" style="display:flex;gap:6px;margin-bottom:8px">
+      <button onclick="setCitationStyle('apa')" id="cite-tab-apa" class="cite-tab cite-tab-active" style="font-size:10px;font-family:monospace;padding:3px 10px;border-radius:3px;border:1px solid var(--border);background:var(--accent);color:#fff;cursor:pointer">APA</button>
+      <button onclick="setCitationStyle('mla')" id="cite-tab-mla" class="cite-tab" style="font-size:10px;font-family:monospace;padding:3px 10px;border-radius:3px;border:1px solid var(--border);background:var(--bg);color:var(--text);cursor:pointer">MLA</button>
+      <button onclick="setCitationStyle('chicago')" id="cite-tab-chicago" class="cite-tab" style="font-size:10px;font-family:monospace;padding:3px 10px;border-radius:3px;border:1px solid var(--border);background:var(--bg);color:var(--text);cursor:pointer">Chicago</button>
+    </div>
+    <div id="rvp-citation" style="font-size:12px;color:var(--text);line-height:1.6;padding:10px 14px;border:1px solid var(--border);border-radius:5px;background:var(--bg);margin-bottom:16px;position:relative">
+      <span id="rvp-citation-text"></span>
+      <button onclick="copyRefCitation()" style="position:absolute;right:8px;top:8px;font-size:10px;font-family:monospace;background:var(--surface);border:1px solid var(--border);border-radius:3px;padding:2px 7px;cursor:pointer;color:var(--muted)">copy</button>
+    </div>
+
+    <!-- Abstract -->
+    <div id="rvp-abstract-block" style="display:none">
+      <div style="font-size:10px;font-family:monospace;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-bottom:4px">Abstract</div>
+      <div id="rvp-abstract" style="font-size:12px;color:var(--muted);line-height:1.6;margin-bottom:14px"></div>
+    </div>
+
+    <!-- Annotation -->
+    <div id="rvp-annotation-block" style="display:none">
+      <div style="font-size:10px;font-family:monospace;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-bottom:4px">AI Annotation</div>
+      <div id="rvp-annotation" style="font-size:12px;color:var(--text);line-height:1.6;margin-bottom:14px"></div>
+    </div>
+
+    <!-- User notes -->
+    <div id="rvp-notes-block" style="display:none">
+      <div style="font-size:10px;font-family:monospace;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-bottom:4px">Your Notes</div>
+      <div id="rvp-notes" style="font-size:12px;color:var(--text);line-height:1.6;margin-bottom:14px"></div>
+    </div>
+
+    <!-- v1.8.36: imported notes and connections -->
+    <div id="rvp-imported-block" style="display:none">
+      <div style="font-size:10px;font-family:monospace;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-bottom:4px">Imported notes (not your words)</div>
+      <div id="rvp-imported" style="font-size:12px;color:var(--muted);line-height:1.6;margin-bottom:14px;white-space:pre-wrap"></div>
+    </div>
+    <div id="rvp-connections" style="margin-bottom:10px"></div>
+
+    <!-- Argument connection -->
+    <div id="rvp-argument-block" style="display:none">
+      <div style="font-size:10px;font-family:monospace;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-bottom:4px">Argument Connection (older field)</div>
+      <div id="rvp-argument" style="font-size:12px;color:var(--text);line-height:1.6;margin-bottom:14px"></div>
+    </div>
+
+    <!-- Incomplete ref warning -->
+    <div id="rvp-incomplete-warning" style="display:none;font-size:11px;font-family:monospace;color:#c9a832;border:1px solid #c9a83244;background:#c9a83211;border-radius:5px;padding:8px 12px;margin-top:8px">
+      &#9888; This ref is missing enrichment data (DOI or journal fields). Check before citing.
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js?v={{ app_version }}"></script>
+</body>
+</html>
