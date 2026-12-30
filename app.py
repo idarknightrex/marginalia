@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.42.1229-2344
+Marginalia — app.py  v1.8.43.1230-0350
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -118,7 +118,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.42.1229-2344"
+APP_VERSION = "1.8.43.1230-0350"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -1229,6 +1229,9 @@ def strip_jats(text: str) -> str:
     return text
 
 
+_LENGTHS = (-1, 75, 300, 750)
+
+
 def write_canonical_session(prompt: str, responses: dict, synthesis: str = "", project: str = "", notes: str = "", writing: str = "", parent_session: str = "", why: str = "", library_keys: list = None, library_ran: bool = False, synth_flags: list = None, attr_flags: list = None, disposition: str = "", library_who: dict = None, library_declined: list = None, library_pages: dict = None, link_flags: list = None, outside: list = None, extra: dict = None) -> Path:
     """
     Write a session as a plain markdown file.
@@ -1339,6 +1342,8 @@ def write_canonical_session(prompt: str, responses: dict, synthesis: str = "", p
         disp_line += "phduffins: " + "; ".join(_pv(d) for d in x["phduffins"]) + "\n"
     if x.get("phduffins_declined"):
         disp_line += "phduffins_declined: " + "; ".join(d["id"] for d in x["phduffins_declined"]) + "\n"
+    if x.get("length") in _LENGTHS:   # v1.8.43
+        disp_line += f"length: {x['length']}\n"
     if x.get("horse"):
         disp_line += f"horse_check: {_fm(x['horse'])}\n"
     if x.get("context_from"):
@@ -4266,7 +4271,7 @@ def handle_prompt():
     if line:
         why = _line_text(line, {_export_cite_key(r)[0] for r in read_all_references()})
     ctx_text, ctx_from = _researcher_context(project_tag, writing_tag)
-    extra = {"sounding": sounding, "line": line, "context": ctx_text, "context_from": ctx_from}
+    extra = {"sounding": sounding, "line": line, "context": ctx_text, "context_from": ctx_from, "length": num_predict}
     # v1.8.40: the researcher's own terms that are ticked. seeds: phduffins
     ph_items = _ph_pick(data.get("phduffins"))
     extra["phduffins"] = ph_items
@@ -4460,7 +4465,7 @@ def handle_prompt():
         # v1.8.30: citations in the responses that the library cannot back
         attr_flags = _attribution_check(results, lib_meta)
         _said = dict(results, synthesis=synthesis) if synthesis else dict(results)
-        attr_flags += _quote_check(_said, lib_meta, full_prompt, " ".join(d[k] for d in ph_items for k in ("definition", "know", "escape")))   # v1.8.38
+        attr_flags += _quote_check(_said, lib_meta, full_prompt, " ".join(d[k] for d in ph_items for k in _PH_ANSWERS))   # v1.8.38
         if attr_flags:
             yield json.dumps({"event": "attribution_check", "flags": attr_flags}) + "\n"
         # v1.8.38: whose link is it, and what the passages lean on
@@ -6558,6 +6563,120 @@ def get_session_raw(session_filename):
         return jsonify({"error": "Session not found"}), 404
     return jsonify({"content": filepath.read_text(encoding="utf-8"), "filename": session_filename})
 
+
+
+# ─── Coming back to the prompt (v1.8.43) ──────────────────────────────────────
+# The unsent prompt with everything ticked and set around it, so a reload or
+# another machine picks it up; and past sessions reopened with the same parts.
+# Private: canonical/profile. seeds: coming-back
+_DRAFT_KEYS = {"prompt", "project", "writing", "models", "length", "disposition", "rag", "parent", "line", "lib"}
+_DRAFT_LOCK = threading.Lock()
+
+
+def _draft_clean(d) -> dict:
+    d = {k: v for k, v in d.items() if k in _DRAFT_KEYS} if isinstance(d, dict) else {}
+    return d if isinstance(d.get("prompt"), str) else {}
+
+
+@app.route("/api/prompt-draft", methods=["GET", "POST"])
+def prompt_draft():
+    """GET: the unsent prompt, or null. POST: keep this one; an empty one with
+    nothing set aside removes the file."""
+    fp = PROFILE_DIR / "prompt_draft.json"
+    if request.method == "GET":
+        try:
+            return jsonify({"draft": json.loads(fp.read_text(encoding="utf-8")) if fp.is_file() else None})
+        except ValueError:
+            return jsonify({"draft": None})
+    if (request.content_length or 0) > 1_000_000:
+        return jsonify({"error": "The prompt is too long to keep"}), 413
+    data = request.get_json(silent=True)
+    d = _draft_clean(data)
+    if not d:
+        return jsonify({"error": "Nothing to keep"}), 400
+    aside = []
+    for a in (data.get("aside") if isinstance(data.get("aside"), list) else [])[:5]:
+        c = _draft_clean(a)
+        if c and c["prompt"].strip():
+            aside.append({**c, "at": str(a.get("at") or "")[:40]})
+    with _DRAFT_LOCK:
+        if not d["prompt"].strip() and not aside:
+            fp.unlink(missing_ok=True)
+            return jsonify({"status": "empty"})
+        d.update(aside=aside, at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        _write_whole(fp, json.dumps(d, ensure_ascii=False).encode("utf-8"))
+    return jsonify({"status": "kept", "at": d["at"]})
+
+
+_SESSION_HEADS = ("Why I ran this", "Researcher context sent", "PhDuffins", "Library context supplied",
+                  "Library context declined", "Responses")
+
+
+def _session_part(body: str, head: str) -> str:
+    """A section of a session, up to the next heading Marginalia writes: a
+    prompt can have headings of its own."""
+    m = re.search(r"(?m)^## " + re.escape(head) + r"[ \t]*\n", body)
+    if not m:
+        return ""
+    end = re.search(r"(?m)^## (?:" + "|".join(map(re.escape, _SESSION_HEADS)) + r")[ \t]*$", body[m.end():])
+    return body[m.end():m.end() + end.start()].strip() if end else body[m.end():].strip()
+
+
+@app.route("/api/sessions/<session_filename>/reopen", methods=["GET"])
+def reopen_session(session_filename):
+    """What a past session was fired with, and what has changed since. Reads
+    only; the page fills the prompt with it."""
+    if "/" in session_filename or "\\" in session_filename or ".." in session_filename or not session_filename.endswith(".md"):
+        return jsonify({"error": "Invalid filename"}), 400
+    fp = SESSIONS_DIR / session_filename
+    if not fp.is_file():
+        return jsonify({"error": "Session not found"}), 404
+    parts = fp.read_text(encoding="utf-8").split("---", 2)
+    if len(parts) < 3:
+        return jsonify({"error": "This session file could not be read"}), 400
+    fm = {}
+    for ln in parts[1].strip().splitlines():
+        k, c, v = ln.partition(":")
+        if c:
+            fm[k.strip()] = v.strip()
+    if fm.get("horse_check"):
+        return jsonify({"error": "This was a horse check. Open the PhDuffin to run it again."}), 400
+    body = parts[2]
+    prompt = _session_part(body, "Prompt")
+    if not prompt:
+        return jsonify({"error": "This session has no prompt in it"}), 400
+    models = re.findall(r"['\"]([^'\"]{1,80})['\"]", fm.get("models", ""))
+    when = fm.get("created_at", "")
+    refs = {r["_filename"]: r for r in read_all_references()}
+    by_key = _key_files(list(refs.values()))
+    def rows(head):
+        out = []
+        for ln in _session_part(body, head).splitlines():
+            m = re.match(r"- @(\S+)(?: \(ticked by (you|the library check)[^)]*\))?", ln.strip())
+            if not m:
+                continue
+            r = refs.get(by_key.get(m.group(1), ""))
+            ed = re.search(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d", (r or {}).get("last_edit") or "")
+            out.append({"key": m.group(1), "by": m.group(2) or "", "file": r["_filename"] if r else "", "label": _ref_label(r) if r else "",
+                        "edited": bool(ed and when and ed.group(0).replace(" ", "T") > when[:16])})
+        return out
+    phs, all_ph = [], {d["id"]: d for d in _ph_all(True)}
+    for x in filter(None, (t.strip() for t in fm.get("phduffins", "").split(";"))):
+        pid, _a, v = x.partition("@")
+        d = all_ph.get(pid)
+        then = _ph_as_of(d, v) if d else None
+        phs.append({"id": pid, "name": d["name"] if d else pid, "gone": not d or d["status"] == "retired", "then": v,
+                    "then_text": then["definition"] if then else "", "found": bool(then),
+                    "now": (f"v{d['version']}" if d["definition"] else "undefined") if d else "",
+                    "since": bool(d and d["updated_at"][:16] > when[:16])})
+    sent, now = _unesc_heads(_session_part(body, "Researcher context sent")), _researcher_context(fm.get("project", ""), fm.get("writing", ""))[0]
+    return jsonify({"file": session_filename, "title": fm.get("title", ""), "at": when, "prompt": prompt, "project": fm.get("project", ""),
+                    "writing": fm.get("writing", ""), "models": models, "disposition": fm.get("disposition", ""),
+                    "length": int(fm["length"]) if re.fullmatch(r"-?\d{1,4}", fm.get("length", "")) else 75 if fm.get("sounding") == "true" else None,
+                    "line": {"form": fm.get("line", ""), "a": fm.get("line_from", ""), "b": fm.get("line_to", ""), "verb": fm.get("line_verb", ""), "sure": fm.get("line_sure", "")},
+                    "why": _session_part(body, "Why I ran this"), "refs": rows("Library context supplied"), "declined": rows("Library context declined"),
+                    "phduffins": phs, "phduffins_declined": [p.strip() for p in fm.get("phduffins_declined", "").split(";") if p.strip()],
+                    "context_changed": bool(sent) and re.sub(r"\s+", " ", sent) != re.sub(r"\s+", " ", now or "").strip()})
 
 
 @app.route("/api/synthesise", methods=["POST"])
@@ -10252,7 +10371,7 @@ def _maybe_names(q: str, families: dict, have_dict: bool) -> list:
     return out[:3]
 
 
-def _library_check(prompt: str, project: str = "", writing: str = "", limit: int = 8) -> dict:
+def _library_check(prompt: str, project: str = "", writing: str = "", limit: int = 8, keep=()) -> dict:
     """v1.8.30 scoring. Per term only the best field counts (broad words no
     longer stack across keywords + title + notes), each term is weighted by
     how rare it is in the library (a word in 40 refs says little, one in two
@@ -10263,7 +10382,7 @@ def _library_check(prompt: str, project: str = "", writing: str = "", limit: int
     _broad = _too_broad_words()   # v1.8.36: the researcher's too-broad list is ignored for matching
     terms = [t for t in terms if t.startswith("§") or normalise_keywords(t).strip() not in _broad]
     named = _named_terms(prompt)
-    if not terms:
+    if not terms and not keep:
         return {"terms": [], "matches": [], "named": []}
     scope = (project or writing or "").strip()
     refs = read_all_references()
@@ -10341,9 +10460,10 @@ def _library_check(prompt: str, project: str = "", writing: str = "", limit: int
             why["abstract or copied text" if tx["source"] else "abstract"] = abs_hits[:5]
         if named_rs and named_rs & _rs_numbers(" ".join(tx[f] for f in ("title", "keywords", "own", "library", "abstract", "source"))):
             score += 4   # names the exact framework asked about
-        if score < 3:
-            continue
         fname = r["_filename"]
+        low = score < 3
+        if low and fname not in keep:
+            continue
         weight = weights.get(fname, "")
         if scope and any(scope == l.split("|")[0].strip() for l in (r.get("conn_list") or [])):
             score += 1
@@ -10384,12 +10504,14 @@ def _library_check(prompt: str, project: str = "", writing: str = "", limit: int
                     "status": r.get("verification_status", ""), "secondary": _is_secondary(r),
                     "score": round(score, 1), "why": why, "thin": thin, "weight": weight,
                     "useful": useful, "abstract_source": r.get("abstract_source", ""),
-                    "anchor": bool(anchor), "new": new, "pdf": bool(r.get("pdf_file")),
+                    "anchor": bool(anchor), "low": low, "new": new, "pdf": bool(r.get("pdf_file")),
                     "passages": [{"id": p["id"], "where": p["where"], "start": p["text"][:90],
                                   "chars": len(p["text"]) + len(p["before"]) + len(p["after"]),
                                   "edges": bool(p["before"] or p["after"])} for p in r.get("source_passages") or []],
                     "specific": any(" " in t or t in named_txt or t == "§rs-framework" for t in hits)})
     out.sort(key=lambda m: -m["score"])
+    held = [m for m in out if m["file"] in keep]   # v1.8.43: ticked by hand, so listed whatever its rank
+    out = [m for m in out if not m.pop("low")]
     _anchors = [m for m in out if m["anchor"]]
     for m in out:
         if m["anchor"]:
@@ -10431,6 +10553,8 @@ def _library_check(prompt: str, project: str = "", writing: str = "", limit: int
                 m["links"] = [{"file": f, "key": _export_cite_key(by_file[f])[0], "label": _ref_label(by_file[f]),
                                "title": _decode_entities(by_file[f].get("title") or "")[:90], "new": _too_new(by_file[f])}
                               for f in dict.fromkeys(fs) if f and f in by_file and f not in have][:6]
+    have = {m["file"] for m in shown} | {l["file"] for m in shown for l in m.get("links") or []}
+    shown = shown + [{**m, "tick": False, "kept": True} for m in held if m["file"] not in have]
     return {"terms": terms, "matches": shown, "named": named_out, "maybe": _maybe_names(q, families, _dict),
             "caps": {"source": _PASSAGE_SRC_CAP, "all": _PASSAGE_ALL_CAP}}
 
@@ -11115,13 +11239,17 @@ def link_rule_test():
 
 
 # ─── PhDuffins (v1.8.40) ─────────────────────────────────────────────────────
-# the researcher's own terms, after
+# the researcher's own terms.
 # They are useful before they are fully understood, so only a name
 # is needed. Defined by the researcher, never by a model. A new definition
 # keeps the old one with its dates. seeds: phduffins
 _PH_LOCK = threading.RLock()
 _PH_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
-_PH_TEXT = (("definition", "Definition", 2000), ("know", "How I would know it", 1000), ("escape", "What would get away", 1000))
+# v1.8.43: "know" is what you would see if it is there; "absent" if it is
+# missing (may stay blank). The headings already in files are kept.
+_PH_TEXT = (("definition", "Definition", 2000), ("know", "How I would know it", 1000),
+            ("absent", "What I would see if it is missing", 1000), ("escape", "What would get away", 1000))
+_PH_ANSWERS = tuple(k for k, _h, _n in _PH_TEXT)
 _PH_MAX_SENT = 6
 
 
@@ -11280,7 +11408,7 @@ def _ph_apply(d: dict, data: dict, now: str) -> str:
 
 def _ph_blank(name: str, now: str) -> dict:
     return {"id": _ph_new_id(name), "name": "", "also": [], "projects": [], "sources": [], "origin": "", "status": "active", "version": 0,
-            "defined_at": "", "created_at": now, "updated_at": now, "history": [], "uses": [], "import_note": "", "definition": "", "know": "", "escape": ""}
+            "defined_at": "", "created_at": now, "updated_at": now, "history": [], "uses": [], "import_note": "", **{k: "" for k in _PH_ANSWERS}}
 
 
 def _ph_match(text: str, project: str = "", pool: list = None) -> list:
@@ -11317,7 +11445,7 @@ def _ph_strip(text: str, items: list) -> str:
 
 
 def _ph_row(d: dict, words: str = "", tick: bool = True) -> dict:
-    return {**{k: d[k] for k in ("id", "name", "also", "definition", "know", "escape", "state", "version", "defined_at", "sources", "projects")},
+    return {**{k: d[k] for k in ("id", "name", "also", *_PH_ANSWERS, "state", "version", "defined_at", "sources", "projects")},
             "words": words, "tick": tick, "earlier": len(d["history"])}
 
 
@@ -11335,9 +11463,11 @@ def _ph_block(items: list) -> str:
         if d["definition"]:
             head += f": <<{flat(d['definition'])}>>"
             if d["know"]:
-                head += f"\n    How the researcher would recognise it: <<{flat(d['know'])}>>"
+                head += f"\n    What the researcher would see if it is there: <<{flat(d['know'])}>>"
+            if d["absent"]:
+                head += f"\n    What the researcher would see if it is missing (signs of its absence, not of it): <<{flat(d['absent'])}>>"
             if d["escape"]:
-                head += f"\n    What the researcher says would not count: <<{flat(d['escape'])}>>"
+                head += f"\n    Looks like it but isn't: <<{flat(d['escape'])}>>"
         else:
             head += (": still being worked out, no definition yet. Take it as it stands in the question. "
                      "Do not define it for the researcher or treat it as an established concept.")
@@ -11345,15 +11475,29 @@ def _ph_block(items: list) -> str:
     return "\n".join(out) + "\n[END OF THE RESEARCHER'S TERMS]"
 
 
+def _ph_as_of(d: dict, v: str):
+    """The PhDuffin in the wording it had ("v2", "undefined"), or None. Only
+    definitions are kept by date, so the other answers are left out."""
+    if d["definition"] and v == f"v{d['version']}" or v == "undefined" and not d["definition"]:
+        return d
+    h = next((h for h in d["history"] if v == f"v{h['version']}"), None)
+    if not h and v != "undefined":
+        return None
+    return {**d, **{k: "" for k in _PH_ANSWERS}, "definition": h["text"] if h else "",
+            "version": h["version"] if h else 0, "defined_at": h["from"] if h else ""}
+
+
 def _ph_pick(ids, project: str = "") -> list:
-    """The PhDuffins for a list of ids from the page."""
+    """The PhDuffins for a list of ids from the page; "id@v2" is the wording
+    it had then."""
     out = []
     for i in (ids if isinstance(ids, list) else [])[:40]:
+        i, _at, v = i.partition("@") if isinstance(i, str) else ("", "", "")
         fp = _ph_path(i)
         if fp and fp.is_file() and i not in [d["id"] for d in out]:
             d = _ph_read(fp)
             if d:
-                out.append(d)
+                out.append((_ph_as_of(d, v) or d) if v else d)
     return out[:_PH_MAX_SENT]
 
 
@@ -11599,7 +11743,7 @@ def _horse_leak(case: str, d: dict) -> str:
             return m.group(0)
     words = lambda t: re.findall(r"[^\W_]+", (t or "").lower())
     cw, grams = words(case), set()
-    for k in ("definition", "know", "escape"):
+    for k in _PH_ANSWERS:
         w = words(d[k])
         grams |= {tuple(w[i:i + 6]) for i in range(len(w) - 5)}
     for i in range(len(cw) - 5):
@@ -11674,7 +11818,8 @@ def library_check_route():
         return jsonify({"terms": [], "matches": [], "phduffins": []})
     project, writing = str(d.get("project") or ""), str(d.get("writing") or "")
     found = _ph_match(prompt, project or _writing_project(writing))   # v1.8.40
-    out = _library_check(_ph_strip(prompt, [f[0] for f in found]), project, writing)
+    keep = {f for f in (d.get("keep") if isinstance(d.get("keep"), list) else [])[:20] if isinstance(f, str)}
+    out = _library_check(_ph_strip(prompt, [f[0] for f in found]), project, writing, keep=keep)
     out["phduffins"] = [_ph_row(*f) for f in found]
     return jsonify(out)
 

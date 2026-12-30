@@ -661,6 +661,7 @@ async function sendPrompt() {
           activeReader = null;
           // Track the saved session filename for retroactive project write-back
           if (evt.session_filename) window._lastSessionFilename = evt.session_filename;
+          if (evt.session_saved) { _draft.sent = prompt; draftNote(); }   // v1.8.43: in a session now, no longer unsent
           if (evt.anthropic_cost_usd !== undefined) {
             const el = document.getElementById('cost-display');
             el.textContent = 'Claude: $' + evt.anthropic_cost_usd.toFixed(4);
@@ -4271,12 +4272,14 @@ async function openSessionModal(filename, title) {
     '<div id="session-modal-body" style="padding:14px 16px;overflow-y:auto;flex:1;font-family:monospace;font-size:11px;color:var(--muted)">Loading\u2026</div>' +
     '<div style="padding:10px 16px;border-top:1px solid var(--border);display:flex;gap:8px">' +
     '<button class="btn-secondary" style="font-size:10px" id="svm-inject">+++ Inject as context</button>' +
+    '<button class="btn-secondary" style="font-size:10px" id="svm-reopen" title="The same prompt, sources and settings, back in the prompt box">&#8635; Reopen</button>' +
     '<button class="btn-secondary" style="font-size:10px" id="svm-follow">&#8618; Launch follow-up</button>' +
     '<button class="btn-secondary" style="font-size:10px;margin-left:auto" onclick="document.getElementById(\'session-view-modal\').remove()">Close</button>' +
     '</div></div>';
   modal.style.display = 'flex';
   // v1.8.27: listeners instead of a file name pasted into onclick="…"
   document.getElementById('svm-inject').onclick = () => injectSessionIntoPrompt(filename);
+  document.getElementById('svm-reopen').onclick = () => reopenSession(filename);
   document.getElementById('svm-follow').onclick = () => launchFollowUpFromSession(filename);
 
   try {
@@ -4334,11 +4337,12 @@ async function launchFollowUpFromSession(filename) {
     const data = await res.json();
     const content = data.content || '';
     const synthMatch = content.match(/## Synthesis\n([\s\S]*?)(?:\n## |$)/);
-    const synthText  = synthMatch ? synthMatch[1].trim() : '';
+    const synthText  = synthMatch ? synthMatch[1].replace(/<!--[\s\S]*?-->/g, '').trim() : '';   // v1.8.43: not the empty-section comment
     const promptMatch = content.match(/## Prompt\n([\s\S]*?)(?:\n## |$)/);
     const promptText  = promptMatch ? promptMatch[1].trim() : '';
     const input = document.getElementById('prompt-input');
     if (input) {
+      _setAside(); draftNote();   // v1.8.43: an unsent prompt isn't written over
       input.value = (promptText ? promptText + '\n\n+++\n\n' : '') +
         (synthText ? synthText + '\n\n+++\n\n' : '') +
         'Following up on this session — ';
@@ -5218,7 +5222,7 @@ async function reSynthesise() {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ prompt, responses, synthesis_model: synthModel, synth_mode: synthMode,
                              library_refs: [..._libState.ticked], library_passages: _passagePayload().library_passages,
-                             phduffins: (_libState.phd || []).filter(p => (_libState.phOn || new Set()).has(p.id)).map(p => p.id) })
+                             phduffins: _phSend() })
     });
     const data = await res.json();
     if (data.link_flags) renderLinkCheck(data.link_flags);   // v1.8.38
@@ -5856,9 +5860,8 @@ setInterval(updateUTCClock, 60000);
 // ── Init ──────────────────────────────────────────────────────────────────
 checkBroadcast();
 updateLocalWarning();
-checkKeyStatus();
+const _chipsReady = Promise.all([checkKeyStatus(), checkLocalModels()]);   // v1.8.43: the kept prompt sets its models after these
 checkSetupStatus();
-checkLocalModels();
 loadResearcherContext();
 // Check for recently saved session — models may still be running if page was refreshed
 (async () => {
@@ -5883,7 +5886,7 @@ loadResearcherContext();
   } catch(e) {}
 })();
 // Pre-populate session scope selectors and synth save dropdown on load
-(async () => {
+const _scopeReady = (async () => {
   try {
     const [projRes, writRes] = await Promise.all([
       fetch('/api/projects'),
@@ -6378,6 +6381,7 @@ async function saveSettings() {
 }
 
 // Apply settings defaults on page load
+let _defaultsDone; const _defaultsReady = new Promise(r => { _defaultsDone = r; });
 async function applySettingsDefaults() {
   try {
     const res  = await fetch('/api/settings');
@@ -6394,7 +6398,7 @@ async function applySettingsDefaults() {
       const slmEl = document.getElementById('slm-model-select');
       if (slmEl) slmEl.value = data.slm_default;
     }
-  } catch(e) {}
+  } catch(e) {} finally { _defaultsDone(); }
 }
 
 // ── RAG status ─────────────────────────────────────────────────────────────
@@ -8049,10 +8053,14 @@ function _lineMissing(need) {
 async function runLibraryCheck(prompt, autotick = true) {
   const panel = document.getElementById('library-panel');
   const key = String(prompt || '').trim();
-  if (_lineSentFor !== null && key !== _lineSentFor) { _clearLine(); _lineSentFor = null; }   // a new question needs its own line
+  const fresh = _lineSentFor !== null && key !== _lineSentFor;
+  if (fresh) { _clearLine(); _lineSentFor = null; }   // a new question needs its own line
+  // v1.8.43: a source you ticked stays listed while you work on the prompt, even
+  // if new words rank it lower. The next question starts without that.
+  const hold = fresh ? new Set() : _held();
   if (!key) { _libState = { prompt: '', matches: [], ticked: new Set(), named: [], unseen: false, auto: new Set(), touched: new Set(), caps: {}, passOff: new Set(), around: {}, aroundOff: new Set() }; renderLibraryPanel(); _fillLineSlots(); return; }
   let d;
-  try { d = await (await fetch('/api/library-check', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ prompt: key, ..._libScope() }) })).json(); }
+  try { d = await (await fetch('/api/library-check', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ prompt: key, keep: [...hold], ..._libScope() }) })).json(); }
   catch (e) { return; }
   const prev = _libState.matches || [];
   // keep your ticks; newly matched refs start ticked when the check says so
@@ -8066,17 +8074,19 @@ async function runLibraryCheck(prompt, autotick = true) {
   if (autotick) (d.matches || []).forEach(m => { const t = (m.tick !== undefined) ? m.tick : m.useful; if (!prev.some(x => x.file === m.file) && t) { keep.add(m.file); auto.add(m.file); } });
   _libState = { prompt: key, matches: d.matches || [], ticked: keep, named: d.named || [], maybe: d.maybe || [], unseen: !autotick, auto, touched,
                 caps: d.caps || {}, passOff: _libState.passOff || new Set(), around: _libState.around || {}, aroundOff: _libState.aroundOff || new Set(),
-                phd: d.phduffins || [], phOn, phTouched };
+                phd: d.phduffins || [], phOn, phTouched, hold: new Set([...hold].filter(f => keep.has(f))), phThen: _libState.phThen || {} };
   renderLibraryPanel();
   if (!_isSounding()) _fillLineSlots();
 }
+
+const _held = () => new Set([...(_libState.hold || []), ...(_libState.touched || [])].filter(f => _libState.ticked.has(f)));
 
 function renderLibraryPanel() {
   const panel = document.getElementById('library-panel');
   if (!panel) return;
   panel.innerHTML = '';
   panel.style.display = '';
-  const ms = _libState.matches;
+  const ms = _libState.matches.filter(m => !m.stub);
   if (!_libState.prompt) {   // v1.8.39: the box says where it is before there is a prompt
     const e = document.createElement('div'); e.style.cssText = 'font-size:10px;color:var(--muted)';
     e.textContent = '\u25ce In your library: write a prompt and the sources it touches are listed here. Tick the ones to send to the council.';
@@ -8107,6 +8117,7 @@ function renderLibraryPanel() {
   _renderPanelPhduffins(panel);   // v1.8.40
   const head = document.createElement('div');
   head.style.cssText = 'font-size:10px;color:var(--muted);margin-bottom:3px';
+  if (!ms.length && _libState.matches.length) { head.textContent = '\u25ce Looking in your library\u2026'; panel.appendChild(head); return; }
   if (!ms.length) {
     head.textContent = '◎ Library check: no matching source. The models will be told your library has nothing on this, and to flag claims they cannot verify.';
     panel.appendChild(head); return;
@@ -8129,7 +8140,7 @@ function renderLibraryPanel() {
     row.appendChild(lab);
     const why = Object.entries(m.why || {}).map(([f, ts]) => f + ': ' + ts.slice(0, 3).join(', ')).join(' · ');
     const w = document.createElement('span'); w.style.cssText = 'font-size:9px;color:var(--muted);margin-left:6px';
-    w.textContent = '@' + m.key + (m.weight ? ' · ' + m.weight : '') + (m.secondary ? ' · secondary' : '') + (m.status && m.status !== 'verified' ? ' · ' + m.status : '') + ' · matched ' + why;
+    w.textContent = '@' + m.key + (m.weight ? ' · ' + m.weight : '') + (m.secondary ? ' · secondary' : '') + (m.status && m.status !== 'verified' ? ' · ' + m.status : '') + (why ? ' · matched ' + why : '') + (m.kept ? ' · still here because you ticked it' : '');
     row.appendChild(w);
     const ed = _el('button', 'font-size:9px;margin-left:6px', 'edit'); ed.className = 'ref-action'; ed.title = 'Opens over the prompt; you come back here when you save';
     ed.onclick = () => editFromPrompt(m.file); row.appendChild(ed);
@@ -8168,6 +8179,10 @@ const _phApi = async (path, method, body) => {
 };
 async function loadPhduffins() { try { _phAll = await _phApi(''); } catch (e) {} return _phAll; }
 const _phBtn = (t, fn, title) => { const b = _el('button', 'font-size:10px', t); b.type = 'button'; b.className = 'ref-action'; if (title) b.title = title; b.onclick = fn; return b; };
+const _phNow = p => p.definition ? 'v' + p.version : 'undefined', _phV = v => v === 'undefined' ? 'not defined' : v;
+const _phThenOf = p => { const t = (_libState.phThen || {})[p.id]; return t && t.v !== _phNow(p) ? t : null; };
+// The ids that go to the council; "id@v2" asks for the wording used then.
+const _phSend = () => (_libState.phd || []).filter(p => (_libState.phOn || new Set()).has(p.id)).map(p => { const t = _phThenOf(p); return p.id + (t && t.use === 'then' ? '@' + t.v : ''); });
 const _phWhen = iso => (iso || '').slice(0, 10);
 async function _phChanged() {   // after any save: the box, the cards and the counts follow
   await loadPhduffins();
@@ -8186,10 +8201,16 @@ function _renderPanelPhduffins(panel) {
     row.appendChild(_el('span', 'font-size:9px;color:var(--muted);margin-left:6px', 'your PhDuffin \u00b7 ' + (p.state === 'name only' ? 'not defined yet' : p.state === 'construct' ? 'construct, v' + p.version : 'v' + p.version + ', ' + _phWhen(p.defined_at))));
     const ed = _phBtn('edit', () => { box.style.display = box.style.display === 'none' ? 'block' : 'none'; if (box.style.display === 'block') ta.focus(); }); ed.style.cssText = 'font-size:9px;margin-left:6px'; row.appendChild(ed);
     const more = _phBtn('more', () => openPhduffin(p.id)); more.style.cssText = 'font-size:9px;margin-left:4px'; row.appendChild(more);
-    const on = _libState.phOn.has(p.id);
-    const say = !on ? (p.tick || _libState.phTouched.has(p.id) ? 'The council gets the words cold: it won\u2019t know they are yours.' : '\u201c' + p.words + '\u201d is an ordinary word too. Tick this if you mean yours.')
+    const on = _libState.phOn.has(p.id), th = _phThenOf(p);
+    const say = th && th.use === 'then' && on ? null : !on ? (p.tick || _libState.phTouched.has(p.id) ? 'The council gets the words cold: it won\u2019t know they are yours.' : '\u201c' + p.words + '\u201d is an ordinary word too. Tick this if you mean yours.')
       : p.definition ? p.definition.replace(/\s+/g, ' ').slice(0, 180) + (p.definition.length > 180 ? '\u2026' : '') : 'The council is told it is yours, still being worked out, and not to define it for you.';
-    row.appendChild(_el('div', 'font-size:10px;margin-left:20px;color:var(--muted)', say));
+    if (say !== null) row.appendChild(_el('div', 'font-size:10px;margin-left:20px;color:var(--muted)', say));
+    if (th && on) ['now', 'then'].forEach(u => {   // v1.8.43: a reopened session, and the wording has changed
+      const l = _el('label', 'display:block;font-size:10px;margin-left:20px;cursor:pointer'), r = document.createElement('input');
+      r.type = 'radio'; r.name = 'phthen-' + p.id; r.checked = th.use === u; r.style.marginRight = '4px'; r.onchange = () => { th.use = u; renderLibraryPanel(); };
+      l.appendChild(r); l.appendChild(document.createTextNode(u === 'now' ? 'as you put it now (' + _phV(_phNow(p)) + ')' : 'as it was then (' + _phV(th.v) + '): ' + (th.text ? th.text.replace(/\s+/g, ' ').slice(0, 180) + ' The definition only: your other answers aren\u2019t kept by date.' : 'no definition yet')));
+      row.appendChild(l);
+    });
     const box = _el('div', 'display:none;margin:3px 0 4px 20px'), ta = _el('textarea', 'width:100%;box-sizing:border-box;min-height:54px;font-size:11px;padding:5px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:3px');
     ta.value = p.definition; ta.maxLength = 2000; ta.placeholder = 'What you mean by it, in your words. It can change; the old wording is kept.';
     const msg = _el('span', 'font-size:10px;color:#c9a832;margin-left:6px');
@@ -8268,31 +8289,44 @@ function attachLookup(input, mode) {
 // One PhDuffin: everything about it. Opens over whatever you were doing.
 async function openPhduffin(id, start) {
   const isNew = !id; let p;
-  try { p = isNew ? { name: (start || {}).name || '', also: [], projects: (start || {}).project ? [start.project] : [], sources: [], definition: '', know: '', escape: '', history: [], uses: [], state: 'name only', status: 'active' } : await _phApi('/' + id); }
+  try { p = isNew ? { name: (start || {}).name || '', also: [], projects: (start || {}).project ? [start.project] : [], sources: [], definition: '', know: '', absent: '', escape: '', history: [], uses: [], state: 'name only', status: 'active' } : await _phApi('/' + id); }
   catch (e) { alert(e.message); return; }
   const box = _overlay('phduffin-overlay', isNew ? 'New PhDuffin' : p.name), F = {};
   const IN = 'width:100%;box-sizing:border-box;font-size:12px;padding:5px 7px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:3px';
   box.appendChild(_el('div', 'font-size:11px;color:var(--muted);margin-bottom:8px', isNew ? 'A name is enough. The rest can come when it comes.' : (p.state === 'construct' ? 'A construct: you can say how you would know it.' : p.state === 'defined' ? 'Defined, v' + p.version + ', ' + _phWhen(p.defined_at) + '.' : 'Not defined yet, and that is fine.') + (p.origin ? ' Origin: ' + p.origin + '.' : '')));
+  let host = box;
   const field = (k, label, hint, area, val) => {
-    box.appendChild(_el('div', 'font-size:11px;font-weight:bold;margin-top:8px', label));
-    if (hint) box.appendChild(_el('div', 'font-size:10px;color:var(--muted);margin-bottom:2px', hint));
-    const e = _el(area ? 'textarea' : 'input', IN + (area ? ';min-height:' + area + 'px' : '')); e.id = 'ph-' + k; e.value = val; box.appendChild(e); F[k] = e;
+    host.appendChild(_el('div', 'font-size:11px;font-weight:bold;margin-top:8px', label));
+    if (hint) host.appendChild(_el('div', 'font-size:10px;color:var(--muted);margin-bottom:2px', hint));
+    const e = _el(area ? 'textarea' : 'input', IN + (area ? ';min-height:' + area + 'px' : '')); e.id = 'ph-' + k; e.value = val || ''; host.appendChild(e); F[k] = e;
+  };
+  // v1.8.43: two questions first; the rest opens when it's wanted, and a
+  // closed part says what is in it. seeds: phduffins
+  const part = (id, title, open, inside) => {
+    const d = _el('details', 'margin-top:12px;border-top:1px solid var(--border);padding-top:6px'), sm = _el('summary', 'cursor:pointer;font-size:11px;font-weight:bold', title), has = _el('span', 'font-weight:normal;color:var(--muted);margin-left:6px');
+    d.id = id; d.open = open; sm.appendChild(has); d.appendChild(sm); box.appendChild(d); host = d;
+    return () => { const t = inside(); has.textContent = t ? '\u00b7 ' + t : ''; };
   };
   field('name', 'Name', '', 0, p.name);
-  field('also', 'Other ways you say it', 'Separate with ; . Endings are handled: opening, opened and open count as one.', 0, (p.also || []).join('; '));
-  field('definition', 'What you mean by it', isNew ? '' : 'Changing it keeps the old wording, with its dates.', 70, p.definition);
-  field('know', 'How would I know it when I see it?', 'With this filled in it becomes a construct: the start of an operational definition.', 40, p.know);
-  field('escape', 'What would get away from this?', 'Something that looks like it and isn\u2019t.', 40, p.escape);
+  field('definition', 'What you mean by it', 'What has to be in place goes here too.' + (isNew ? '' : ' Changing it keeps the old wording, with its dates.'), 70, p.definition);
+  const full = k => F[k] && F[k].value.trim(), many = (k, sep, one, more) => { const n = F[k].value.split(sep).filter(x => x.trim()).length; return n ? n + ' ' + (n > 1 ? more : one) : ''; };
+  const say1 = part('ph-construct', 'Make it a construct', !!(p.know || p.absent || p.escape), () => [full('know') && 'there', full('absent') && 'missing', full('escape') && 'looks like it'].filter(Boolean).join(', '));
+  field('know', 'What would I see if it\u2019s there?', 'With this filled in it becomes a construct: the start of an operational definition.', 40, p.know);
+  field('absent', 'What would I see if it\u2019s missing?', 'Can stay blank: some have no clean opposite. The council is told these are signs of its absence.', 40, p.absent);
+  field('escape', 'What looks like it but isn\u2019t?', 'An example, if you have one. This is what keeps it from meaning everything.', 40, p.escape);
+  const say2 = part('ph-more', 'Other ways you say it, sources, projects', false, () => [many('also', ';', 'other way', 'other ways'), many('sources', ',', 'source', 'sources'), many('projects', ',', 'project', 'projects')].filter(Boolean).join(', '));
+  field('also', 'Other ways you say it', 'Separate with ; . A prompt that uses any of these finds it. Endings are handled: opening, opened and open count as one.', 0, (p.also || []).join('; '));
   field('sources', 'Sources it leans on', 'Type an author, year or title and pick; add more after a comma. For you: the council isn\u2019t told these sources use it.', 0, (p.sources || []).join(', '));
   field('projects', 'Projects', 'Type a name and pick. Empty means every project.', 0, (p.projects || []).join(', '));
+  host = box; const sayAll = () => { say1(); say2(); }; sayAll(); box.addEventListener('input', sayAll); box.addEventListener('focusout', sayAll);
   attachLookup(F.sources, 'keys'); attachLookup(F.projects, 'projects');
-  ['definition', 'know', 'escape'].forEach(k => attachLookup(F[k], 'at'));   // @ in running text
+  ['definition', 'know', 'absent', 'escape'].forEach(k => attachLookup(F[k], 'at'));   // @ in running text
   const bar = _el('div', 'display:flex;gap:6px;align-items:center;margin-top:10px;flex-wrap:wrap'), msg = _el('span', 'font-size:11px;color:#c9a832');
   const save = _el('button', 'font-size:12px', isNew ? 'Create' : 'Save'); save.className = 'btn-primary'; save.id = 'ph-save';
   save.onclick = async () => {
     const body = {}; Object.keys(F).forEach(k => { body[k] = F[k].value; });
     ['sources', 'projects'].forEach(k => { body[k] = body[k].split(',').map(x => x.trim().replace(/^@/, '')).filter(Boolean).join(', '); });
-    if (!isNew) { const same = { name: p.name, also: (p.also || []).join('; '), definition: p.definition, know: p.know, escape: p.escape, sources: (p.sources || []).join(', '), projects: (p.projects || []).join(', ') }; Object.keys(same).forEach(k => { if (body[k] === same[k]) delete body[k]; }); if (!Object.keys(body).length) { box.parentElement.remove(); return; } }
+    if (!isNew) { const same = { name: p.name, also: (p.also || []).join('; '), definition: p.definition, know: p.know, absent: p.absent, escape: p.escape, sources: (p.sources || []).join(', '), projects: (p.projects || []).join(', ') }; Object.keys(same).forEach(k => { if (body[k] === same[k]) delete body[k]; }); if (!Object.keys(body).length) { box.parentElement.remove(); return; } }
     save.disabled = true;
     try { await _phApi(isNew ? '' : '/' + id, isNew ? 'POST' : 'PUT', body); box.parentElement.remove(); await _phChanged(); }
     catch (e) { save.disabled = false; msg.textContent = '\u26a0 ' + e.message; if (e.id) { msg.appendChild(document.createTextNode(' ')); msg.appendChild(_phBtn('Open that one', () => openPhduffin(e.id))); } }
@@ -8399,7 +8433,7 @@ async function loadPhduffinUses() {
     if (p.with.length) bits.push('with ' + p.with.slice(0, 4).map(x => '@' + x.key + ' ' + x.n).join(', '));
     if (p.among.length) bits.push('beside ' + p.among.slice(0, 3).map(x => x.key).join(', '));
     r.appendChild(_el('div', 'font-size:10px;color:var(--muted)', bits.join(' \u00b7 ')));
-    if (p.total >= 10 && !p.escape) r.appendChild(_el('div', 'font-size:10px;color:var(--muted);font-style:italic', 'Used often, and nothing gets away from it yet.'));
+    if (p.total >= 10 && !p.escape) r.appendChild(_el('div', 'font-size:10px;color:var(--muted);font-style:italic', 'Used often, with nothing yet under \u201cWhat looks like it but isn\u2019t?\u201d'));
     el.appendChild(r);
   });
 }
@@ -8579,7 +8613,7 @@ async function _libraryPayload(prompt) {
   }
   const auto = _libState.auto || new Set(), touched = _libState.touched || new Set();
   const phd = _libState.phd || [], phOn = _libState.phOn || new Set();
-  return { library_check: true, phduffins: phd.filter(p => phOn.has(p.id)).map(p => p.id),
+  return { library_check: true, phduffins: _phSend(),
            // a term that starts ticked and was unticked; an ordinary word left alone is not a refusal
            phduffins_declined: phd.filter(p => !phOn.has(p.id) && (p.tick || (_libState.phTouched || new Set()).has(p.id))).map(p => p.id),
            library_refs: [..._libState.ticked], library_matched: (_libState.matches || []).map(m => m.file), ..._passagePayload(),
@@ -8632,6 +8666,142 @@ function renderAttributionCheck(flags) {
   n.textContent = 'A model may still be right; nothing in your library shows it. "Title only" means the model was given the title and nothing else.';
   el.appendChild(n);
 }
+
+// ── v1.8.43: coming back to the prompt ───────────────────────────────────────
+// The unsent prompt is kept on the server with what was ticked and set around
+// it. A prompt that would be written over is set aside, up to five.
+// seeds: coming-back
+const _draft = { ready: false, last: '', aside: [], sent: null, about: null, busy: false };
+const _LINE_IDS = ['line-a', 'line-b', 'line-sure', 'line-verb', 'line-because', 'line-x', 'line-y'];
+const _el$ = id => document.getElementById(id);
+
+function _promptState() {
+  const v = id => (_el$(id) || {}).value || '', L = _libState, arr = x => [...(x || [])], line = { kind: v('line-kind') };
+  _LINE_IDS.forEach(id => { const e = _el$(id); line[id] = e && e.value !== e.dataset.auto ? e.value : ''; });   // what you typed, not what was filled in
+  return { prompt: v('prompt-input'), ..._libScope(), models: [...activeModels].sort(), length: v('output-length-select'), disposition: v('disposition-slider'),
+           rag: !!(_el$('rag-enable') || {}).checked, parent: pendingParentSession, line,
+           lib: { ticked: arr(L.ticked), auto: arr(L.auto), touched: arr(L.touched), hold: arr(L.hold), passOff: arr(L.passOff), aroundOff: arr(L.aroundOff),
+                  phOn: arr(L.phOn), phTouched: arr(L.phTouched), seen: (L.matches || []).map(m => m.file), phSeen: (L.phd || []).map(p => p.id), phThen: L.phThen || {} } };
+}
+const _unsent = () => { const t = ((_el$('prompt-input') || {}).value || '').trim(); return t && t !== _draft.sent ? t : ''; };
+const _draftBody = () => JSON.stringify({ ...(_unsent() ? _promptState() : { prompt: '' }), aside: _draft.aside });
+async function _draftSave() {
+  if (!_draft.ready || _draft.busy) return;
+  const body = _draftBody(); if (body === _draft.last) return;
+  _draft.busy = true;
+  try {
+    const r = await fetch('/api/prompt-draft', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    if (!r.ok) throw new Error((await r.json()).error || 'not kept');
+    _draft.last = body; if (_draft.bad) { _draft.bad = ''; draftNote(); }
+  } catch (e) { if (!_draft.bad) { _draft.bad = 'This prompt isn\u2019t being kept right now: ' + e.message; draftNote(); } }
+  _draft.busy = false;
+}
+function _setAside() {
+  if (!_unsent()) return;
+  _draft.aside = [{ ..._promptState(), at: new Date().toISOString() }, ..._draft.aside].slice(0, 5);
+}
+function _applyModels(list) {   // returns the ones that can't be used now
+  if (!(list || []).length) return [];
+  const can = [...document.querySelectorAll('.model-chip[data-model]')].filter(c => !c.classList.contains('no-key') && (c.closest('.chip-wrapper') || {style: {}}).style.display !== 'none');
+  if (!can.some(c => list.includes(c.dataset.model))) return list;
+  can.forEach(c => { const on = list.includes(c.dataset.model); c.classList.toggle('active', on); c.classList.toggle('inactive', !on); if (on) activeModels.add(c.dataset.model); else activeModels.delete(c.dataset.model); });
+  updateLocalWarning();
+  return list.filter(m => !can.some(c => c.dataset.model === m));
+}
+// Put a state in the prompt box. autotick: may sources that match only now
+// start ticked? Not when a past session is reopened.
+async function _applyState(s, autotick) {
+  const lib = s.lib || {}, set = x => new Set(x || []), inp = _el$('prompt-input'), miss = [];
+  const pick = (id, v, what) => { const e = _el$(id); if (!e) return; if ([...e.options].some(o => o.value === String(v || ''))) e.value = String(v || ''); else { e.value = ''; miss.push(what + ' \u201c' + v + '\u201d is gone'); } };
+  clearTimeout(_libTimer); _lineSentFor = null; _draft.sent = null;
+  pick('session-project-select', s.project, 'the project'); pick('session-writing-select', s.writing, 'the writing piece');
+  if (s.length !== null && s.length !== undefined && s.length !== '') pick('output-length-select', s.length, 'the length');
+  const sl = _el$('disposition-slider'); if (sl && s.disposition !== undefined && s.disposition !== '' && sl.value !== String(s.disposition)) { sl.value = s.disposition; updateDisposition(s.disposition); }
+  if (s.rag !== undefined && _el$('rag-enable')) _el$('rag-enable').checked = !!s.rag;
+  const key = String(s.prompt || '').trim();
+  _libState = { prompt: key, matches: (lib.seen || []).map(f => ({ file: f, stub: true })), ticked: set(lib.ticked), auto: set(lib.auto), touched: set(lib.touched), hold: set(lib.hold), named: [], caps: {},
+                passOff: set(lib.passOff), around: {}, aroundOff: set(lib.aroundOff), phd: (lib.phSeen || []).map(id => ({ id, name: '', stub: true })), phOn: set(lib.phOn), phTouched: set(lib.phTouched), phThen: lib.phThen || {} };
+  inp.value = s.prompt || ''; inp.dispatchEvent(new Event('input')); clearTimeout(_libTimer);
+  pendingParentSession = s.parent || '';
+  _clearLine(); const ln = s.line || {}; if (ln.kind && _el$('line-kind')) _el$('line-kind').value = ln.kind;
+  _LINE_IDS.forEach(id => { const e = _el$(id); if (e && ln[id]) e.value = ln[id]; });
+  updateLineBox(); loadResearcherContext(); updateFramingPreview();
+  if (!_isSounding() && !(allRefs || []).length) await loadReferences().catch(() => {});
+  await runLibraryCheck(key, autotick); _libState.unseen = false; renderLibraryPanel();
+  if (!_isSounding()) ['line-a', 'line-b'].forEach(attachRefPicker);   // names what is in the slots
+  return miss;
+}
+const _when = iso => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); };
+function draftNote() {   // one small box under the prompt
+  const el = _el$('draft-note'); if (!el) return;
+  el.innerHTML = ''; const a = _draft.about && _draft.sent === null ? _draft.about : null;
+  const line = (t, warn) => { const d = _el('div', warn ? 'color:#c9a832' : '', t); el.appendChild(d); return d; };
+  if (_draft.bad) line('\u26a0 ' + _draft.bad, true);
+  if (a) {
+    const h = line(a.head + ' '); h.appendChild(_phBtn('Start fresh', startFresh, 'Sets this one aside and empties the box'));
+    h.appendChild(document.createTextNode(' ')); h.appendChild(_phBtn('\u00d7', () => { _draft.about = null; draftNote(); }, 'Hide this note'));
+    (a.notes || []).forEach(n => line('\u2022 ' + n));
+  }
+  _draft.aside.forEach(x => {
+    const d = line('Set aside' + (x.at ? ' ' + _when(x.at) : '') + ': \u201c' + x.prompt.trim().replace(/\s+/g, ' ').slice(0, 60) + (x.prompt.trim().length > 60 ? '\u2026' : '') + '\u201d ');
+    d.appendChild(_phBtn('Bring it back', async () => { _draft.aside = _draft.aside.filter(y => y !== x); _setAside(); _draft.about = null; _applyModels(x.models); const m = await _applyState(x, true); _draft.about = m.length ? { head: 'Brought back.', notes: m } : null; draftNote(); }));
+    d.appendChild(document.createTextNode(' ')); d.appendChild(_phBtn('Throw away', () => { _draft.aside = _draft.aside.filter(y => y !== x); draftNote(); }));
+  });
+  el.style.display = el.childNodes.length ? '' : 'none';
+}
+async function startFresh() {
+  _setAside(); _draft.about = null;
+  const s = _promptState(); await _applyState({ project: s.project, writing: s.writing, prompt: '' }, false); draftNote(); _el$('prompt-input').focus();
+}
+async function reopenSession(filename) {
+  let d; try { const r = await fetch('/api/sessions/' + encodeURIComponent(filename) + '/reopen'); d = await r.json(); if (!r.ok) throw new Error(d.error); } catch (e) { alert('Not reopened: ' + e.message); return; }
+  await Promise.all([_scopeReady, _defaultsReady]);
+  _setAside();
+  const have = d.refs.filter(r => r.file), no = d.declined.filter(r => r.file), notes = [], live = d.phduffins.filter(p => !p.gone), then = {};
+  live.forEach(p => { if (p.found && p.then !== p.now) then[p.id] = { v: p.then, text: p.then_text, use: 'now' }; });
+  const disp = DISPOSITION_LABELS.indexOf(d.disposition), ln = d.line;
+  const off = _applyModels(d.models);
+  const s = { prompt: d.prompt, project: d.project, writing: d.writing, length: d.length, disposition: disp < 0 ? '' : String(disp), parent: d.file,
+              line: { kind: ln.form, 'line-a': ln.a, 'line-b': ln.b, 'line-verb': ln.verb, 'line-sure': ln.sure },
+              lib: { ticked: have.map(r => r.file), hold: have.map(r => r.file), auto: have.filter(r => r.by !== 'you').concat(no).map(r => r.file), touched: have.filter(r => r.by === 'you').concat(no).map(r => r.file),
+                     seen: have.concat(no).map(r => r.file), phOn: live.map(p => p.id), phTouched: live.map(p => p.id).concat(d.phduffins_declined), phSeen: live.map(p => p.id).concat(d.phduffins_declined), phThen: then } };
+  _el$('session-view-modal')?.remove(); showView('prompt', document.querySelector('.nav-btn[onclick*="prompt"]'));
+  const miss = await _applyState(s, false), seen = new Set(s.lib.seen), list = a => a.join(', ');
+  notes.push(...miss.map(m => m + '; nothing is picked instead'));
+  if (d.why) notes.push('Your line then: ' + d.why.replace(/\s+/g, ' ').slice(0, 300));
+  const gone = d.refs.filter(r => !r.file), ed = have.filter(r => r.edited), extra = (_libState.matches || []).filter(m => !seen.has(m.file) && !m.stub);
+  if (gone.length) notes.push('No longer in your library: ' + list(gone.map(r => '@' + r.key)));
+  if (ed.length) notes.push('Edited since: ' + list(ed.map(r => r.label || '@' + r.key)));
+  if (extra.length) notes.push(extra.length + ' more ' + (extra.length > 1 ? 'sources match' : 'source matches') + ' now; listed, not ticked');
+  d.phduffins.forEach(p => {
+    if (p.gone) notes.push(p.name + ' is retired or gone, so it isn\u2019t sent');
+    else if (then[p.id]) notes.push(p.name + ': the wording has changed (' + _phV(p.then) + ' then, ' + _phV(p.now) + ' now). Pick which one below; now is chosen');
+    else if (p.since) notes.push(p.name + ' has been edited since; the definition is the same');
+  });
+  if (d.context_changed) notes.push('Your researcher context has changed; the one you have now is sent');
+  if (off.length) notes.push('Can\u2019t be used now: ' + list(off));
+  if (d.length === null) notes.push('The length wasn\u2019t recorded then; it is as you had it set');
+  if (!notes.length) notes.push('Nothing has changed since');
+  _draft.about = { head: 'Reopened from ' + (_when(d.at) || d.file) + '. The next run is a new session, linked to that one.', notes };
+  draftNote();
+}
+(async () => {   // on load
+  let d = null, got = false;
+  while (!got) { try { const r = await fetch('/api/prompt-draft'); if (!r.ok) throw 0; d = (await r.json()).draft; got = true; } catch (e) { await new Promise(r => setTimeout(r, 5000)); } }
+  const inp = _el$('prompt-input'), mine = inp ? inp.value.trim() : '';
+  if (d) _draft.aside = d.aside || [];
+  const use = d && (d.prompt || '').trim() && (!mine || mine === d.prompt.trim());
+  if (use && !mine) inp.value = d.prompt;
+  await Promise.all([_scopeReady, _defaultsReady, _chipsReady]);
+  if (use) {
+    _applyModels(d.models);
+    const typed = inp.value, m = await _applyState({ ...d, prompt: typed.trim() ? typed : d.prompt }, true);
+    _draft.about = { head: 'Picked up where you left off, ' + _when(d.at) + '.', notes: m };
+  } else if (d && (d.prompt || '').trim()) { const { aside, ...rest } = d; _draft.aside = [rest, ..._draft.aside].slice(0, 5); }   // you had already typed something else
+  _draft.last = _draftBody(); _draft.ready = true; draftNote();
+  setInterval(_draftSave, 1500);
+  window.addEventListener('pagehide', () => { if (_draft.ready && _draftBody() !== _draft.last) navigator.sendBeacon('/api/prompt-draft', new Blob([_draftBody()], { type: 'application/json' })); });
+})();
 
 setTimeout(() => {
   const inp = document.getElementById('prompt-input');
