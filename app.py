@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.43.1230-0350
+Marginalia — app.py  v1.8.44.1231-1845
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -118,7 +118,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.43.1230-0350"
+APP_VERSION = "1.8.44.1231-1845"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -787,6 +787,26 @@ def _author_list_problem(tok: str) -> str:
     if _ONLY_INITIALS_RE.match(t):
         return f"\"{t}\" is only initials — probably split from the previous name"
     return ""
+
+
+_PM_NAME_RE = re.compile(r"^((?:[^\W\d_][\w'\u2019-]*\s+){1,4})([A-Z]{1,6})\.?$")
+_INITIALS_RE = re.compile(r"^(?:[A-Z]\.?[\s-]*){1,4}$")
+_TITLE_PUB_RE = re.compile(r"^(?P<t>.{4,}?)\.\s+(?P<p>[A-Z][\w&' ]{0,40}\b(?:Press|Publishing|Publishers|Books|Verlag|Routledge|Sage|SAGE|Wiley|Springer|Methuen|Autonomedia))\.?$")
+
+
+def _split_name_list(tok: str) -> list:
+    """Several people typed as one author: "Henning G, de Oliveira RR and Neto
+    FL" or "Murray, H., Gillese, E." as "Surname, I." names; [] when the
+    pattern isn't one of these two. Used by Fix only (v1.8.44)."""
+    parts = [p.strip() for p in re.split(r",|\s+(?:and|&)\s+", tok or "") if p.strip()]
+    if len(parts) < 2:
+        return []
+    pm = [_PM_NAME_RE.match(p) for p in parts]
+    if all(pm):
+        return [f"{m.group(1).strip()}, {'. '.join(m.group(2))}." for m in pm]
+    if len(parts) >= 4 and len(parts) % 2 == 0 and all(_INITIALS_RE.match(p) for p in parts[1::2]) and not any(_INITIALS_RE.match(p) for p in parts[::2]):
+        return [f"{a}, {b}" for a, b in zip(parts[::2], parts[1::2])]
+    return []
 
 
 def _export_author_tokens(authors: str) -> list:
@@ -3435,6 +3455,7 @@ def audit_references():
     # ── Field-quality audit ────────────────────────────────────────────────
     issue_map = {}   # filename → list of issues
     link_issues = _audit_cited_via(all_refs)
+    doi_issues = _doi_audit(all_refs)   # v1.8.44: from DOIs already looked up
     # v1.8.31: APA 7 checks, quiet (info) unless a Writing file cites the ref
     try:
         _apa_annotate(all_refs)
@@ -3445,7 +3466,7 @@ def audit_references():
         apa = [{"field": "APA " + i["field"], "severity": i["severity"],
                 "reason": i["reason"] + (" (cited in " + ", ".join(ref.get("cited_in") or []) + ")" if ref.get("cited_in") else "")}
                for i in (ref.get("apa") or [])]
-        issues = _audit_ref(ref) + link_issues.get(fname, []) + apa
+        issues = _audit_ref(ref) + link_issues.get(fname, []) + doi_issues.get(fname, []) + apa
         if issues:
             issue_map[fname] = issues
 
@@ -3467,11 +3488,11 @@ def audit_references():
             prefix = "possible duplicate" if kind == "duplicate" else "review: possible duplicate"
             issue_map.setdefault(fa, []).append({
                 "field": "library", "severity": "warning",
-                "reason": f"{prefix} of {fb} ({reason})",
+                "reason": f"{prefix} of {fb} ({reason})", **({"doi_why": ["shared"]} if "wrong DOI" in reason else {"dup": fb}),
             })
             issue_map.setdefault(fb, []).append({
                 "field": "library", "severity": "warning",
-                "reason": f"{prefix} of {fa} ({reason})",
+                "reason": f"{prefix} of {fa} ({reason})", **({"doi_why": ["shared"]} if "wrong DOI" in reason else {"dup": fa}),
             })
 
     # ── Build results ──────────────────────────────────────────────────────
@@ -3720,6 +3741,12 @@ REFERENCE LIST:
                 log_path.write_text(f"# Import Log\n{log_entry}", encoding="utf-8")
         except Exception:
             pass
+
+    # v1.8.44: a file's DOIs are checked against its titles, in the background
+    if imported and fmt != "doi":
+        _new = [r for r in read_all_references() if r["_filename"] in set(imported) and _norm_doi(r.get("url_doi") or "")]
+        if _new and _doi_check_start(_new):
+            import_warnings.append(f"{len(_new)} DOI{'s are' if len(_new) > 1 else ' is'} being checked against the titles; any that don't fit will be listed in Library Audit")
 
     return jsonify({"format": fmt, "imported": len(imported), "skipped": len(skipped),
                      "errors": parse_errors, "rejection_reasons": rejection_reasons, "warnings": import_warnings,
@@ -4659,7 +4686,7 @@ def update_reference(ref_filename):
     tracked = ["title","authors","year","source_type","url_doi","cite_key",
                "journal","volume","issue","pages","publisher",
                "physical_holding","holding_location","verification_status","reading_status","needs_review","keywords",
-               "genre","secondary_citation","cited_via","accessed","doi_none","isbn","key_year_ok",
+               "genre","secondary_citation","cited_via","accessed","doi_none","isbn","key_year_ok","doi_ok",
                "cite_key_aliases","s2_id","openalex_id","author_orcids","pdf_file","pdf_sha256",
                "weights","abstract_source",
                # v1.8.31: APA 7 elements
@@ -4704,6 +4731,8 @@ def update_reference(ref_filename):
                 val = _d or ((_clean_url(val) or val) if val.startswith("http") else val)
             if field in ("secondary_citation", "doi_none", "key_year_ok", "authors_are_editors"):
                 val = "true" if val.lower() in ("true", "1", "yes") else ""
+            if field == "doi_ok":
+                val = _norm_doi(val)
             if field == "editors" and val:
                 val = _normalise_author_tokens(val)
             if field == "event_date" and val:
@@ -7579,6 +7608,22 @@ def enrich_doi_refetch(ref_filename):
     if result.get("_error"):
         return jsonify({"error": f"DOI lookup failed: {result['_error']}"}), 502
 
+    # v1.8.44: whose DOI is it? Nothing is written until that is settled.
+    _nd = _norm_doi(doi)
+    if _nd:
+        _doi_remember({_nd: result})
+        if not _doi_is_ok(meta, _nd):
+            _ref = _ref_by_file(ref_filename) or dict(meta)
+            if _doi_why(_ref, result):
+                if data.get("confirm") is not True:
+                    return jsonify({"status": "mismatch", **_doi_payload(_ref, result, _nd)}), 409
+                meta["doi_ok"] = _nd
+                if "doi_ok" not in meta_keys:
+                    meta_keys.append("doi_ok")
+                filepath.write_text("---\n" + "\n".join(f"{k}: {meta[k]}" for k in meta_keys if k in meta) + "\n---"
+                                    + _append_edit_history(parts[2], [f"doi_ok: \"\" \u2192 {_fm_value(_nd)} (researcher: the same work)"]), encoding="utf-8")
+                parts = filepath.read_text(encoding="utf-8").split("---", 2)
+
     updated_fields = []
 
     # Fields that update on force OR when blank
@@ -8691,6 +8736,17 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
     kw = (ref.get("keywords") or "").strip()
     junk = _keywords_junk(kw)
 
+    # v1.8.44: nothing is proposed from a DOI that is for another work.
+    if doi and network and not _doi_is_ok(ref, doi):
+        _r = _doi(doi)
+        if not _r.get("_error") and _doi_why(ref, _r):
+            add("url_doi", "action", "doi_check",
+                note="This DOI may be for another work: " + _doi_theirs(_r) + ". Nothing is suggested from it until you decide.")
+            doi = ""
+        elif not _r.get("_error") and _doi_type_note(ref, _r):
+            add("source_type", "set", _doi_type_note(ref, _r), _r.get("_source", "CrossRef"), False,
+                f"The DOI's record says {_doi_type_note(ref, _r)}. The type decides how it prints.")
+
     # v1.8.33: a stored ISBN-10 gets its ISBN-13 form proposed (same edition;
     # exports and the duplicate check already use the 13).
     if len(isbn) == 10 and _isbn13(isbn):
@@ -8779,7 +8835,19 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
 
     # ── APA 7 (v1.8.31) ─────────────────────────────────────────────────────
     _t = (ref.get("title") or "").strip()
-    if _apa_ctx and _t and _apa_title_style(_t) == "title" and not has("pasted citation"):
+    # v1.8.44: the publisher typed after the title
+    _tp = _TITLE_PUB_RE.match(_t) if not has("pasted citation") else None
+    if _tp:
+        add("title", "set", _tp.group("t").strip(), "rule: publisher out of the title", False, "Check that the name after the title is the publisher.")
+        if not (ref.get("publisher") or "").strip():
+            add("publisher", "set", _tp.group("p").strip(), "rule: publisher out of the title", False, "Check it against the book.")
+    _jn = (ref.get("journal") or "").strip()
+    if len(_t) > 12 and _jn.casefold().startswith(_t.rstrip(".").casefold()) and len(_jn) > len(_t) + 4:
+        _rest = _jn[len(_t.rstrip(".")):]
+        _j2 = re.sub(r"^[\s.,:;\u2014\u2013-]+", "", _rest)
+        if _j2 and re.match(r"\s*[.:;\u2014\u2013]", _rest):   # "Teaching" is not in front of "Teaching Sociology"
+            add("journal", "set", _j2, "rule: title out of the journal name", True, "The article's title was in front of the journal's name.")
+    if _apa_ctx and _t and not _tp and _apa_title_style(_t) == "title" and not has("pasted citation"):
         _sc = _apa_title_out(_t, _apa_ctx)
         _low = _apa_lowered_words(_t, _apa_ctx)
         if _sc and _sc != _t:
@@ -8935,6 +9003,9 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
     if any(p.startswith("several authors in one entry") or p.startswith("\"and\" inside") for _, p in probs):
         fixed = []
         for t, p in probs:
+            if p and _split_name_list(t):   # v1.8.44
+                fixed.extend(_split_name_list(t))
+                continue
             if p.startswith("\"and\" inside") and not _is_institution_token(t):
                 t = re.sub(r"\s+and\s+", ", ", t, flags=re.IGNORECASE)
             fixed.extend(_export_author_tokens(t))
@@ -8945,7 +9016,17 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
             fixed.extend([_given_first_to_surname(x.strip()) for x in t.split(",")] if p.startswith("two given-name-first") else [t])
         add("authors", "set", "; ".join(fixed), "rule: Surname, Initials", False, "Check the names before applying.")
     if any(p.endswith("probably split from the previous name") for _, p in probs):
-        add("authors", "info", note="An author entry is only initials; join it to the name before it in Edit.")
+        # v1.8.44: "Hart; T." is one person
+        fixed = []
+        for t in toks:
+            if fixed and _ONLY_INITIALS_RE.match(t) and "," not in fixed[-1] and not fixed[-1].startswith("{") and len(fixed[-1].split()) <= 3:
+                fixed[-1] += ", " + t
+            else:
+                fixed.append(t)
+        if fixed != toks:
+            add("authors", "set", "; ".join(fixed), "rule: initials belong to the name before", False, "Check the names before applying.")
+        else:
+            add("authors", "info", note="An author entry is only initials; join it to the name before it in Edit.")
 
     # ── Annotation (machine text) ─────────────────────────────────────────
     ann = (ref.get("annotation") or "").strip()
@@ -8976,12 +9057,17 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
         break
     if has("thesis has no genre"):
         add("genre", "pick", "", "rule", False, "Which kind of thesis?", candidates=["Master's thesis", "PhD thesis"])
-    for r in has("possible duplicate of"):
-        m = re.search(r"possible duplicate of (.+?\.md)", r)
-        if m:
-            add("_library", "action", "merge", note=r.replace("review: ", ""), candidates=[m.group(1)])
-        else:
-            add("_library", "info", note=r.replace("review: ", ""))
+    # v1.8.44: compared now. The stored audit flags never held duplicates, so
+    # the merge was never offered here.
+    _me = _dupe_features(ref)
+    for r2 in read_all_references():
+        if r2["_filename"] != ref.get("_filename"):
+            _res = _dupe_compare(_me, _dupe_features(r2))
+            if _res and "wrong DOI" in _res[1]:
+                add("url_doi", "action", "doi_check", note=f"{_ref_label(r2)}, @{_export_cite_key(r2)[0]}, has the same DOI and a different title. One of the two is wrong.")
+            elif _res:
+                add("_library", "action", "merge", candidates=[r2["_filename"]],
+                    note=f"May be the same work as {_ref_label(r2)}, @{_export_cite_key(r2)[0]} ({_res[1]}).")
     if has("secondary citation with no cited_via"):
         add("cited_via", "info", note="Secondary citation with no Cited via: set it in Edit, or untick Secondary if you read this source yourself.")
     for r in has("is not a valid ISBN"):
@@ -9328,6 +9414,246 @@ def fix_batch():
                        "started_at": datetime.now(timezone.utc).isoformat(), "finished_at": ""})
     threading.Thread(target=_fix_batch_worker, args=(files,), name="marginalia-fix", daemon=True).start()
     return jsonify(_fix_batch)
+
+
+# ─── Is this DOI for this work? (v1.8.44) ─────────────────────────────────────
+# A DOI that belongs to another paper used to fill blanks from that paper. The
+# title, authors and year are compared first; the researcher decides. What each
+# DOI is registered for is kept in canonical/profile, so the audit can list
+# mismatches without looking them up again. seeds: doi-check
+_DOI_REC_FIELDS = ("title", "authors", "editors", "year", "source_type", "journal", "volume", "issue", "pages", "publisher",
+                   "isbn", "article_number", "event_title", "event_place", "event_date", "author_orcids", "abstract")
+_DOI_STORE_LOCK = threading.Lock()
+_DOI_CHECK = {"running": False, "done": 0, "total": 0}
+_DOI_CHECK_LOCK = threading.Lock()
+_TITLE_SMALL = {"a", "an", "and", "the", "of", "in", "on", "for", "to", "with", "as", "from", "by", "at", "or", "is"}
+_NO_AUTHOR_RE = re.compile(r"\b(tbc|tbd|unknown|anon|anonymous|n\.?d)\b", re.I)
+
+
+def _doi_records() -> dict:
+    try:
+        d = json.loads((PROFILE_DIR / "doi_records.json").read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _doi_remember(new: dict):
+    """Keep what DOIs are registered for: {doi: record or {"error"}}."""
+    with _DOI_STORE_LOCK:
+        have = _doi_records()
+        for doi, r in new.items():
+            have[doi] = {"error": str(r["_error"])[:300]} if r.get("_error") else \
+                {k: str(r.get(k) or "")[:4000 if k == "abstract" else 600] for k in _DOI_REC_FIELDS if r.get(k)}
+        _write_whole(PROFILE_DIR / "doi_records.json", json.dumps(have, ensure_ascii=False, indent=0).encode("utf-8"))
+
+
+def _plain_words(t: str) -> list:
+    t = "".join(c for c in _ud.normalize("NFKD", re.sub(r"<[^>]+>", " ", str(t or ""))) if not _ud.combining(c)).lower()
+    return re.findall(r"\w+", re.sub(r"['\u2019]", "", t))
+
+
+def _same_work_title(a: str, b: str) -> bool:
+    """The same title, allowing for a missing subtitle, case, accents and small
+    differences in wording."""
+    def words(t):
+        w = _plain_words(t)
+        return [x for x in w if x not in _TITLE_SMALL] or w
+    m = _PASTED_CITE_RE.match((a or "").strip())
+    a = m.group("title") if m and m.group("title") else a
+    wa, wb = words(a), words(b)
+    if not wa or not wb:
+        return True
+    ma, mb = words(re.split(r"[:?.\u2014\u2013]", a or "")[0]), words(re.split(r"[:?.\u2014\u2013]", b or "")[0])
+    if wa == wb or (len(ma) > 1 and (ma == mb or ma == wb)) or (len(mb) > 1 and mb == wa) or (len(wa) == 1 and wa == mb) or (len(wb) == 1 and wb == ma):
+        return True
+    small = min(len(set(wa)), len(set(wb)))
+    if small >= 3 and len(set(wa) & set(wb)) / small >= 0.7:
+        return True
+    return _text_similarity(" ".join(wa), " ".join(wb)) >= 0.8
+
+
+def _doi_why(ref: dict, rec: dict) -> list:
+    """What does not fit between a reference and the work its DOI is registered
+    for: any of "title", "author", "year". Empty: the same work."""
+    why = []
+    ours, theirs = str(ref.get("title") or ""), str(rec.get("title") or "")
+    t, rt = str(ref.get("source_type") or "").lower(), str(rec.get("source_type") or "").lower()
+    whole_book = t == "chapter" and rt == "book" and str(ref.get("journal") or "").strip() and _same_work_title(ref["journal"], theirs)
+    if ours and theirs and not whole_book and not _same_work_title(ours, theirs):
+        why.append("title")
+    names = [_split_authors(str(rec.get(k) or "")) for k in ("authors", "editors")]
+    names = [_plain_words(_institution_name(n) if n.startswith("{") else n.split(",")[0]) for l in names for n in l]
+    mine = str(ref.get("authors") or "") + " " + str(ref.get("editors") or "")
+    if mine.strip() and not _NO_AUTHOR_RE.search(mine) and any(names):
+        have = set(_plain_words(mine))
+        if not any(n and set(n) <= have for n in names):
+            why.append("author")
+    y, ry = str(ref.get("year") or "")[:4], str(rec.get("year") or "")[:4]
+    # A book keeps its DOI through reissues, so its year proves nothing.
+    if "book" not in (t, rt) and y.isdigit() and ry.isdigit() and abs(int(y) - int(ry)) >= 3 and str(ref.get("original_year") or "")[:4] != ry:
+        why.append("year")
+    return why
+
+
+def _doi_is_ok(ref: dict, doi: str) -> bool:
+    """The researcher has said this DOI is right, whatever the record says."""
+    return bool(doi) and _norm_doi(str(ref.get("doi_ok") or "")) == doi
+
+
+def _doi_theirs(rec: dict) -> str:
+    who = "; ".join(_split_authors(rec.get("authors") or rec.get("editors") or "")[:3])
+    return "\u201c" + str(rec.get("title") or "no title") + "\u201d (" + ", ".join(x for x in (who, str(rec.get("year") or "")) if x) + ")"
+
+
+def _doi_payload(ref: dict, rec: dict, doi: str) -> dict:
+    """Both works side by side, and which of the reference's fields hold the
+    other work's values."""
+    def flat(v):
+        return re.sub(r"[\s\u2013\u2014-]+", " ", str(v or "")).strip().casefold()
+    took = []
+    for f in ("journal", "volume", "issue", "pages", "publisher", "isbn", "editors", "article_number", "event_title", "event_place", "event_date", "author_orcids"):
+        v = str(ref.get(f) or "").strip()
+        if v and flat(v) == flat(rec.get(f)):
+            took.append({"field": f, "value": v, "tick": True, "note": "the same as the other work"})
+    src = lambda k: re.match(r"crossref|openalex|doi\.org", str(ref.get(k) or ""), re.I)
+    ab = str(ref.get("abstract") or "").strip()
+    if ab and (src("abstract_source") or (rec.get("abstract") and _text_similarity(ab, rec["abstract"]) >= 0.8)):
+        same = bool(rec.get("abstract")) and _text_similarity(ab, rec["abstract"]) >= 0.8
+        took.append({"field": "abstract", "value": ab[:400], "tick": same, "note": "the other work\u2019s abstract" if same else "fetched with a DOI; read it to see which work it describes"})
+    if str(ref.get("keywords") or "").strip() and src("keywords_source"):
+        took.append({"field": "keywords", "value": str(ref["keywords"]), "tick": False, "note": "fetched with a DOI; tick if they are about the other work"})
+    g = lambda r: {k: str(r.get(k) or "") for k in ("title", "authors", "editors", "year", "journal", "source_type", "publisher")}
+    return {"doi": doi, "why": _doi_why(ref, rec), "ok": _doi_is_ok(ref, doi), "yours": g(ref), "theirs": g(rec), "took": took}
+
+
+def _doi_type_note(ref: dict, rec: dict) -> str:
+    """"book" when the DOI's record and the reference disagree about a kind that prints differently."""
+    t, rt = str(ref.get("source_type") or "").lower(), str(rec.get("source_type") or "").lower()
+    kinds = {"journal", "book", "chapter", "conference"}
+    return rt if t in kinds and rt in kinds and t != rt and {t, rt} != {"chapter", "book"} and {t, rt} != {"journal", "conference"} else ""
+
+
+def _doi_audit(refs: list) -> dict:
+    """{file: issues} from the DOI records already looked up."""
+    recs, out = _doi_records(), {}
+    for r in refs:
+        doi = _norm_doi(r.get("url_doi") or "")
+        rec = recs.get(doi) if doi else None
+        if not rec or _doi_is_ok(r, doi):
+            continue
+        if rec.get("error"):
+            if "not registered anywhere" in rec["error"]:
+                out[r["_filename"]] = [{"field": "url_doi", "severity": "warning", "reason": "this DOI is not registered anywhere; probably mistyped"}]
+            continue
+        why = _doi_why(r, rec)
+        if why:
+            out[r["_filename"]] = [{"field": "url_doi", "severity": "warning", "doi_why": why,
+                                    "reason": f"the DOI may be for another work ({', '.join(why)} differ{'s' if len(why) == 1 else ''}): {_doi_theirs(rec)}"}]
+        elif _doi_type_note(r, rec):
+            out[r["_filename"]] = [{"field": "source_type", "severity": "warning",
+                                    "reason": f"review: the DOI's record says {_doi_type_note(r, rec)}, yours says {r.get('source_type')}"}]
+    return out
+
+
+def _doi_check_worker(dois: list):
+    try:
+        batch = {}
+        for d in dois:
+            try:
+                batch[d] = lookup_doi(d)
+            except Exception as e:
+                batch[d] = {"_error": str(e)}
+            _DOI_CHECK["done"] += 1
+            if len(batch) >= 10:
+                _doi_remember(batch); batch = {}
+            time.sleep(0.15)   # polite to CrossRef
+        if batch:
+            _doi_remember(batch)
+    except Exception as e:
+        logging.warning(f"DOI check stopped: {e}")
+    finally:
+        _DOI_CHECK["running"] = False
+
+
+def _doi_check_start(refs: list, again: bool = False) -> bool:
+    """Look up, in the background, the DOIs not looked up yet."""
+    with _DOI_CHECK_LOCK:
+        if _DOI_CHECK["running"]:
+            return False
+        have = {} if again else {k for k, v in _doi_records().items() if not v.get("error")}
+        todo = [d for d in dict.fromkeys(_norm_doi(r.get("url_doi") or "") for r in refs) if d and d not in have]
+        _DOI_CHECK.update({"running": bool(todo), "done": 0, "total": len(todo)})
+        if todo:
+            threading.Thread(target=_doi_check_worker, args=(todo,), name="marginalia-doi", daemon=True).start()
+        return True
+
+
+@app.route("/api/doi-check", methods=["GET", "POST"])
+def doi_check_all():
+    """POST: look up every stored DOI in the background. GET: progress and the
+    ones that may be for another work. Changes no reference."""
+    refs = read_all_references()
+    if request.method == "POST" and not _doi_check_start(refs, bool((request.get_json(silent=True) or {}).get("again"))):
+        return jsonify({"error": "already running", **_DOI_CHECK}), 409
+    recs, bad = _doi_records(), _doi_audit(refs)
+    dois = [_norm_doi(r.get("url_doi") or "") for r in refs]
+    return jsonify({**_DOI_CHECK, "dois": sum(1 for d in dois if d), "known": sum(1 for d in dois if d and not (recs.get(d) or {"error": 1}).get("error")),
+                    "failed": sum(1 for d in dois if d and "not registered" not in (recs.get(d) or {}).get("error", "not registered")),
+                    "found": [{"file": r["_filename"], "label": _ref_label(r), "reason": bad[r["_filename"]][0]["reason"], "wrong": bool(bad[r["_filename"]][0].get("doi_why"))}
+                              for r in refs if r["_filename"] in bad]})
+
+
+@app.route("/api/doi-compare", methods=["POST"])
+def doi_compare():
+    """A DOI as typed against the title, authors and year as typed. Saves nothing."""
+    d = request.get_json(silent=True)
+    d = d if isinstance(d, dict) else {}
+    doi = _norm_doi(str(d.get("doi") or ""))
+    if not doi:
+        return jsonify({"error": "not a DOI"}), 400
+    rec = lookup_doi(doi)
+    if rec.get("_error"):
+        return jsonify({"error": rec["_error"]}), 502
+    return jsonify({"why": _doi_why({k: str(v or "") for k, v in d.items()}, rec), "theirs": _doi_theirs(rec)})
+
+
+@app.route("/api/references/<ref_filename>/doi-check", methods=["GET", "POST"])
+def doi_check_ref(ref_filename):
+    """GET: this reference beside the work its DOI is registered for. POST
+    {action: "ok"}: the DOI is right. POST {action: "clear", fields}: take the
+    wrong DOI out, with the fields chosen."""
+    ref = _ref_by_file(ref_filename)
+    if ref is None:
+        return jsonify({"error": "Reference not found"}), 404
+    doi = _norm_doi(ref.get("url_doi") or "")
+    if not doi:
+        return jsonify({"error": "This reference has no DOI"}), 400
+    if request.method == "GET":
+        rec = lookup_doi(doi)
+        _doi_remember({doi: rec})
+        if rec.get("_error"):
+            return jsonify({"error": rec["_error"]}), 502
+        return jsonify(_doi_payload(ref, rec, doi))
+    d = request.get_json(silent=True)
+    d = d if isinstance(d, dict) else {}
+    if d.get("action") == "ok":
+        payload = {"doi_ok": doi, "_source": "researcher"}
+    elif d.get("action") == "clear":
+        allowed = {"journal", "volume", "issue", "pages", "publisher", "isbn", "editors", "article_number", "event_title", "event_place",
+                   "event_date", "author_orcids", "abstract", "keywords"}
+        fields = [f for f in (d.get("fields") if isinstance(d.get("fields"), list) else []) if isinstance(f, str) and f in allowed]
+        payload = {"url_doi": "", "doi_ok": "", "_source": "wrong DOI", **{f: "" for f in fields}}
+        if "abstract" in fields:   # an empty value is ignored; a comment counts as empty
+            payload.update(abstract="<!-- cleared: it came with a wrong DOI -->", abstract_source="")
+    else:
+        return jsonify({"error": "Nothing to do"}), 400
+    with app.test_request_context(json=payload):
+        resp = update_reference(ref_filename)
+    if isinstance(resp, tuple) and resp[1] != 200:
+        return resp
+    return jsonify({"status": "saved", "cleared": [k for k in payload if payload[k] == "" and k != "doi_ok"] + (["abstract"] if "abstract" in payload else [])
+                    if d["action"] == "clear" else []})
 
 
 # ─── Reprints (v1.8.39) ──────────────────────────────────────────────────────
@@ -9876,7 +10202,8 @@ def export_report():
 
 _MERGE_FIELDS = ["title", "authors", "year", "source_type", "url_doi", "journal", "volume", "issue", "pages",
                  "publisher", "isbn", "genre", "keywords", "verification_status", "reading_status",
-                 "physical_holding", "holding_location", "accessed", "author_orcids", "s2_id", "openalex_id"]
+                 "physical_holding", "holding_location", "accessed", "author_orcids", "s2_id", "openalex_id",
+                 "editors", "authors_are_editors", "article_number", "event_title", "event_place", "event_date", "original_year"]
 _MERGE_SECTIONS = ["abstract", "annotation", "user_notes", "argument_connection", "connections", "imported_notes", "source_text"]
 
 
@@ -9904,7 +10231,8 @@ def merge_preview():
     a, b = _ref_by_file(d.get("a", "")), _ref_by_file(d.get("b", ""))
     if not a or not b or a["_filename"] == b["_filename"]:
         return jsonify({"error": "Two different references are needed"}), 400
-    keep, drop = (a, b) if _merge_score(a) >= _merge_score(b) else (b, a)
+    # v1.8.44: "keep the other one" is a choice; the score only suggests
+    keep, drop = (a, b) if d.get("keep") == a["_filename"] or (d.get("keep") != b["_filename"] and _merge_score(a) >= _merge_score(b)) else (b, a)
     rows = []
     for f in _MERGE_FIELDS + _MERGE_SECTIONS:
         kv, dv = str(keep.get(f) or "").strip(), str(drop.get(f) or "").strip()

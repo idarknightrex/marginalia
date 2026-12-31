@@ -1864,6 +1864,8 @@ function renderAuditTable() {
     : _auditSev === 'apa'
       ? _auditData.filter(r => r.issues.some(i => String(i.field || '').startsWith('APA')))
                   .map(r => Object.assign({}, r, { issues: r.issues.filter(i => String(i.field || '').startsWith('APA')) }))
+    : _auditSev === 'dup' || _auditSev === 'doi'   // v1.8.44
+      ? _auditData.map(r => Object.assign({}, r, { issues: r.issues.filter(i => _auditSev === 'dup' ? i.dup : i.doi_why || (i.field === 'url_doi' && /not registered/.test(i.reason))) })).filter(r => r.issues.length)
       : _auditData.filter(r => r.worst === _auditSev || r.issues.some(i => i.severity === _auditSev));
 
   if (!rows.length) {
@@ -1888,7 +1890,9 @@ function renderAuditTable() {
     const icon    = sevIcon[r.worst]  || '•';
     const issueList = r.issues.map(i =>
       '<div style="color:' + (sevColor[i.severity] || 'var(--muted)') + ';margin-bottom:2px">' +
-      '<span style="opacity:.6">' + escHtml(i.field) + ':</span> ' + escHtml(i.reason) + '</div>'
+      '<span style="opacity:.6">' + escHtml(i.field) + ':</span> ' + escHtml(i.reason) +
+      (i.dup ? ' <button class="btn-secondary" style="font-size:10px;padding:0 6px" data-merge="' + escHtml(r.filename) + '" data-with="' + escHtml(i.dup) + '">Compare and merge</button>' : '') +
+      (i.doi_why ? ' <button class="btn-secondary" style="font-size:10px;padding:0 6px" data-doi="' + escHtml(r.filename) + '">Look at both</button>' : '') + '</div>'
     ).join('');
     const titleDisp = r.title ? escHtml(r.title) : '<em style="color:var(--muted)">(no title)</em>';
     const fnJson    = JSON.stringify(r.filename);
@@ -1907,6 +1911,8 @@ function renderAuditTable() {
   html += '</tbody></table></div>';
   result.style.display = 'block';
   result.innerHTML = html;
+  result.querySelectorAll('[data-merge]').forEach(b => { b.onclick = () => openMerge(b.dataset.merge, b.dataset.with); });
+  result.querySelectorAll('[data-doi]').forEach(b => { b.onclick = () => openDoiCheck(b.dataset.doi); });
 }
 
 async function auditOpenRef(filename, title) {
@@ -2134,6 +2140,8 @@ function openEditModal(ref, runAnnotate) {
   setKeywordsHint(ref.source_type);
   const _rfs = document.getElementById('edit-doi-refetch-status');
   if (_rfs) { _rfs.style.color = 'var(--muted)'; _rfs.textContent = 'fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex) · abstract (CrossRef, then OpenAlex)'; }
+  const _dfit = document.getElementById('edit-doi-fit'); if (_dfit) _dfit.textContent = '';
+  const _mw = document.getElementById('edit-merge-with'); if (_mw) { _mw.value = ''; document.getElementById('edit-merge-box').open = false; }
   setSelectSafe('edit-status',  ref.verification_status, 'surfaced');
   setSelectSafe('edit-holding', ref.physical_holding,    'none');
   document.getElementById('edit-genre').value              = ref.genre || '';
@@ -2498,7 +2506,7 @@ async function findDoi(filename) {
 }
 
 // ── DOI re-fetch — backfill citation fields from CrossRef ────────────────────
-async function doiRefetch(filename) {
+async function doiRefetch(filename, confirm) {
   if (!filename) return;
   const btn    = document.getElementById('edit-doi-refetch-btn');
   const status = document.getElementById('edit-doi-refetch-status');
@@ -2516,10 +2524,14 @@ async function doiRefetch(filename) {
       const r0 = (allRefs || []).find(r => r._filename === filename); if (r0) r0.url_doi = typed;
     }
     const res  = await fetch('/api/references/' + encodeURIComponent(filename) + '/enrich/doi-refetch', {
-      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ force })
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ force, confirm: confirm === true })
     });
     const data = await res.json();
-    if (data.status === 'refetched') {
+    if (data.status === 'mismatch') {   // v1.8.44: nothing was filled in
+      status.style.color = '#c9a832';
+      status.textContent = '\u26a0 This DOI may be for another work. Nothing was changed.';
+      openDoiCheck(filename, data, () => doiRefetch(filename, true));
+    } else if (data.status === 'refetched') {
       status.style.color = 'var(--verified)';
       status.textContent = '✓ Updated: ' + data.updated_fields.join(', ');
       _refsDirty = true;
@@ -7184,6 +7196,10 @@ function renderFixEntry(entry, host, onDone) {
         const n = _el('button', 'font-size:10px', 'No DOI exists for this work'); n.className = 'btn-secondary';
         n.onclick = async () => { n.disabled = true; await fetch('/api/references/' + encodeURIComponent(entry.ref), { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ doi_none: 'true', _source: 'researcher' }) }); n.textContent = '✓ marked'; };
         btns.appendChild(b); btns.appendChild(n);
+      } else if (p.proposed === 'doi_check') {   // v1.8.44
+        const b = _el('button', 'font-size:10px', 'Look at both'); b.className = 'btn-secondary';
+        b.onclick = () => { document.getElementById('fix-overlay')?.remove(); document.getElementById('pen-overlay')?.remove(); openDoiCheck(entry.ref); };
+        btns.appendChild(b);
       } else if (p.proposed === 'merge') {
         const b = _el('button', 'font-size:10px', 'Compare and merge'); b.className = 'btn-secondary';
         b.onclick = () => { document.getElementById('fix-overlay')?.remove(); document.getElementById('pen-overlay')?.remove(); openMerge(entry.ref, (p.candidates || [])[0]); };
@@ -7800,11 +7816,11 @@ async function refreshExportReport() {
 // ── v1.8.26: merge duplicates ────────────────────────────────────────────────
 // the other ref's key stays as an alias, so documents that cite it
 // still resolve. The other ref goes to Trash (restorable).
-async function openMerge(a, b) {
+async function openMerge(a, b, keep) {
   const box = _overlay('merge-overlay', '⇄ Compare and merge');
   const host = _el('div', '', 'Loading…'); box.appendChild(host);
   let d;
-  try { d = await (await fetch('/api/references/merge/preview', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ a, b }) })).json(); }
+  try { d = await (await fetch('/api/references/merge/preview', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ a, b, keep }) })).json(); }
   catch (e) { host.textContent = 'Error: ' + e.message; return; }
   if (d.error) { host.textContent = d.error; return; }
   renderMerge(d, host);
@@ -7813,10 +7829,10 @@ async function openMerge(a, b) {
 function renderMerge(d, host) {
   host.innerHTML = '';
   host.appendChild(_el('div', 'font-size:11px;color:var(--muted);margin-bottom:8px',
-    'Keeping the reference on the left (more complete). For each field that differs, choose which value to keep. ' +
+    'Keeping the reference on the left. For each field that differs, choose which value to keep. ' +
     'The right-hand reference goes to Trash (restorable), and its cite key @' + d.drop.key + ' keeps exporting as an alias, so documents that already cite it still work.'));
   const sw = _el('button', 'font-size:10px;margin-bottom:6px', '⇄ Keep the other one instead'); sw.className = 'btn-secondary';
-  sw.onclick = () => openMerge(d.drop.file, d.keep.file).then(() => {});
+  sw.onclick = () => openMerge(d.drop.file, d.keep.file, d.drop.file);   // v1.8.44: it used to swap back
   host.appendChild(sw);
   const head = _el('div', 'display:grid;grid-template-columns:110px 1fr 1fr;gap:6px;font-weight:bold;font-size:11px;border-bottom:1px solid var(--border);padding-bottom:4px');
   head.appendChild(_el('div', '', ''));
@@ -7862,6 +7878,7 @@ function renderMerge(d, host) {
       (r.cited_via_moved.length ? '; ' + r.cited_via_moved.length + ' secondary citation(s) repointed' : '') + '. The other file is in Trash.';
     go.textContent = 'Done';
     await loadReferences();
+    if (_auditData.length) runLibraryAudit();   // v1.8.44: the pair leaves the list
   };
   foot.appendChild(msg); foot.appendChild(go);
   host.appendChild(foot);
@@ -8822,3 +8839,79 @@ setTimeout(() => {
 
 // v1.8.42: addresses of this server come from the page, not from the code
 document.querySelectorAll('[data-self-url]').forEach(e => { e.textContent = location.origin + e.dataset.selfUrl; });
+
+// ── v1.8.44: is this DOI for this work? ──────────────────────────────────────
+// Both works side by side. Nothing is written until a button is clicked.
+// seeds: doi-check
+async function openDoiCheck(filename, data, goAhead) {
+  const box = _overlay('doi-check-overlay', 'Is this DOI for this work?'), host = _el('div', '', 'Looking it up\u2026'); box.appendChild(host);
+  let d = data;
+  if (!d) {
+    try { const r = await fetch('/api/references/' + encodeURIComponent(filename) + '/doi-check'); d = await r.json(); if (!r.ok) throw new Error(d.error); }
+    catch (e) { host.textContent = 'Could not look it up: ' + e.message; return; }
+  }
+  const url = '/api/references/' + encodeURIComponent(filename) + '/doi-check', close = () => document.getElementById('doi-check-overlay')?.remove();
+  host.innerHTML = '';
+  const a = _el('a', 'color:var(--accent)', 'https://doi.org/' + d.doi); a.href = 'https://doi.org/' + encodeURI(d.doi); a.target = '_blank'; a.rel = 'noopener';
+  const top = _el('div', 'font-size:11px;color:var(--muted);margin-bottom:8px', !d.why.length ? 'The title, authors and year fit. ' : ({ title: 'The titles', author: 'The authors', year: 'The years' }[d.why[0]]) + ' don\u2019t match. '); top.appendChild(a); host.appendChild(top);
+  const line = (l, x, y, bad) => { const g = _el('div', 'display:grid;grid-template-columns:80px 1fr 1fr;gap:8px;font-size:12px;padding:4px 0;border-bottom:1px solid var(--border)' + (bad ? ';color:#c9a832' : '')); [l, x || '\u2014', y || '\u2014'].forEach((t, i) => g.appendChild(_el('div', i ? 'word-break:break-word' : 'font-size:10px;color:var(--muted)', t))); host.appendChild(g); };
+  line('', 'Your reference', 'What the DOI is for');
+  line('title', d.yours.title, d.theirs.title, d.why.includes('title'));
+  line('authors', d.yours.authors || d.yours.editors, d.theirs.authors || d.theirs.editors, d.why.includes('author'));
+  line('year', d.yours.year, d.theirs.year, d.why.includes('year'));
+  line('journal', d.yours.journal, d.theirs.journal); line('type', d.yours.source_type, d.theirs.source_type);
+  const ticks = [];
+  if (d.took.length && d.why.length) {
+    host.appendChild(_el('div', 'font-size:11px;margin-top:10px', 'If the DOI is wrong, these may have come with it. Ticked ones are emptied too:'));
+    d.took.forEach(t => { const l = _el('label', 'display:block;font-size:11px;cursor:pointer;margin-top:3px'), cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = t.tick; cb.style.marginRight = '5px'; l.appendChild(cb); l.appendChild(document.createTextNode(t.field.replace('_', ' ') + ': ' + t.value.slice(0, 160) + (t.value.length > 160 ? '\u2026' : ''))); l.appendChild(_el('span', 'color:var(--muted)', '  (' + t.note + ')')); host.appendChild(l); ticks.push([cb, t.field]); });
+  }
+  const foot = _el('div', 'display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center'), msg = _el('span', 'font-size:11px;color:var(--muted)');
+  const btn = (t, f) => { const b = _el('button', 'font-size:11px', t); b.className = 'btn-secondary'; b.onclick = f; foot.appendChild(b); return b; };
+  const post = async (body) => { const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }), j = await r.json(); if (!r.ok) throw new Error(j.error || 'not saved'); return j; };
+  const after = async () => {
+    await loadReferences();
+    if (_auditData.length) runLibraryAudit();
+    if (document.getElementById('doi-all-out')) pollDoiAll();
+    if (editingFilename === filename) { const r = (allRefs || []).find(x => x._filename === filename); if (r) openEditModal(r); }   // so a later Save doesn't put the old values back
+    close();
+  };
+  if (d.why.length) {
+    btn('Wrong DOI: take it out', async () => {
+      if (editingFilename === filename && !window.confirm('This reloads the Edit form. Anything you typed there and haven\u2019t saved is lost. Go on?')) return;
+      try { await post({ action: 'clear', fields: ticks.filter(t => t[0].checked).map(t => t[1]) }); await after(); } catch (e) { msg.textContent = e.message; } });
+    btn(goAhead ? 'Same work: go ahead' : 'Same work: keep it', async () => { if (goAhead) { close(); goAhead(); return; } try { await post({ action: 'ok' }); await after(); } catch (e) { msg.textContent = e.message; } });
+  }
+  btn(d.why.length ? 'Leave it for now' : 'Close', close); foot.appendChild(msg); host.appendChild(foot);
+}
+// As typed in Edit or Add: a line under the box, nothing saved.
+async function doiFits(pre, outId) {
+  const v = id => (document.getElementById(pre + id) || {}).value || '', out = document.getElementById(outId), doi = v('doi').trim(); if (!out) return;
+  out.textContent = ''; if (!/10\.\d{4,9}\//.test(doi) || !v('title').trim()) return;
+  out.style.color = 'var(--muted)'; out.textContent = 'Checking the DOI\u2026';
+  let d; try { const r = await fetch('/api/doi-compare', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ doi, title: v('title'), authors: v('authors'), editors: v('editors'), year: v('year'), source_type: v('type'), journal: v('journal'), original_year: v('original-year') }) }); d = await r.json(); if (!r.ok) throw new Error(d.error); }
+  catch (e) { out.textContent = 'DOI not checked: ' + e.message; return; }
+  if (v('doi').trim() !== doi) return;
+  out.style.color = d.why.length ? '#c9a832' : 'var(--verified)';
+  out.textContent = d.why.length ? '\u26a0 This DOI may be for another work: ' + d.theirs : '\u2713 The DOI fits this work';
+}
+[['edit-', 'edit-doi-fit'], ['ref-', 'ref-doi-fit']].forEach(([p, o]) => document.getElementById(p + 'doi')?.addEventListener('change', () => doiFits(p, o)));
+
+let _doiAllTimer = 0;
+async function startDoiAll() { try { await fetch('/api/doi-check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); } catch (e) {} pollDoiAll(); }
+async function pollDoiAll() {
+  clearTimeout(_doiAllTimer);
+  const out = document.getElementById('doi-all-out'); if (!out) return;
+  let d; try { d = await (await fetch('/api/doi-check')).json(); } catch (e) { out.textContent = 'Could not check: ' + e.message; return; }
+  out.innerHTML = '';
+  out.appendChild(_el('div', '', d.running ? d.done + ' of ' + d.total + ' looked up\u2026' : d.known + ' of ' + d.dois + ' DOIs looked up. ' + (d.known || d.found.length ? d.found.length + ' to look at.' : '') + (d.failed && d.known ? ' ' + d.failed + ' could not be reached; run it again for those.' : '')));
+  d.found.forEach(x => { const r = _el('div', 'cursor:pointer;color:var(--text)', '\u2022 ' + x.label + ': ' + x.reason); r.title = x.wrong ? 'See both' : 'Open Fix'; r.onclick = () => x.wrong ? openDoiCheck(x.file) : openFix(x.file); out.appendChild(r); });
+  if (d.running) _doiAllTimer = setTimeout(pollDoiAll, 2000);
+}
+// Merge with a reference the duplicate check did not catch
+function mergeWithPicked() {
+  const k = document.getElementById('edit-merge-with').value.trim().replace(/^@/, ''), m = document.getElementById('edit-merge-msg');
+  const r = (allRefs || []).find(x => k && (x.export_key === k || x.cite_key === k));
+  m.textContent = !r ? 'Pick a reference first.' : r._filename === editingFilename ? 'That is this reference.' : ''; if (!r || r._filename === editingFilename) return;
+  if (!window.confirm('This closes the Edit form. Anything you typed there and haven\u2019t saved is lost. Go on?')) return;
+  const f = editingFilename; closeEditModal(); openMerge(f, r._filename, f);
+}

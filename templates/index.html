@@ -434,6 +434,8 @@
           <button class="format-btn"        data-sev="warning"  onclick="setAuditSev(this)" style="color:#c9a832">Warning</button>
           <button class="format-btn"        data-sev="noise"    onclick="setAuditSev(this)" style="color:var(--muted)">Noise</button>
           <button class="format-btn"        data-sev="apa"      onclick="setAuditSev(this)" style="color:var(--muted)" title="APA 7 checks only. Quiet (info) until a Writing file cites the reference.">APA 7</button>
+          <button class="format-btn"        data-sev="dup"      onclick="setAuditSev(this)" title="Pairs that may be the same work, with a merge button">Duplicates</button>
+          <button class="format-btn"        data-sev="doi"      onclick="setAuditSev(this)" title="DOIs that may be for another work. Check them all once, below.">Wrong DOIs</button>
         </div>
         <!-- v1.8.31: words APA output keeps capitalized -->
         <details id="apa-keep-details" style="margin-bottom:8px;font-family:monospace;font-size:10px;color:var(--muted)" ontoggle="if(this.open)loadApaKeepWords()">
@@ -456,6 +458,13 @@
             <span id="too-broad-status"></span>
           </div>
           <div id="too-broad-common" style="margin-top:6px;line-height:1.5"></div>
+        </details>
+        <!-- v1.8.44: every DOI against its title. seeds: doi-check -->
+        <details id="doi-all-details" style="margin-bottom:8px;font-family:monospace;font-size:10px;color:var(--muted)" ontoggle="if(this.open)pollDoiAll()">
+          <summary style="cursor:pointer">DOIs: is each one for the work it's on?</summary>
+          <div style="margin-top:6px;line-height:1.5">Looks up what each DOI is registered for and compares the title, authors and year. Lists only; you decide each one. A few minutes the first time, then only new ones.</div>
+          <button class="btn-secondary" style="font-size:10px;margin-top:6px" onclick="startDoiAll()">Check my DOIs</button>
+          <div id="doi-all-out" style="margin-top:6px;line-height:1.6"></div>
         </details>
         <!-- v1.8.39: reprints -->
         <details id="reprint-details" style="margin-bottom:8px;font-family:monospace;font-size:10px;color:var(--muted)" ontoggle="if(this.open)pollReprints()">
@@ -931,7 +940,7 @@
     </div>
     <div id="ref-accessed-row" style="display:none"><div class="field-label">Accessed (date you viewed the page)</div><input class="field-input" id="ref-accessed" type="date"></div>
     <div id="ref-genre-row" style="display:none"><div class="field-label">Genre</div><input class="field-input" id="ref-genre" list="genre-suggestions" placeholder="Master's thesis, PhD thesis, Technical report…"></div>
-    <div><div class="field-label">DOI / URL</div><input class="field-input" id="ref-doi" placeholder="10.xxxx/..."></div>
+    <div><div class="field-label">DOI / URL</div><input class="field-input" id="ref-doi" placeholder="10.xxxx/..."><div id="ref-doi-fit" style="font-size:11px;margin-top:3px"></div></div>
     <div id="ref-isbn-row" style="display:none"><div class="field-label">ISBN (edition you read)</div><input class="field-input" id="ref-isbn" placeholder="978… — or leave empty and use Find ISBN in Edit later"></div>
     <div class="field-row">
       <div><label style="font-size:11px;cursor:pointer"><input type="checkbox" id="ref-secondary" style="margin-right:4px">Secondary citation (not read directly)</label></div>
@@ -989,6 +998,7 @@
         <label style="font-size:10px;color:var(--muted);cursor:pointer"><input type="checkbox" id="edit-doi-refetch-force" style="margin-right:4px">Override existing</label>
       </div>
       <div style="font-size:10px;color:var(--muted);margin-top:3px"><span id="edit-doi-refetch-status">fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex) · abstract (CrossRef, then OpenAlex)</span> <span id="edit-find-doi-status"></span></div>
+      <div id="edit-doi-fit" style="font-size:11px;margin-top:3px"></div>
       <label style="font-size:10px;color:var(--muted);cursor:pointer;display:block;margin-top:3px"><input type="checkbox" id="edit-doi-none" style="margin-right:4px">No DOI exists for this work (stops the "no DOI" warning)</label>
       <div id="edit-find-doi-results" style="display:none;margin-top:6px;border:1px solid var(--border);border-radius:4px;padding:8px;background:var(--bg);max-height:260px;overflow-y:auto"></div>
     </div>
@@ -1115,6 +1125,11 @@
       </div>
       <div style="font-family:monospace;font-size:10px;color:var(--muted);margin-top:3px">Use <code>//</code> to add project-specific framings: <em>core argument // project-slug: how it serves that project</em></div>
     </div>
+    <details id="edit-merge-box" style="font-size:11px;margin:8px 0" ontoggle="if(this.open)attachRefPicker('edit-merge-with')">
+      <summary style="cursor:pointer;color:var(--muted)">Merge with another reference</summary>
+      <div style="display:flex;gap:8px;margin-top:6px;align-items:flex-start"><div style="flex:1"><input id="edit-merge-with" type="text" class="field-input"></div><button type="button" class="btn-secondary" style="font-size:11px" onclick="mergeWithPicked()">Compare</button></div>
+      <div id="edit-merge-msg" style="color:var(--muted);margin-top:3px">You choose what to keep, field by field, before anything is saved.</div>
+    </details>
     <div class="edit-modal-actions">
       <button class="btn-secondary" onclick="closeEditModal()">Cancel</button>
       <button class="btn-primary" id="edit-save-btn" onclick="saveEdit()">Save</button>
