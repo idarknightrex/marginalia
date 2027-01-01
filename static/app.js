@@ -998,34 +998,36 @@ function setReadingStatus(btn) {
   btn.style.color      = '#fff';
 }
 
+// ── v1.8.45: archived projects and writing ───────────────────────────────────
+// A picker (where something new will go) lists live ones, plus whatever is
+// already picked. A filter (what to look at) lists archived ones too, last.
+// seeds: archive
+const _slugOf = x => x.slug || x.name || (x._filename || '').replace('.md', '');
+const _known = { project: new Map(), writing: new Map() };   // slug -> {label, archived}
+function _remember(kind, items) { _known[kind] = new Map((items || []).map(x => [_slugOf(x), { label: x.label || x.title || _slugOf(x), archived: !!x.archived }])); }
+const _archivedLabel = (kind, slug) => { const k = _known[kind].get(slug); return k && k.archived ? k.label + ' (archived)' : ''; };
+function _opt(v, t) { const o = document.createElement('option'); o.value = v; o.textContent = t; return o; }
+function _fillPicker(sel, items, first, keep, text) {
+  sel.innerHTML = ''; sel.appendChild(_opt('', first)); text = text || (x => x.label || x.title || _slugOf(x));
+  items.forEach(x => { const slug = _slugOf(x); if (!x.archived) sel.appendChild(_opt(slug, text(x))); else if (keep && slug === keep) sel.appendChild(_opt(slug, text(x) + ' (archived)')); });
+  sel.value = keep || ''; if (sel.selectedIndex < 0) sel.value = '';
+}
+function _fillFilter(sel, items, first, text) {
+  const current = sel.value; sel.innerHTML = ''; first.forEach(f => sel.appendChild(_opt(f[0], f[1]))); text = text || (x => x.label || x.title || _slugOf(x));
+  items.filter(x => !x.archived).forEach(x => sel.appendChild(_opt(_slugOf(x), text(x))));
+  const old = items.filter(x => x.archived);
+  if (old.length) { const g = document.createElement('optgroup'); g.label = 'Archived'; old.forEach(x => g.appendChild(_opt(_slugOf(x), text(x)))); sel.appendChild(g); }
+  sel.value = current; if (sel.selectedIndex < 0) sel.value = '';
+}
+
 function populateRefProjectFilter(projects) {
   const sel = document.getElementById('ref-project-filter');
-  if (!sel) return;
-  const current = sel.value;
-  sel.innerHTML = '<option value="">All projects</option><option value="__none__">No project assigned</option>';
-  projects.forEach(p => {
-    const slug = p.slug || p.name || (p._filename || '').replace('.md','');
-    const opt  = document.createElement('option');
-    opt.value       = slug;
-    opt.textContent = (p.label || slug) + ' — ' + slug;
-    sel.appendChild(opt);
-  });
-  if (current) sel.value = current;
+  if (sel) _fillFilter(sel, projects, [['', 'All projects'], ['__none__', 'No project assigned']], p => (p.label || _slugOf(p)) + ' — ' + _slugOf(p));
 }
 
 function populateIngestProjectSelect(projects) {
   const sel = document.getElementById('ingest-project-select');
-  if (!sel) return;
-  const current = sel.value;
-  sel.innerHTML = '<option value="">No project</option>';
-  projects.forEach(p => {
-    const slug = p.slug || p.name || (p._filename || '').replace('.md','');
-    const opt  = document.createElement('option');
-    opt.value       = slug;
-    opt.textContent = (p.label || slug);
-    sel.appendChild(opt);
-  });
-  if (current) sel.value = current;
+  if (sel) _fillPicker(sel, projects, 'No project', sel.value);
 }
 
 // ── updateFilterLabels ────────────────────────────────────────────────────────
@@ -2139,7 +2141,7 @@ function openEditModal(ref, runAnnotate) {
   const _isbnBox = document.getElementById('edit-isbn-results'); if (_isbnBox) { _isbnBox.innerHTML = ''; _isbnBox.style.display = 'none'; }
   setKeywordsHint(ref.source_type);
   const _rfs = document.getElementById('edit-doi-refetch-status');
-  if (_rfs) { _rfs.style.color = 'var(--muted)'; _rfs.textContent = 'fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex) · abstract (CrossRef, then OpenAlex)'; }
+  if (_rfs) { _rfs.style.color = 'var(--muted)'; _rfs.textContent = 'updates the type; fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex) · abstract (CrossRef, then OpenAlex)'; }
   const _dfit = document.getElementById('edit-doi-fit'); if (_dfit) _dfit.textContent = '';
   const _mw = document.getElementById('edit-merge-with'); if (_mw) { _mw.value = ''; document.getElementById('edit-merge-box').open = false; }
   setSelectSafe('edit-status',  ref.verification_status, 'surfaced');
@@ -2197,6 +2199,7 @@ function openEditModal(ref, runAnnotate) {
   const enrichQuery = document.getElementById('edit-enrich-query');
   if (enrichQuery) enrichQuery.value = '';
   document.getElementById('edit-modal').style.display      = 'flex';
+  _editSnap = _editState();   // v1.8.46
   if (runAnnotate) setTimeout(() => annotateInModal(ref._filename), 300);
 }
 function closeEditModal() {
@@ -2529,8 +2532,8 @@ async function doiRefetch(filename, confirm) {
     const data = await res.json();
     if (data.status === 'mismatch') {   // v1.8.44: nothing was filled in
       status.style.color = '#c9a832';
-      status.textContent = '\u26a0 This DOI may be for another work. Nothing was changed.';
-      openDoiCheck(filename, data, () => doiRefetch(filename, true));
+      status.textContent = '\u26a0 Your reference and the DOI differ. Nothing was filled in.'; const _fd = document.getElementById('edit-find-doi-status'); if (_fd && _fd.textContent) _fd.textContent = '\u2713 DOI saved.';
+      openDoiCheck(filename, data);
     } else if (data.status === 'refetched') {
       status.style.color = 'var(--verified)';
       status.textContent = '✓ Updated: ' + data.updated_fields.join(', ');
@@ -2539,6 +2542,8 @@ async function doiRefetch(filename, confirm) {
       await loadRefs();
       const ref = allRefs.find(r => r._filename === filename);
       if (ref) {
+        [['title', 'title'], ['authors', 'authors'], ['isbn', 'isbn'], ['keywords', 'keywords'], ['editors', 'editors'], ['article-number', 'article_number'], ['event-title', 'event_title'], ['event-place', 'event_place'], ['event-date', 'event_date']].forEach(([id, k]) => { const el = document.getElementById('edit-' + id); if (el && data.updated_fields.includes(k)) el.value = ref[k] || ''; });
+        if (data.updated_fields.includes('type')) { setSelectSafe('edit-type', ref.source_type, 'journal'); updateTypeFields('edit'); }
         document.getElementById('edit-journal').value   = ref.journal   || '';
         document.getElementById('edit-volume').value    = ref.volume    || '';
         document.getElementById('edit-issue').value     = ref.issue     || '';
@@ -2683,7 +2688,7 @@ async function argConnectionAutocomplete(textarea) {
   try {
     const res  = await fetch('/api/projects');
     const data = await res.json();
-    const slugs = data.map(p => p.slug || (p._filename || '').replace('.md','')).filter(Boolean);
+    const slugs = data.filter(p => !p.archived).map(_slugOf).filter(Boolean);
     const matches = slugs.filter(s => s.toLowerCase().startsWith(afterSep.toLowerCase()));
     if (!matches.length) { suggestions.style.display = 'none'; return; }
     suggestions.innerHTML = '';
@@ -2749,7 +2754,7 @@ function connAutocomplete(textarea) {
   const current = lines[lines.length - 1].split('|')[0].trim().toLowerCase();
   const box     = document.getElementById('conn-suggestions');
   if (!current || current.length < 1) { box.style.display = 'none'; return; }
-  const matches = _allConns.filter(c => c.startsWith(current));
+  const matches = _allConns.filter(c => c.startsWith(current) && !_archivedLabel('project', c));
   if (!matches.length) { box.style.display = 'none'; return; }
   box.innerHTML = '';
   matches.slice(0,5).forEach(m => {
@@ -2823,18 +2828,10 @@ async function launchPromptFromRef(filename) {
 // ── Project slug autocomplete ─────────────────────────────────────────────────
 async function populateProjectSlugs() {
   try {
-    const res  = await fetch('/api/projects');
-    const data = await res.json();
-    const dl   = document.getElementById('project-slugs-list');
+    const data = await (await fetch('/api/projects')).json(), dl = document.getElementById('project-slugs-list');
+    _remember('project', data);
     if (!dl) return;
-    const projects = Array.isArray(data) ? data : (data.projects || []);
-    dl.innerHTML = projects
-      .map(p => {
-        const slug = p.slug || (p._filename||'').replace('.md','');
-        const label = p.label || slug;
-        return `<option value="${slug}">${label}</option>`;
-      })
-      .join('');
+    dl.innerHTML = ''; data.filter(p => !p.archived).forEach(p => dl.appendChild(_opt(_slugOf(p), p.label || _slugOf(p))));
   } catch(e) {}
 }
 
@@ -2852,7 +2849,8 @@ async function loadProjects() {
   populateSessionScopeSelectors(data);
   populateIngestProjectSelect(data);
   list.innerHTML = '';
-  data.forEach(p => {
+  if (data.every(p => p.archived)) list.appendChild(_el('div', 'text-align:center;padding:24px;color:var(--muted);font-family:monospace;font-size:12px', 'Every project is archived. Add one above, or reactivate one below.'));
+  data.filter(p => !p.archived).forEach(p => {
     const slug  = p.slug || p.name || (p._filename || '').replace('.md','');
     const label = p.label || slug;
     const card  = document.createElement('div');
@@ -2876,7 +2874,8 @@ async function loadProjects() {
     openBtn.textContent = 'Open';
     openBtn.title = 'Writing, notes, references and sessions in this project; move items; Export for Zotero';
     openBtn.onclick = () => openProjectPage(slug, label);
-    rightRow.appendChild(slugChip); rightRow.appendChild(openBtn); rightRow.appendChild(editBtn);
+    const archBtn = _el('button', '', 'Archive'); archBtn.className = 'ref-action'; archBtn.title = 'Put it away. Nothing is deleted or disconnected'; archBtn.onclick = () => archiveProject(p);
+    rightRow.appendChild(slugChip); rightRow.appendChild(openBtn); rightRow.appendChild(editBtn); rightRow.appendChild(archBtn);
     headerRow.appendChild(labelEl); headerRow.appendChild(rightRow);
     const framingEl = document.createElement('div');
     framingEl.style.cssText = 'font-size:12px;color:var(--muted);font-style:italic;margin:6px 0 4px';
@@ -2958,18 +2957,11 @@ async function loadProjects() {
     card.appendChild(refsEl); card.appendChild(phEl); card.appendChild(onionEl); card.appendChild(footerEl);
     list.appendChild(card);
   });
+  _archivedShelf(list, 'projects', data.filter(p => p.archived), p => [p.label || _slugOf(p), [_slugOf(p), p.ref_count ? p.ref_count + ' reference' + (p.ref_count > 1 ? 's' : '') : '']],
+    p => [['Open', () => openProjectPage(_slugOf(p), p.label || _slugOf(p))], ['Reactivate', async () => { const d = await _archivePost('projects', _slugOf(p), { archived: false }); if (d) { await loadProjects(); refreshWritingPicker(); _shelfSay('projects', (p.label || _slugOf(p)) + ' is back' + (d.writing.length ? ', with ' + d.writing.map(w => '\u201c' + w.title + '\u201d').join(', ') : '') + '.'); } }]]);
   // Populate intelligence project filter
   const sel = document.getElementById('intelligence-project-filter');
-  if (sel) {
-    sel.innerHTML = '<option value="">All references</option>';
-    data.forEach(p => {
-      const opt  = document.createElement('option');
-      const slug = p.slug || p.name || p._filename.replace('.md','');
-      opt.value = slug;
-      opt.textContent = (p.label || slug) + ' (' + slug + ')';
-      sel.appendChild(opt);
-    });
-  }
+  if (sel) _fillFilter(sel, data, [['', 'All references']], p => (p.label || _slugOf(p)) + ' (' + _slugOf(p) + ')');
 }
 
 function createProject() {
@@ -3088,10 +3080,12 @@ async function loadWriting() {
     return;
   }
   list.innerHTML = '';
+  _remember('writing', data); refreshWritingPicker(data);
+  if (data.every(w => w.archived)) list.appendChild(_el('div', 'text-align:center;padding:24px;color:var(--muted);font-family:monospace;font-size:12px', 'Every piece is archived. Add one above, or reactivate one below.'));
   // v1.8.31: reference check per piece — APA problems of the refs it cites
   let refcheck = {};
   try { refcheck = await (await fetch('/api/writing/refcheck')).json(); } catch (e) { refcheck = {}; }
-  data.forEach(w => {
+  data.filter(w => !w.archived).forEach(w => {
     const card = document.createElement('div');
     card.style.cssText = 'border:1px solid var(--border);border-radius:6px;padding:14px 16px;margin-bottom:10px;background:var(--surface)';
     const top = document.createElement('div');
@@ -3118,7 +3112,7 @@ async function loadWriting() {
     top.appendChild(editBtn);
     const meta = document.createElement('div');
     meta.style.cssText = 'font-size:11px;font-family:monospace;color:var(--muted)';
-    meta.textContent = (w.slug || '') + (w.project ? ' · ' + w.project : '') + ' · ' + (w.status || 'drafting')
+    meta.textContent = (w.slug || '') + (w.project ? ' · ' + w.project : '') + ' · ' + (w.status || 'drafting') + (w.target ? ' · for ' + w.target : '')
       + (w.text_imported ? ' · text imported ' + new Date(w.text_imported).toLocaleDateString() + (+w.text_versions > 1 ? ' (' + w.text_versions + ' versions)' : '') : ' · no text yet');
     if (w.abstract) {
       const abstractEl = document.createElement('div');
@@ -3130,8 +3124,17 @@ async function loadWriting() {
     }
     const rc = refcheck[w.slug || (w._filename || '').replace(/\.md$/, '')];
     if (rc) card.appendChild(renderWritingRefcheck(rc));
+    const kin = _writingKin(w); if (kin) card.appendChild(kin);
+    const foot = _el('div', 'display:flex;gap:6px;margin-top:8px');
+    [['Use for another target', () => reuseWriting(w), 'A new piece that starts as a copy of this one. This one stays as it is'],
+     ['Archive', async () => { if (await _archivePost('writing', _wslug, { archived: true })) { await loadWriting(); _shelfSay('writing', '\u201c' + (w.title || _wslug) + '\u201d is archived, still marked ' + (w.status || 'drafting') + '.'); } }, 'Put it away. Nothing is deleted or disconnected']]
+      .forEach(([t, f, tip]) => { const b = _el('button', '', t); b.className = 'ref-action'; b.title = tip; b.onclick = f; foot.appendChild(b); });
+    card.appendChild(foot);
     list.appendChild(card);
   });
+  _archivedShelf(list, 'writing', data.filter(w => w.archived), w => [w.title || _slugOf(w), [WRITING_TYPE_LABELS[w.type] || w.type || 'other', w.status === 'archived' ? '' : w.status, w.target ? 'for ' + w.target : '', w.project]],
+    w => [['Open', () => openWritingPanel(_slugOf(w))], ['Use for another target', () => reuseWriting(w)],
+          ['Reactivate', async () => { const d = await _archivePost('writing', _slugOf(w), { archived: false }); if (d) { await loadWriting(); _shelfSay('writing', '\u201c' + (w.title || _slugOf(w)) + '\u201d is back, marked ' + d.piece_status + (w.status === 'archived' ? '. Its earlier status wasn\u2019t kept, so check it in Edit' : '') + '.'); } }]], _writingKin);
 }
 
 // v1.8.31: "this needs attention" grows as a piece cites more references.
@@ -3283,8 +3286,9 @@ async function openWritingPanel(slug, version) {
   if (d.error) { alert(d.error); return; }
   const box = _panel('writing-panel', d.title || slug);
   const meta = document.createElement('div'); meta.style.color = 'var(--muted)';
-  meta.textContent = slug + (d.project ? ' · ' + d.project : '') + (d.version ? ' · text from ' + (d.source || d.version) + (d.imported ? ', imported ' + new Date(d.imported).toLocaleDateString() : '') : ' · no text imported yet');
+  meta.textContent = (d.archived ? 'Archived · ' : '') + slug + (d.project ? ' · ' + d.project : '') + (d.target ? ' · for ' + d.target : '') + (d.version ? ' · text from ' + (d.source || d.version) + (d.imported ? ', imported ' + new Date(d.imported).toLocaleDateString() : '') : ' · no text imported yet');
   box.appendChild(meta);
+  if (d.reuse_of) box.appendChild(_el('div', 'color:var(--muted);margin-top:3px', 'Started from \u201c' + (d.reuse_title || d.reuse_of) + '\u201d' + (d.reuse_target ? ' (for ' + d.reuse_target + ')' : '') + '.'));
   const imp = document.createElement('button');
   imp.className = 'ref-action'; imp.style.marginTop = '6px';
   imp.textContent = d.version ? '📄 Import a newer finished version' : '📄 Import finished text';
@@ -3356,6 +3360,7 @@ async function openWritingPanel(slug, version) {
     });
     sel.onchange = () => openWritingPanel(slug, sel.value);
     vs.appendChild(sel);
+    if (d.versions.length > 1) vs.appendChild(_changesBox(slug, d));
     const det = document.createElement('details'); det.style.marginTop = '6px';
     const sm = document.createElement('summary'); sm.textContent = 'Show the text'; det.appendChild(sm);
     const pre = document.createElement('pre');
@@ -3377,9 +3382,10 @@ async function openProjectPage(slug, label) {
   if (d.error) { alert(d.error); return; }
   const box = _panel('project-panel', label || slug);
   const sub = document.createElement('div'); sub.style.color = 'var(--muted)';
-  sub.textContent = slug + ' · ' + d.writing.length + ' writing · ' + d.notes.length + ' notes · ' + d.refs.length + ' references · ' + d.sessions.length + ' sessions';
+  const _pa = (projects.find(p => _slugOf(p) === slug) || {}).archived;
+  sub.textContent = (_pa ? 'Archived · ' : '') + slug + ' · ' + d.writing.length + ' writing · ' + d.notes.length + ' notes · ' + d.refs.length + ' references · ' + d.sessions.length + ' sessions';
   box.appendChild(sub);
-  const slugs = projects.map(p => p.slug || (p._filename || '').replace('.md', '')).filter(Boolean);
+  const slugs = projects.filter(p => !p.archived).map(_slugOf).filter(Boolean);
   const mover = (current, onMove) => {
     const sel = document.createElement('select');
     sel.style.cssText = 'font-family:monospace;font-size:9px;margin-left:6px';
@@ -3407,7 +3413,7 @@ async function openProjectPage(slug, label) {
     const a = document.createElement('a'); a.href = '#'; a.textContent = w.title;
     a.onclick = (e) => { e.preventDefault(); document.getElementById('project-panel').remove(); openWritingPanel(w.slug); };
     row.appendChild(a);
-    row.appendChild(document.createTextNode(' · ' + (w.status || '') + (w.text_imported ? ' · text ' + new Date(w.text_imported).toLocaleDateString() : ' · no text yet')));
+    row.appendChild(document.createTextNode(' · ' + (w.archived ? 'archived · ' : '') + (w.status || '') + (w.target ? ' · for ' + w.target : '') + (w.text_imported ? ' · text ' + new Date(w.text_imported).toLocaleDateString() : ' · no text yet')));
     row.appendChild(mover(slug, (to) => put('/api/writing/' + encodeURIComponent(w.slug), 'PUT', { project: to })));
     ws.appendChild(row);
   });
@@ -3452,7 +3458,10 @@ function openWritingEdit(w) {
   document.getElementById('writing-edit-slug').value     = w.slug || _editingWritingSlug;
   document.getElementById('writing-edit-type').value     = w.type || 'other';
   document.getElementById('writing-edit-project').value  = w.project || '';
-  document.getElementById('writing-edit-status').value   = w.status || 'drafting';
+  const st = document.getElementById('writing-edit-status'); [...st.options].filter(o => o.value === 'archived').forEach(o => o.remove());
+  if (w.status === 'archived') st.appendChild(_opt('archived', 'Archived'));   // v1.8.45: the old label; Archive is a button now
+  st.value = w.status || 'drafting';
+  document.getElementById('writing-edit-target').value   = w.target || '';
   document.getElementById('writing-edit-abstract').value = w.abstract || '';
   document.getElementById('writing-edit-modal').style.display = 'flex';
 }
@@ -3472,6 +3481,7 @@ async function saveWritingEdit() {
       type:     document.getElementById('writing-edit-type').value,
       project:  document.getElementById('writing-edit-project').value.trim(),
       status:   document.getElementById('writing-edit-status').value,
+      target:   document.getElementById('writing-edit-target').value.trim(),
       abstract: document.getElementById('writing-edit-abstract').value.trim(),
     })
   });
@@ -3791,16 +3801,7 @@ async function populateIntelWritingFilter() {
   try {
     const res  = await fetch('/api/writing');
     const data = await res.json();
-    wSel.innerHTML = '<option value="">All writing</option>';
-    if (Array.isArray(data)) {
-      data.forEach(w => {
-        const slug = w.slug || (w._filename || '').replace('.md','');
-        const opt  = document.createElement('option');
-        opt.value       = slug;
-        opt.textContent = w.title || slug;
-        wSel.appendChild(opt);
-      });
-    }
+    if (Array.isArray(data)) _fillFilter(wSel, data, [['', 'All writing']]);
   } catch(e) {}
 }
 
@@ -3813,28 +3814,10 @@ async function loadIntelligenceProjects() {
   const writings = await writRes.json();
 
   const sel  = document.getElementById('intelligence-project-filter');
-  if (sel) {
-    sel.innerHTML = '<option value="">All projects</option>';
-    projects.forEach(p => {
-      const opt  = document.createElement('option');
-      const slug = p.slug || p.name || (p._filename || '').replace('.md','');
-      opt.value       = slug;
-      opt.textContent = (p.label || slug);
-      sel.appendChild(opt);
-    });
-  }
+  if (sel) _fillFilter(sel, projects, [['', 'All projects']]);
 
   const wSel = document.getElementById('intelligence-writing-filter');
-  if (wSel && Array.isArray(writings)) {
-    wSel.innerHTML = '<option value="">All writing</option>';
-    writings.forEach(w => {
-      const opt  = document.createElement('option');
-      const slug = w.slug || (w._filename || '').replace('.md','');
-      opt.value       = slug;
-      opt.textContent = w.title || slug;
-      wSel.appendChild(opt);
-    });
-  }
+  if (wSel && Array.isArray(writings)) _fillFilter(wSel, writings, [['', 'All writing']]);
 
   loadIntelSessionList();
 }
@@ -5080,7 +5063,7 @@ async function loadResearcherContext() {
 }
 function _projectLabel(slug) {
   const o = [...(document.getElementById('session-project-select')?.options || [])].find(x => x.value === slug);
-  return o ? o.textContent : slug;
+  return o ? o.textContent : (_known.project.get(slug) || {}).label || slug;
 }
 function toggleResearcherContextEdit() {
   const edit = document.getElementById('researcher-context-edit');
@@ -5372,15 +5355,7 @@ async function saveSynthesisToProject() {
 
 function populateSynthProjectDropdown(projects) {
   const sel = document.getElementById('synth-save-project');
-  if (!sel) return;
-  sel.innerHTML = '<option value="">Save to project\u2026</option>';
-  projects.forEach(p => {
-    const slug = p.slug || p.name || (p._filename || '').replace('.md','');
-    const opt  = document.createElement('option');
-    opt.value       = slug;
-    opt.textContent = p.label || slug;
-    sel.appendChild(opt);
-  });
+  if (sel) _fillPicker(sel, projects, 'Save to project\u2026', '');
 }
 
 
@@ -5789,17 +5764,7 @@ async function deleteNote(filename, btn) {
 
 function populateNoteProjectFilter(projects) {
   const sel = document.getElementById('note-project-filter');
-  if (!sel) return;
-  const current = sel.value;
-  sel.innerHTML = '<option value="">All projects</option>';
-  projects.forEach(p => {
-    const slug = p.slug || p.name || (p._filename || '').replace('.md','');
-    const opt  = document.createElement('option');
-    opt.value       = slug;
-    opt.textContent = p.label || slug;
-    sel.appendChild(opt);
-  });
-  if (current) sel.value = current;
+  if (sel) _fillFilter(sel, projects, [['', 'All projects']]);
 }
 
 function populateSessionScopeSelectors(projects) {
@@ -5809,17 +5774,8 @@ function populateSessionScopeSelectors(projects) {
   const wSel = document.getElementById('session-writing-select');
   if (!pSel) return;
   const curP = pSel.value, curW = wSel ? wSel.value : '';
-  pSel.innerHTML = '<option value="">No project</option>';
-  projects.forEach(p => {
-    const slug = p.slug || (p._filename || '').replace('.md','');
-    const opt  = document.createElement('option');
-    opt.value       = slug;
-    opt.textContent = p.label || slug;
-    pSel.appendChild(opt);
-  });
-  if (curP) {
-    pSel.value = curP;
-  } else {
+  _remember('project', projects); _fillPicker(pSel, projects, 'No project', curP);
+  if (!curP) {
     // No prior selection — apply saved default project if any
     fetch('/api/settings').then(r => r.json()).then(s => {
       if (s.default_project) { pSel.value = s.default_project; loadResearcherContext(); }
@@ -5829,20 +5785,13 @@ function populateSessionScopeSelectors(projects) {
   loadWritingForScope(wSel, curW);
 }
 
+const _writShort = w => (w.title || _slugOf(w)).slice(0, 40) + (w.target ? ' \u2192 ' + w.target.slice(0, 24) : '');   // two versions of a proposal share a title
 async function loadWritingForScope(sel, preserve) {
   if (!sel) return;
   try {
     const res  = await fetch('/api/writing');
     const data = await res.json();
-    sel.innerHTML = '<option value="">No writing element</option>';
-    data.forEach(w => {
-      const slug = w.slug || (w._filename || '').replace('.md','');
-      const opt  = document.createElement('option');
-      opt.value       = slug;
-      opt.textContent = (w.title || slug).slice(0, 40);
-      sel.appendChild(opt);
-    });
-    if (preserve) sel.value = preserve;
+    _remember('writing', data); _fillPicker(sel, data, 'No writing element', preserve, _writShort);
   } catch(e) {}
 }
 
@@ -5914,16 +5863,8 @@ const _scopeReady = (async () => {
     }
     // Writing selector loads independently — not gated on projects existing
     const wSel = document.getElementById('session-writing-select');
-    if (wSel && writings.length) {
-      wSel.innerHTML = '<option value="">No writing element</option>';
-      writings.forEach(w => {
-        const slug = w.slug || (w._filename || '').replace('.md','');
-        const opt  = document.createElement('option');
-        opt.value       = slug;
-        opt.textContent = (w.title || slug).slice(0, 40);
-        wSel.appendChild(opt);
-      });
-    }
+    _remember('project', projects); _remember('writing', writings);
+    if (wSel && writings.length) _fillPicker(wSel, writings, 'No writing element', wSel.value, _writShort);
   } catch(e) {}
 })();
 
@@ -6332,15 +6273,7 @@ async function openSettingsModal() {
       try {
         const pr = await fetch('/api/projects');
         const ps = await pr.json();
-        defProj.innerHTML = '<option value="">No default</option>';
-        ps.forEach(p => {
-          const slug = p.slug || p.name || (p._filename||'').replace('.md','');
-          const opt  = document.createElement('option');
-          opt.value = slug;
-          opt.textContent = (p.label || slug);
-          defProj.appendChild(opt);
-        });
-        defProj.value = data.default_project || '';
+        _fillPicker(defProj, ps, 'No default', data.default_project || '');
       } catch(e) {}
     }
   } catch(e) {}
@@ -7904,7 +7837,7 @@ function renderRefDetails(ref, el) {
   head('Citation data');
   row('cite key', '@' + (ref.export_key || ''));
   row('also exports as', String(ref.cite_key_aliases || '').split(/[,\s]+/).filter(Boolean).map(k => '@' + k).join(', '));
-  row('type', [ref.source_type, ref.genre].filter(Boolean).join(' · '));
+  row('type', [ref.source_type === 'journal' ? 'journal article' : ref.source_type, ref.genre].filter(Boolean).join(' · '));
   row('year', ref.year);
   row('journal / container', ref.journal);
   row('volume · issue', [ref.volume, ref.issue ? '(' + ref.issue + ')' : ''].filter(Boolean).join(' '));
@@ -8046,7 +7979,7 @@ function _clearLine() {
 }
 function _readLine() {
   const slot = id => _lv(id).replace(/^@/, '').trim();
-  const known = k => !(allRefs || []).length || allRefs.some(r => r.export_key === k || r._filename === k) || (_libState.matches || []).some(m => m.key === k)
+  const known = k => !(allRefs || []).length || !!_refByKey(k) || allRefs.some(r => r._filename === k) || (_libState.matches || []).some(m => m.key === k)
     || (_libState.phd || []).concat(_phAll || []).some(p => [p.name].concat(p.also || []).some(n => n.toLowerCase() === k.toLowerCase()));   // v1.8.40
   if (_lv('line-kind') === 'read') {
     const data = { form: 'read', a: slot('line-a'), x: _lv('line-x'), y: _lv('line-y') };
@@ -8258,7 +8191,7 @@ function attachLookup(input, mode) {
   const holder = _el('div', 'position:relative'), st = _el('div', 'font-size:10px;color:var(--muted);margin-top:2px');
   const dd = _el('div', 'position:absolute;left:0;right:0;top:0;z-index:60;background:var(--bg);border:1px solid var(--border);border-radius:4px;max-height:220px;overflow-y:auto;display:none;font-size:11px');
   dd.className = 'lookup-list'; st.className = 'lookup-state'; holder.appendChild(dd); input.insertAdjacentElement('afterend', holder); if (mode !== 'at') holder.insertAdjacentElement('afterend', st);
-  const slugs = () => [...(document.getElementById('session-project-select')?.options || [])].filter(o => o.value).map(o => ({ v: o.value, t: o.textContent }));
+  const slugs = () => [...(document.getElementById('session-project-select')?.options || [])].filter(o => o.value && !_archivedLabel('project', o.value)).map(o => ({ v: o.value, t: o.textContent }));
   const keyOf = r => r.export_key || r.cite_key || '';
   let hits = [], span = null;
   const piece = () => {   // the part under the cursor, and where it sits
@@ -8288,7 +8221,8 @@ function attachLookup(input, mode) {
     if (mode === 'at') return;
     st.innerHTML = '';
     input.value.split(',').map(x => x.trim().replace(/^@/, '')).filter(Boolean).forEach(k => {
-      const r = mode === 'projects' ? slugs().find(p => p.v === k) : (allRefs || []).find(x => x.export_key === k || x.cite_key === k);
+      const old = mode === 'projects' && _archivedLabel('project', k);
+      const r = mode === 'projects' ? slugs().find(p => p.v === k) || (old ? { v: k, t: old } : null) : _refByKey(k);
       if (!r && input === document.activeElement) return;
       const e = _el('div', r ? '' : 'color:#c9a832', r ? '\u2192 ' + (mode === 'projects' ? r.t : _refLabel(r)) : '\u26a0 ' + k + ': ' + (mode === 'projects' ? 'no project has this slug' : 'no reference has this key')); st.appendChild(e);
     });
@@ -8729,7 +8663,7 @@ function _applyModels(list) {   // returns the ones that can't be used now
 // start ticked? Not when a past session is reopened.
 async function _applyState(s, autotick) {
   const lib = s.lib || {}, set = x => new Set(x || []), inp = _el$('prompt-input'), miss = [];
-  const pick = (id, v, what) => { const e = _el$(id); if (!e) return; if ([...e.options].some(o => o.value === String(v || ''))) e.value = String(v || ''); else { e.value = ''; miss.push(what + ' \u201c' + v + '\u201d is gone'); } };
+  const pick = (id, v, what) => { const e = _el$(id); if (!e) return; if ([...e.options].some(o => o.value === String(v || ''))) e.value = String(v || ''); else if (_archivedLabel(id.includes('writing') ? 'writing' : 'project', v) && id.startsWith('session-')) { e.appendChild(_opt(v, _archivedLabel(id.includes('writing') ? 'writing' : 'project', v))); e.value = v; } else { e.value = ''; miss.push(what + ' \u201c' + v + '\u201d is gone'); } };
   clearTimeout(_libTimer); _lineSentFor = null; _draft.sent = null;
   pick('session-project-select', s.project, 'the project'); pick('session-writing-select', s.writing, 'the writing piece');
   if (s.length !== null && s.length !== undefined && s.length !== '') pick('output-length-select', s.length, 'the length');
@@ -8784,6 +8718,7 @@ async function reopenSession(filename) {
                      seen: have.concat(no).map(r => r.file), phOn: live.map(p => p.id), phTouched: live.map(p => p.id).concat(d.phduffins_declined), phSeen: live.map(p => p.id).concat(d.phduffins_declined), phThen: then } };
   _el$('session-view-modal')?.remove(); showView('prompt', document.querySelector('.nav-btn[onclick*="prompt"]'));
   const miss = await _applyState(s, false), seen = new Set(s.lib.seen), list = a => a.join(', ');
+  [['project', d.project], ['writing', d.writing]].forEach(([k, v]) => { if (_archivedLabel(k, v)) notes.push((k === 'project' ? 'Its project, ' : 'Its writing piece, ') + _known[k].get(v).label + ', is archived. It still works here; pick another if this belongs elsewhere now'); });
   notes.push(...miss.map(m => m + '; nothing is picked instead'));
   if (d.why) notes.push('Your line then: ' + d.why.replace(/\s+/g, ' ').slice(0, 300));
   const gone = d.refs.filter(r => !r.file), ed = have.filter(r => r.edited), extra = (_libState.matches || []).filter(m => !seen.has(m.file) && !m.stub);
@@ -8843,8 +8778,8 @@ document.querySelectorAll('[data-self-url]').forEach(e => { e.textContent = loca
 // ── v1.8.44: is this DOI for this work? ──────────────────────────────────────
 // Both works side by side. Nothing is written until a button is clicked.
 // seeds: doi-check
-async function openDoiCheck(filename, data, goAhead) {
-  const box = _overlay('doi-check-overlay', 'Is this DOI for this work?'), host = _el('div', '', 'Looking it up\u2026'); box.appendChild(host);
+async function openDoiCheck(filename, data) {
+  const box = _overlay('doi-check-overlay', 'This reference and its DOI'), host = _el('div', '', 'Looking it up\u2026'); box.appendChild(host);
   let d = data;
   if (!d) {
     try { const r = await fetch('/api/references/' + encodeURIComponent(filename) + '/doi-check'); d = await r.json(); if (!r.ok) throw new Error(d.error); }
@@ -8859,30 +8794,54 @@ async function openDoiCheck(filename, data, goAhead) {
   line('title', d.yours.title, d.theirs.title, d.why.includes('title'));
   line('authors', d.yours.authors || d.yours.editors, d.theirs.authors || d.theirs.editors, d.why.includes('author'));
   line('year', d.yours.year, d.theirs.year, d.why.includes('year'));
-  line('journal', d.yours.journal, d.theirs.journal); line('type', d.yours.source_type, d.theirs.source_type);
-  const ticks = [];
-  if (d.took.length && d.why.length) {
-    host.appendChild(_el('div', 'font-size:11px;margin-top:10px', 'If the DOI is wrong, these may have come with it. Ticked ones are emptied too:'));
-    d.took.forEach(t => { const l = _el('label', 'display:block;font-size:11px;cursor:pointer;margin-top:3px'), cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = t.tick; cb.style.marginRight = '5px'; l.appendChild(cb); l.appendChild(document.createTextNode(t.field.replace('_', ' ') + ': ' + t.value.slice(0, 160) + (t.value.length > 160 ? '\u2026' : ''))); l.appendChild(_el('span', 'color:var(--muted)', '  (' + t.note + ')')); host.appendChild(l); ticks.push([cb, t.field]); });
-  }
-  const foot = _el('div', 'display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center'), msg = _el('span', 'font-size:11px;color:var(--muted)');
-  const btn = (t, f) => { const b = _el('button', 'font-size:11px', t); b.className = 'btn-secondary'; b.onclick = f; foot.appendChild(b); return b; };
-  const post = async (body) => { const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }), j = await r.json(); if (!r.ok) throw new Error(j.error || 'not saved'); return j; };
-  const after = async () => {
-    await loadReferences();
-    if (_auditData.length) runLibraryAudit();
-    if (document.getElementById('doi-all-out')) pollDoiAll();
-    if (editingFilename === filename) { const r = (allRefs || []).find(x => x._filename === filename); if (r) openEditModal(r); }   // so a later Save doesn't put the old values back
-    close();
+  line('journal', d.yours.journal, d.theirs.journal); const _tn = t => t === 'journal' ? 'journal article' : t; line('type', _tn(d.yours.source_type), _tn(d.theirs.source_type));
+  const close2 = () => close(), foot = _el('div', 'display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center'), msg = _el('span', 'font-size:11px;color:#c9a832');
+  const btn = (t, f, cls) => { const b = _el('button', 'font-size:11px', t); b.className = cls || 'btn-secondary'; b.onclick = f; foot.appendChild(b); return b; };
+  const tickRow = (into, t, f, on, note) => { const l = _el('label', 'display:block;cursor:pointer;margin-top:3px'), cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = on; cb.style.marginRight = '5px'; cb.dataset.field = f; l.appendChild(cb); l.appendChild(document.createTextNode(t)); if (note) l.appendChild(_el('span', 'color:var(--muted)', '  (' + note + ')')); into.appendChild(l); };
+  if (!d.why.length) { btn('Close', close2); host.appendChild(foot); return; }
+  // v1.8.46: one question, yes / no / cancel (Raj). The ticks are folded away.
+  const name = f => ({ source_type: 'type', article_number: 'article number', original_year: 'original year', event_title: 'event', event_place: 'event place', event_date: 'event dates', isbn: 'ISBN', cite_key: 'cite key' }[f] || f);
+  const both = l => l.filter(Boolean).join(' '), typed = t => t === 'journal' ? 'journal article' : t === 'chapter' ? 'book chapter' : t, rekey = d.plan.find(p => p.field === 'cite_key'), ver = both([d.theirs.year, d.theirs.source_type === 'other' ? '' : typed(d.theirs.source_type)]);
+  const cut = t => t.length > 160 ? t.slice(0, 160) + '\u2026' : t;
+  host.appendChild(_el('div', 'font-size:14px;font-weight:bold;margin-top:14px', 'Use the DOI\u2019s details for this reference?'));
+  const gone = d.took.filter(p => p.tick).map(p => name(p.field) + ' ' + cut(p.value).slice(0, 40));
+  const says = _el('div', 'font-size:11px;line-height:1.6;margin-top:4px');
+  [['Yes', both(['it becomes the ' + (ver || 'DOI\u2019s') + (ver ? '.' : ' version.'), rekey ? 'Its cite key becomes @' + rekey.new + ', and @' + rekey.old + ' keeps working in Zettlr. Notes, keywords and connections stay.' : 'Cite key, notes, keywords and connections stay.', d.pdf ? 'So does the attached PDF; check it\u2019s this version.' : '', d.passages ? 'Copied passages keep their page numbers.' : ''])],
+   ['No', 'the DOI comes out' + (gone.length ? ', and so does what came with it: ' + gone.join(', ') + '. The rest of yours stays.' : '. Yours stays as it is.')], ['Cancel', 'nothing changes.']]
+    .forEach(([k, t]) => { const r = _el('div', ''); r.appendChild(_el('b', '', k + ': ')); r.appendChild(document.createTextNode(t)); says.appendChild(r); });
+  host.appendChild(says);
+  const save = async (action, box) => {
+    const editing = editingFilename === filename, fields = box ? [...box.querySelectorAll('input:checked')].map(x => x.dataset.field) : [];
+    if (action === 'use' && !fields.length) { msg.textContent = 'Nothing is ticked under Details.'; return; }
+    if (editing && _editTouched() && !window.confirm('This reloads the Edit form. Anything you typed there and haven\u2019t saved is lost. Go on?')) return;
+    const all = [...foot.querySelectorAll('button')]; all.forEach(b => { b.disabled = true; }); msg.textContent = '';
+    try {
+      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, fields, doi: d.doi }) }), j = await r.json(); if (!r.ok) throw new Error(j.error || 'not saved');
+      await loadReferences();
+      if (_auditData.length) runLibraryAudit();
+      if (document.getElementById('doi-all-out')) pollDoiAll();
+      const ref = (allRefs || []).find(x => x._filename === filename);
+      if (editing && ref) {   // so a later Save doesn't put the old values back
+        openEditModal(ref); const st = document.getElementById('edit-doi-refetch-status');
+        if (st) { st.style.color = 'var(--verified)'; st.textContent = '\u2713 Saved. ' + ({ use: 'Updated from the DOI: ' + (j.updated || []).map(name).join(', '), clear: 'The DOI is out', ok: 'Your details and the DOI stay' })[action] + '.'; }
+      }
+      close();
+    } catch (e) { msg.textContent = e.message; all.forEach(b => { b.disabled = false; }); }
   };
-  if (d.why.length) {
-    btn('Wrong DOI: take it out', async () => {
-      if (editingFilename === filename && !window.confirm('This reloads the Edit form. Anything you typed there and haven\u2019t saved is lost. Go on?')) return;
-      try { await post({ action: 'clear', fields: ticks.filter(t => t[0].checked).map(t => t[1]) }); await after(); } catch (e) { msg.textContent = e.message; } });
-    btn(goAhead ? 'Same work: go ahead' : 'Same work: keep it', async () => { if (goAhead) { close(); goAhead(); return; } try { await post({ action: 'ok' }); await after(); } catch (e) { msg.textContent = e.message; } });
-  }
-  btn(d.why.length ? 'Leave it for now' : 'Close', close); foot.appendChild(msg); host.appendChild(foot);
+  const more = _el('details', 'margin-top:12px;font-size:11px'), sm = _el('summary', 'cursor:pointer;color:var(--muted)', 'Details'), yes = _el('div', ''), no = _el('div', '');
+  more.appendChild(sm); yes.appendChild(_el('div', 'margin-top:6px;font-weight:bold', 'Yes changes:'));
+  d.plan.forEach(p => tickRow(yes, name(p.field) + ': ' + (!p.new ? 'emptied (was ' + cut(p.old) + ')' : cut(p.new) + (p.old && p.field !== 'title' ? ' (was ' + cut(p.old) + ')' : '')), p.field, p.tick, p.note)); more.appendChild(yes);
+  if (d.took.length) { no.appendChild(_el('div', 'margin-top:8px;font-weight:bold', 'No also empties these, which may have come with the DOI:')); d.took.forEach(p => tickRow(no, name(p.field) + ': ' + cut(p.value), p.field, p.tick, p.note)); more.appendChild(no); }
+  const keep = _el('a', 'display:inline-block;margin-top:8px;color:var(--accent);cursor:pointer', 'Keep mine and the DOI, and stop asking'); keep.onclick = () => save('ok'); more.appendChild(keep);
+  btn('Yes', () => save('use', yes), 'btn-primary'); btn('No', () => save('clear', no)); btn('Cancel', close2); foot.appendChild(msg); host.appendChild(foot); host.appendChild(more);
 }
+// A reference by any key it answers to: its own, or an older one kept working.
+const _refByKey = k => k ? (allRefs || []).find(x => x.export_key === k || x.cite_key === k) || (allRefs || []).find(x => String(x.cite_key_aliases || '').split(/[,\s]+/).includes(k)) : undefined;
+// Has anything in the Edit form been typed since it was filled in? (A typed DOI is saved before the check.)
+let _editSnap = '';
+const _editState = () => JSON.stringify([...document.querySelectorAll('#edit-modal [id^="edit-"]')].filter(e => /^(INPUT|TEXTAREA|SELECT)$/.test(e.tagName) && !/^edit-(doi|doi-refetch-force|find-doi|enrich-query|merge-with)/.test(e.id))
+  .map(e => [e.id, e.type === 'checkbox' ? e.checked : e.value]).concat([document.querySelector('.reading-status-btn.active')?.dataset.value, readPassageEditor()]));
+function _editTouched() { return _editState() !== _editSnap; }
 // As typed in Edit or Add: a line under the box, nothing saved.
 async function doiFits(pre, outId) {
   const v = id => (document.getElementById(pre + id) || {}).value || '', out = document.getElementById(outId), doi = v('doi').trim(); if (!out) return;
@@ -8910,8 +8869,119 @@ async function pollDoiAll() {
 // Merge with a reference the duplicate check did not catch
 function mergeWithPicked() {
   const k = document.getElementById('edit-merge-with').value.trim().replace(/^@/, ''), m = document.getElementById('edit-merge-msg');
-  const r = (allRefs || []).find(x => k && (x.export_key === k || x.cite_key === k));
+  const r = _refByKey(k);
   m.textContent = !r ? 'Pick a reference first.' : r._filename === editingFilename ? 'That is this reference.' : ''; if (!r || r._filename === editingFilename) return;
   if (!window.confirm('This closes the Edit form. Anything you typed there and haven\u2019t saved is lost. Go on?')) return;
   const f = editingFilename; closeEditModal(); openMerge(f, r._filename, f);
+}
+
+// ── v1.8.45: Archive, Reactivate, use for another target ─────────────────────
+// seeds: archive
+async function _archivePost(kind, slug, body) {
+  try {
+    const r = await fetch('/api/' + kind + '/' + encodeURIComponent(slug) + '/archive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }), d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'not saved');
+    return d;
+  } catch (e) { alert('Not changed: ' + e.message); return null; }
+}
+function _shelfSay(kind, text) { const l = document.getElementById(kind === 'projects' ? 'project-list' : 'writing-list'); if (!l) return; document.getElementById('shelf-say')?.remove(); const d = _el('div', 'font-family:monospace;font-size:11px;color:var(--muted);margin-bottom:8px', text); d.id = 'shelf-say'; d.setAttribute('role', 'status'); l.prepend(d); }
+const _shelfOpen = {};
+function _archivedShelf(list, kind, items, words, actions, more) {
+  if (!items.length) return;
+  const d = _el('details', 'margin-top:16px;border-top:1px solid var(--border);padding-top:8px'), sm = _el('summary', 'cursor:pointer;font-family:monospace;font-size:11px;color:var(--muted)', 'Archived (' + items.length + ')');
+  d.id = 'shelf-' + kind; d.open = !!_shelfOpen[kind]; d.ontoggle = () => { _shelfOpen[kind] = d.open; }; d.appendChild(sm);
+  items.slice().sort((a, b) => String(b.archived_at || '').localeCompare(String(a.archived_at || ''))).forEach(x => {
+    const row = _el('div', 'padding:8px 0;border-bottom:1px solid var(--border)'), top = _el('div', 'display:flex;gap:6px;align-items:baseline;flex-wrap:wrap'), [name, bits] = words(x);
+    top.appendChild(_el('span', 'flex:1;min-width:180px;font-family:Georgia,serif;font-size:13px', name));
+    actions(x).forEach(([t, f]) => { const b = _el('button', '', t); b.className = 'ref-action'; b.onclick = f; top.appendChild(b); });
+    row.appendChild(top);
+    row.appendChild(_el('div', 'font-family:monospace;font-size:10px;color:var(--muted)', bits.concat(x.archived_at ? 'archived ' + new Date(x.archived_at).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' }) : 'archived').filter(Boolean).join(' \u00b7 ')));
+    const m = more && more(x); if (m) row.appendChild(m);
+    d.appendChild(row);
+  });
+  list.appendChild(d);
+}
+function refreshWritingPicker(data) {
+  const sel = document.getElementById('session-writing-select'); if (!sel) return;
+  if (data) _fillPicker(sel, data, 'No writing element', sel.value, _writShort); else loadWritingForScope(sel, sel.value);
+}
+async function archiveProject(p) {
+  const slug = _slugOf(p), box = _overlay('archive-overlay', 'Archive ' + (p.label || slug) + '?');
+  box.appendChild(_el('div', 'font-size:12px;line-height:1.5', 'It moves to Archived at the bottom of Projects and leaves the pickers. Its notes, references, writing and sessions stay connected, search still finds them, and its sources can still come up in a prompt. Reactivate brings it back.'));
+  let w = []; try { w = (await (await fetch('/api/writing')).json()).filter(x => x.project === slug && !x.archived); } catch (e) {}
+  const ticks = [];
+  if (w.length) {
+    box.appendChild(_el('div', 'font-size:12px;margin-top:10px', 'Archive its writing too? What goes with it comes back with it.'));
+    w.forEach(x => { const l = _el('label', 'display:block;font-size:12px;cursor:pointer;margin-top:4px'), cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = true; cb.style.marginRight = '6px'; l.appendChild(cb); l.appendChild(document.createTextNode((x.title || _slugOf(x)) + ' (' + [x.status || 'drafting', x.target ? 'for ' + x.target : ''].filter(Boolean).join(', ') + ')')); box.appendChild(l); ticks.push([cb, _slugOf(x)]); });
+  }
+  const foot = _el('div', 'display:flex;gap:8px;margin-top:14px'), go = _el('button', 'font-size:11px', 'Archive'), no = _el('button', 'font-size:11px', 'Cancel');
+  go.className = 'btn-primary'; no.className = 'btn-secondary'; no.onclick = () => document.getElementById('archive-overlay').remove();
+  go.onclick = async () => {
+    go.disabled = true;
+    const d = await _archivePost('projects', slug, { archived: true, writing: ticks.filter(t => t[0].checked).map(t => t[1]) });
+    if (!d) { go.disabled = false; return; }
+    document.getElementById('archive-overlay').remove();
+    // the prompt bar lets go of it, unless you are in the middle of a prompt there
+    const gone = new Set(d.writing.map(x => x.slug)), ps = document.getElementById('session-project-select'), ws = document.getElementById('session-writing-select');
+    if (!_unsent()) { if (ps && ps.value === slug) ps.value = ''; if (ws && gone.has(ws.value)) ws.value = ''; }
+    await loadProjects(); refreshWritingPicker(); populateProjectSlugs(); loadResearcherContext(); updateFramingPreview();
+    _shelfSay('projects', (p.label || slug) + ' is archived' + (d.writing.length ? ', with ' + d.writing.length + ' writing piece' + (d.writing.length > 1 ? 's' : '') : '') + '.' + (d.note ? ' ' + d.note : ''));
+  };
+  foot.appendChild(go); foot.appendChild(no); box.appendChild(foot);
+}
+// Where a piece came from, and where else it went
+function _writingKin(w) {
+  const bits = [];
+  if (w.reuse_of) bits.push(['Started from ', w.reuse_of, w.reuse_title || w.reuse_of, '']);
+  (w.reused_in || []).forEach(x => bits.push(['Also used for ', x.slug, x.target || x.title, '']));
+  if (!bits.length) return null;
+  const d = _el('div', 'font-family:monospace;font-size:10px;color:var(--muted);margin-top:4px');
+  bits.forEach(([pre, slug, name], i) => { if (i) d.appendChild(document.createTextNode(' \u00b7 ')); d.appendChild(document.createTextNode(pre)); const a = _el('a', 'color:var(--accent);cursor:pointer', name); if (pre !== 'Started from ' || w.reuse_title) a.onclick = () => openWritingPanel(slug); d.appendChild(a); });
+  return d;
+}
+async function reuseWriting(w) {
+  const slug = _slugOf(w), box = _overlay('reuse-overlay', 'Use for another target'), IN = 'width:100%;box-sizing:border-box;font-size:12px;padding:5px 7px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:3px';
+  box.appendChild(_el('div', 'font-size:12px;line-height:1.5', 'Makes a new piece that starts with this one\u2019s text, citations, sections and linked notes. \u201c' + (w.title || slug) + '\u201d stays as it is' + (w.target ? ', marked for ' + w.target : '') + '.'));
+  const add = (label, hint, el) => { box.appendChild(_el('div', 'font-size:11px;font-weight:bold;margin-top:10px', label)); if (hint) box.appendChild(_el('div', 'font-size:10px;color:var(--muted);margin-bottom:2px', hint)); box.appendChild(el); return el; };
+  const target = add('Where is it going?', 'A funder, journal, conference or year, so you can tell the two apart.', _el('input', IN)); target.id = 'reuse-target';
+  const title = add('Title', '', _el('input', IN)); title.id = 'reuse-title'; title.value = w.title || '';
+  const sel = add('Project', _archivedLabel('project', w.project) ? 'The project it came from is archived. Pick the one this belongs to now, or leave it there.' : '', _el('select', IN)); sel.id = 'reuse-project';
+  try { const ps = await (await fetch('/api/projects')).json(); _remember('project', ps); _fillPicker(sel, ps, 'No project', w.project || ''); } catch (e) {}
+  const foot = _el('div', 'display:flex;gap:8px;margin-top:14px;align-items:center'), go = _el('button', 'font-size:11px', 'Make the new piece'), no = _el('button', 'font-size:11px', 'Cancel'), msg = _el('span', 'font-size:11px;color:#c9a832');
+  go.className = 'btn-primary'; no.className = 'btn-secondary'; no.onclick = () => document.getElementById('reuse-overlay').remove();
+  go.onclick = async () => {
+    if (!target.value.trim() && title.value.trim() === (w.title || '').trim()) { msg.textContent = 'Say where it is going, or change the title, so you can tell them apart.'; target.focus(); return; }
+    go.disabled = true; msg.textContent = '';
+    try {
+      const r = await fetch('/api/writing/' + encodeURIComponent(slug) + '/reuse', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: title.value.trim(), target: target.value.trim(), project: sel.value }) }), d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'not made');
+      document.getElementById('reuse-overlay').remove(); await loadWriting();
+      _shelfSay('writing', '\u201c' + d.title + '\u201d is ready' + (target.value.trim() ? ' for ' + target.value.trim() : '') + '. ' + (d.text ? 'It has the same text for now; import the reworked version when it\u2019s done.' : 'The first one had no imported text, so there was none to copy.'));
+    } catch (e) { msg.textContent = e.message; go.disabled = false; }
+  };
+  target.oninput = title.oninput = () => { msg.textContent = ''; };
+  foot.appendChild(go); foot.appendChild(no); foot.appendChild(msg); box.appendChild(foot); target.focus();
+}
+function _changesBox(slug, d) {
+  const box = _el('details', 'margin-top:6px'), sm = _el('summary', 'cursor:pointer', d.reuse_of ? 'What changed since the one it came from' : 'What changed'), out = _el('div', 'margin-top:6px'); box.id = 'writing-changes';
+  const row = _el('div', 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:10px'), pick = v => { const e = _el('select', 'font-family:monospace;font-size:10px;max-width:46%'); d.versions.forEach((x, i) => e.appendChild(_opt(x.name, (i + 1) + '. ' + x.imported.replace(/^(\d{4})(\d\d)(\d\d)T.*/, '$1-$2-$3') + ' ' + x.source))); e.value = v; e.onchange = run; return e; };
+  const run = async () => {
+    out.textContent = 'Comparing\u2026';
+    let c; try { const r = await fetch('/api/writing/' + encodeURIComponent(slug) + '/changes?from=' + encodeURIComponent(a.value) + '&to=' + encodeURIComponent(b.value)); c = await r.json(); if (!r.ok) throw new Error(c.error); } catch (e) { out.textContent = e.message; return; }
+    out.innerHTML = '';
+    const real = c.rows.filter(x => x.t !== 'same');
+    out.appendChild(_el('div', 'color:var(--muted);margin-bottom:6px', (real.length ? '' : 'The text is the same. ') + c.words[0] + ' words, now ' + c.words[1] + (c.cites_added.length ? ' \u00b7 now cites ' + c.cites_added.map(k => '@' + k).join(', ') : '') + (c.cites_dropped.length ? ' \u00b7 no longer cites ' + c.cites_dropped.map(k => '@' + k).join(', ') : '')));
+    const P = 'font-family:Georgia,serif;font-size:12px;line-height:1.5;padding:4px 8px;margin:4px 0;white-space:pre-wrap;border-left:3px solid ', CUT = 'text-decoration:line-through;color:#c0392b', ADD = 'color:var(--verified, #2e8b57);text-decoration:underline';
+    c.rows.forEach(x => {
+      if (x.t === 'same') { out.appendChild(_el('div', 'font-size:10px;color:var(--muted);padding:2px 8px', x.n + ' paragraph' + (x.n > 1 ? 's' : '') + ' the same')); return; }
+      const p = _el('div', P + (x.t === 'cut' ? '#c0392b' : x.t === 'add' ? 'var(--verified, #2e8b57)' : 'var(--border)'));
+      if (x.t === 'changed') x.parts.forEach(([op, t]) => p.appendChild(op ? _el(op === '-' ? 'del' : 'ins', op === '-' ? CUT : ADD, t) : document.createTextNode(t)));
+      else { p.appendChild(_el('span', 'font-family:monospace;font-size:9px;color:var(--muted)', x.t === 'cut' ? 'taken out ' : 'new ')); p.appendChild(_el(x.t === 'cut' ? 'del' : 'ins', x.t === 'cut' ? CUT : 'text-decoration:none', x.text)); }
+      out.appendChild(p);
+    });
+  };
+  const n = d.versions.length, a = pick(d.versions[d.reuse_of ? 0 : n - 2].name), b = pick(d.versions[n - 1].name);
+  row.appendChild(a); row.appendChild(document.createTextNode('\u2192')); row.appendChild(b); box.appendChild(sm); box.appendChild(row); box.appendChild(out);
+  box.ontoggle = () => { if (box.open && !out.childNodes.length) run(); };
+  return box;
 }

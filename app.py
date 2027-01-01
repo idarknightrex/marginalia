@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.44.1231-1845
+Marginalia — app.py  v1.8.46.0101-0112
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -118,7 +118,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.44.1231-1845"
+APP_VERSION = "1.8.46.0101-0112"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -472,7 +472,7 @@ cite_key: {_cite_key}
 title: {data.get("title", "")}
 authors: {data.get("authors", "")}
 year: {data.get("year", "")}
-source_type: {(str(data.get("source_type") or "").strip() or "other")}
+source_type: {(_one_type(data.get("source_type")) or "other")}
 url_doi: {_url_doi}
 journal: {_journal}
 volume: {_volume}
@@ -614,6 +614,14 @@ def _norm_handle(raw: str):
     if h.startswith("10."):
         return "doi", _norm_doi(h) or h
     return "hdl", "https://hdl.handle.net/" + h
+
+
+def _one_type(t) -> str:
+    """v1.8.46: "journal" and "journal article" were two menu entries for one
+    kind (they always exported the same). Read as "journal"; a file is only
+    rewritten when it is next saved."""
+    t = str(t or "").strip()
+    return "journal" if t.lower() in ("journal article", "journal-article", "article-journal") else t
 
 
 def _aliases(ref: dict) -> list:
@@ -1202,6 +1210,8 @@ def _read_refs_light() -> list:
                         k, v = line.split(": ", 1)
                         meta[k.strip()] = _unquote_fm(v.strip()) if "_unquote_fm" in globals() else v.strip()
             meta["_filename"] = fp.name
+            if meta.get("source_type"):
+                meta["source_type"] = _one_type(meta["source_type"])
             out.append(meta)
         except Exception:
             pass
@@ -1231,6 +1241,25 @@ def _generate_cite_key(authors: str, year: str, title: str, existing: set) -> st
     yr = yr[:4] if re.match(r"^\d{4}", yr) else "nd"
     words = [w for w in _strip_latex(title or "").lower().split()[:2] if w.isalpha()]
     return _unique_key(_legal_cite_key(f"{author}{yr}{''.join(w[:3] for w in words)}"), existing)
+
+
+def _rekey(ref: dict, changes: dict) -> str:
+    """v1.8.46: the key this reference should have after `changes`, or "" to
+    keep the one it has. Only when the key names a year or a first author that
+    has changed; a key of the researcher's own making stays."""
+    key = _export_cite_key(ref)[0]
+    new = {f: str(changes.get(f) if changes.get(f) else ref.get(f) or "") for f in ("authors", "year", "title")}
+    def first(v):
+        tok = (_split_authors(str(v or "")) or [""])[0]
+        return _legal_cite_key((_institution_name(tok) if _is_institution_token(tok) else tok.split(",")[0]).replace(" ", "")).lower()[:12]
+    low, yo, yn, no, nn = key.lower(), str(ref.get("year") or "")[:4], new["year"][:4], first(ref.get("authors")), first(new["authors"])
+    years = re.findall(r"(?<!\d)(1[5-9]\d{2}|20\d{2})(?!\d)", key)
+    if not ((yn and years and yn not in years and yn != yo) or (yn and years and yn not in years and yn == yo)
+            or (len(no) > 2 and nn and no != nn and no in low and nn not in low)):
+        return ""
+    if _aliases({"cite_key_aliases": key}) != [key]:
+        return ""   # the old key couldn't go on working as it is, so it stays
+    return _generate_cite_key(new["authors"], new["year"], new["title"], _existing_cite_keys() - {key} - set(_aliases(ref)))
 
 
 def strip_jats(text: str) -> str:
@@ -1529,6 +1558,8 @@ def read_all_references() -> list:
                             k, v = line.split(": ", 1)
                             meta[k.strip()] = _unquote_fm(v)
                     meta["_filename"] = filepath.name
+                    if meta.get("source_type"):
+                        meta["source_type"] = _one_type(meta["source_type"])
                     body = _tidy_logs(parts[2])   # v1.8.38: in memory; the file is put right on its next save
                     extract_section = _extract_section_text
                     meta["abstract"]             = extract_section(body, "Abstract")
@@ -1833,7 +1864,7 @@ def parse_csv_import(text: str) -> list:
 
 
 _BIB_TYPE_MAP = {
-    "article": "journal article", "book": "book", "inbook": "chapter",
+    "article": "journal", "book": "book", "inbook": "chapter",
     "incollection": "chapter", "inproceedings": "conference paper",
     "conference": "conference paper", "proceedings": "conference paper",
     "phdthesis": "thesis", "mastersthesis": "thesis", "thesis": "thesis",
@@ -2217,6 +2248,7 @@ def _lookup_crossref(doi: str) -> dict:
             # v1.8.24 patch: CrossRef sends HTML entities (&amp;); decoded here,
             # at the source, so no caller can write them back.
             "title": _decode_entities(titles[0]) if titles else "",
+            "subtitle": _decode_entities(str((msg.get("subtitle") or [""])[0] or "")),   # v1.8.46
             "authors": authors,
             "year": year,
             "source_type": type_map.get(msg.get("type",""), "other"),
@@ -4705,12 +4737,14 @@ def update_reference(ref_filename):
                 # with an empty value. An empty select is a UI failure, not
                 # a decision.
                 continue
+            if field == "source_type":
+                val = _one_type(val)
             if field == "authors" and val:
                 val = _normalise_author_tokens(val)
             if field == "cite_key":
                 _old_key = (old_meta.get("cite_key") or "").strip()
                 if val != _old_key:
-                    _others = _existing_cite_keys() - {_export_cite_key(dict(old_meta, _filename=ref_filename))[0]}
+                    _others = _existing_cite_keys() - {_export_cite_key(dict(old_meta, _filename=ref_filename))[0]} - set(_aliases(old_meta))
                     if val:
                         # A key typed by the researcher is made Pandoc-legal and unique.
                         val = _unique_key(_legal_cite_key(val) or "unknown", _others)
@@ -4768,7 +4802,7 @@ def update_reference(ref_filename):
                 # An invalid ISBN is kept as typed; the audit flags it.
                 val = _norm_isbn(val) or val
             old_val = str(old_meta.get(field, "") or "").strip()
-            if val != old_val:
+            if val != old_val and not (field == "source_type" and val == _one_type(old_val)):
                 history_entries.append(f"{field}: {_fm_value(old_val)} → {_fm_value(val)}")
             meta[field] = val
 
@@ -4798,6 +4832,17 @@ def update_reference(ref_filename):
             if (old_meta.get("abstract_source") or "") != "edited by you":
                 history_entries.append(f"abstract_source: {_fm_value(old_meta.get('abstract_source',''))} → \"edited by you\"")
             meta["abstract_source"] = "edited by you"
+
+    # v1.8.46: a new key that came with new details (the DOI window, Fix). The
+    # old one goes on exporting beside it, so documents that cite it still work.
+    if data.get("_keep_old_key") is True and data.get("cite_key"):
+        _was = _export_cite_key(dict(old_meta, _filename=ref_filename))[0]
+        _is = _export_cite_key(dict(meta, _filename=ref_filename))[0]
+        if _was != _is:
+            _al = ", ".join(k for k in dict.fromkeys(_aliases(old_meta) + _aliases({"cite_key_aliases": _was})) if k != _is)
+            if _al != (old_meta.get("cite_key_aliases") or ""):
+                history_entries.append(f"cite_key_aliases: {_fm_value(old_meta.get('cite_key_aliases', ''))} → {_fm_value(_al)}")
+                meta["cite_key_aliases"] = _al
 
     # Remove legacy fields from frontmatter on save
     meta.pop("tags", None)
@@ -4835,7 +4880,7 @@ def update_reference(ref_filename):
     # Use "is not None and v != \"\"" rather than "if v" to preserve falsy values
     # like needs_review: false and reading_status: unread which are meaningful
     fm_lines = "\n".join(f"{k}: {v}" for k, v in meta.items() if v is not None and v != "")
-    new_file = f"---\n{fm_lines}\n---\n{body}"
+    new_file = f"---\n{fm_lines}\n---\n{_body_start(body)}"
     filepath.write_text(new_file, encoding="utf-8")
     return jsonify({"status": "updated", "filename": ref_filename})
 
@@ -4888,11 +4933,18 @@ def update_reference_status(ref_filename):
     body = _log_line(body, "Status History", f"- {old_status} → **{new_status}** [{timestamp}]")
 
     fm_lines = "\n".join(f"{k}: {v}" for k, v in meta.items() if v is not None and v != "")
-    filepath.write_text(f"---\n{fm_lines}\n---\n{body}", encoding="utf-8")
+    filepath.write_text(f"---\n{fm_lines}\n---\n{_body_start(body)}", encoding="utf-8")
     return jsonify({"status": "updated", "verification_status": new_status})
 
 
 # ─── Projects ─────────────────────────────────────────────────────────────────
+
+@app.before_request
+def _refuse_odd_names():
+    """v1.8.46 audit: no file here has a null byte or a 250-character name."""
+    if any("\x00" in str(v) or len(str(v)) > 250 for v in (request.view_args or {}).values()):
+        return jsonify({"error": "Invalid name"}), 400
+
 
 @app.route("/api/projects", methods=["GET"])
 def get_projects():
@@ -4936,6 +4988,7 @@ def get_projects():
                                         for line in (r.get("conn_list") or []))]
                     meta["ref_count"] = len(connected)
                     meta["ref_titles"] = [r.get("title","")[:60] for r in connected[:5]]
+                    meta["archived"] = _is_archived(meta)   # v1.8.45
                     if meta["slug"] not in seen_slugs:
                         seen_slugs.add(meta["slug"])
                         projects.append(meta)
@@ -5020,7 +5073,7 @@ def update_project(project_slug):
         onion_block = "```json\n" + json.dumps(data["research_onion"], indent=2) + "\n```"
         body = _set_section(body, "Research Onion", onion_block)
     fm_lines = "\n".join(f"{k}: {v}" for k, v in meta.items() if v)
-    new_filepath.write_text(f"---\n{fm_lines}\n---\n{body}", encoding="utf-8")
+    new_filepath.write_text(f"---\n{fm_lines}\n---\n{_body_start(body)}", encoding="utf-8")
     if new_filepath != filepath:
         filepath.unlink()
     return jsonify({"status": "updated", "slug": new_slug or safe})
@@ -5039,7 +5092,8 @@ def create_project():
     filename = slug + ".md"
     filepath = PROJECTS_DIR / filename
     if filepath.exists():   # v1.8.34 audit: used to overwrite the existing project
-        return jsonify({"error": f"A project with the slug '{slug}' already exists"}), 409
+        _arch = _is_archived(_front(filepath))
+        return jsonify({"error": f"A project with the slug '{slug}' already exists" + (" and is archived. Reactivate it instead, or pick another slug" if _arch else "")}), 409
     framing  = data.get("framing", "")
     abstract = _clean_fm_value(data.get("abstract", ""))
     canonical = f"""---
@@ -5098,9 +5152,17 @@ def get_writing():
                         meta["slug"] = filepath.stem
                     if not meta.get("title"):
                         meta["title"] = meta["slug"]
+                    meta["archived"] = _is_archived(meta)   # v1.8.45
                     items.append(meta)
         except Exception:
             pass
+    titles = {w["slug"]: w["title"] for w in items}
+    for w in items:   # which pieces were started from which; read, not stored twice
+        if w.get("reuse_of"):
+            w["reuse_title"] = titles.get(w["reuse_of"], "")
+        used = [{"slug": x["slug"], "title": x["title"], "target": x.get("target", "")} for x in items if x.get("reuse_of") == w["slug"] and x is not w]
+        if used:
+            w["reused_in"] = used
     return jsonify(items)
 
 
@@ -5120,7 +5182,11 @@ def update_writing(writing_slug):
         if ": " in line:
             k, v = line.split(": ", 1)
             meta[k.strip()] = v.strip()
-    for field in ["title", "type", "project", "status", "abstract"]:
+    for field in ["title", "type", "project", "status", "abstract", "target"]:
+        if field == "status" and str(data.get("status")) == "archived":
+            # v1.8.45: archived is no longer a status, so the real one survives it
+            meta.setdefault("archived_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            continue
         if field in data:
             meta[field] = _clean_fm_value(data[field])   # v1.8.34 audit: no frontmatter forging
     # v1.8.34: notes this piece grew from (the raw mess), by file name
@@ -5146,9 +5212,12 @@ def update_writing(writing_slug):
     if new_slug and new_slug != safe and not meta.get("text_dir") and (WRITING_TEXT_DIR / safe).is_dir():
         meta["text_dir"] = safe   # imported text stays with the piece after a rename
     fm_lines = "\n".join(f"{k}: {v}" for k, v in meta.items() if v)
-    new_filepath.write_text(f"---\n{fm_lines}\n---\n{parts[2]}", encoding="utf-8")
+    new_filepath.write_text(f"---\n{fm_lines}\n---\n{_body_start(parts[2])}", encoding="utf-8")
     if new_filepath != filepath:
         filepath.unlink()
+        for fp in WRITING_DIR.glob("*.md"):   # v1.8.45: pieces started from this one follow its new name
+            if _read_writing(fp.stem)[1].get("reuse_of") == safe:
+                _set_front(fp, {"reuse_of": new_slug})
     return jsonify({"status": "updated", "slug": new_slug or safe})
 
 
@@ -5163,7 +5232,8 @@ def create_writing():
     filename = slug + ".md"
     filepath = WRITING_DIR / filename
     if filepath.exists():   # v1.8.34 audit: used to overwrite the existing piece
-        return jsonify({"error": f"A writing piece with the slug '{slug}' already exists"}), 409
+        _arch = _is_archived(_front(filepath))
+        return jsonify({"error": f"A writing piece with the slug '{slug}' already exists" + (" and is archived. Reactivate it instead, or pick another slug" if _arch else "")}), 409
     title = _clean_fm_value(title)   # v1.8.34 audit
     canonical = f"""---
 title: {title}
@@ -5171,6 +5241,7 @@ slug: {slug}
 type: {_clean_fm_value(data.get("type", "other"))}
 project: {_clean_fm_value(data.get("project", ""))}
 status: drafting
+target: {_clean_fm_value(data.get("target", ""))}
 abstract: {_clean_fm_value(data.get("abstract", ""))}
 created_at: {datetime.now(timezone.utc).isoformat()}
 updated_at: {datetime.now(timezone.utc).isoformat()}
@@ -5202,8 +5273,15 @@ _TEXT_DIR_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,80}$")
 
 
 def _clean_fm_value(v) -> str:
-    """One line, no frontmatter forging (a newline could add a key)."""
-    return re.sub(r"[\r\n]+", " ", str(v if v is not None else "")).strip()
+    """One line, no frontmatter forging (a newline could add a key). Three
+    dashes would end the front matter early, so they become a dash (v1.8.45)."""
+    return re.sub(r"-{3,}", "\u2014", re.sub(r"[\r\n]+", " ", str(v if v is not None else ""))).strip()
+
+
+def _body_start(body: str) -> str:
+    """The body as it follows the closing ---. It is read with that line's
+    newline in front; writing it back as is added a blank line at every save."""
+    return re.sub(r"^\r?\n", "", body, count=1)
 
 
 def _read_writing(slug: str):
@@ -5227,7 +5305,7 @@ def _read_writing(slug: str):
 
 def _write_writing(fp, meta: dict, body: str):
     fm = "\n".join(f"{k}: {_clean_fm_value(v)}" for k, v in meta.items() if str(v).strip())
-    fp.write_text(f"---\n{fm}\n---\n{body}", encoding="utf-8")
+    fp.write_text(f"---\n{fm}\n---\n{_body_start(body)}", encoding="utf-8")
 
 
 def _writing_text_folder(meta: dict, slug: str):
@@ -5394,11 +5472,233 @@ def get_writing_text(writing_slug):
         m = re.match(r"^(\d{8}T\d{6})(?:\.\d{6})?Z(?:-\d+)?__(.+)\.md$", v.name)
         vers.append({"name": v.name, "imported": (m.group(1) + "Z") if m else "", "source": (m.group(2) if m else v.stem),
                      "bytes": v.stat().st_size})
+    src = _read_writing(meta["reuse_of"])[1] if meta.get("reuse_of") else {}
     return jsonify({"slug": slug, "title": meta.get("title", slug), "project": meta.get("project", ""),
+                    "target": meta.get("target", ""), "status": meta.get("status", ""), "archived": _is_archived(meta),
+                    "reuse_of": meta.get("reuse_of", ""), "reuse_title": src.get("title", ""), "reuse_target": src.get("target", ""),
                     "text": text, "version": vname, "versions": vers,
                     "source": meta.get("text_source", ""), "imported": meta.get("text_imported", ""),
                     "outline": _writing_outline(text) if text else [],
                     "cites": cites, "notes": notes})
+
+
+# ─── Archive, Reactivate, use for another target (v1.8.45) ───────────────────
+# Archiving puts a project or a piece away: out of the pickers, nothing
+# deleted and nothing disconnected. The date is its own line in the front
+# matter, so a submitted piece is still a submitted one when it comes back.
+# A piece sent somewhere else is a new piece that starts as a copy; what was
+# sent stays as it was sent. seeds: archive
+_FRONT_LOCK = threading.Lock()
+
+
+def _front(fp) -> dict:
+    """The front matter of a project or writing file."""
+    parts = Path(fp).read_text(encoding="utf-8").split("---", 2)
+    meta = {}
+    for line in parts[1].strip().splitlines() if len(parts) == 3 else []:
+        k, sep, v = line.partition(": ")
+        if sep:
+            meta[k.strip()] = v.strip()
+    return meta
+
+
+def _is_archived(meta: dict) -> bool:
+    """Its own date, or the old "Archived" status, which was only a label."""
+    return bool((meta.get("archived_at") or "").strip()) or (meta.get("status") or "").strip().lower() == "archived"
+
+
+def _set_front(fp, changes: dict) -> bool:
+    """Change only these front matter lines ("" removes one); every other line
+    and the whole body stay byte for byte."""
+    with _FRONT_LOCK:
+        text = Path(fp).read_bytes().decode("utf-8")
+        m = re.match(r"---[ \t]*\r?\n(.*?)(?=^---)", text, re.S | re.M)
+        if not m:
+            return False
+        nl = "\r\n" if "\r\n" in m.group(0) else "\n"
+        lines, left = [], {k: _clean_fm_value(v) for k, v in changes.items()}
+        for line in m.group(1).splitlines(keepends=True):
+            k = line.split(":", 1)[0].strip()
+            if k in left:
+                v = left.pop(k)
+                if v:
+                    lines.append(f"{k}: {v}{nl}")
+            elif k not in changes:
+                lines.append(line)
+        lines += [f"{k}: {v}{nl}" for k, v in left.items() if v]
+        _write_whole(fp, (text[:m.start(1)] + "".join(lines) + text[m.end():]).encode("utf-8"))
+        return True
+
+
+def _archive_front(meta: dict, on: bool, with_project: str = "") -> dict:
+    if on:
+        return {"archived_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "archived_with": with_project}
+    ch = {"archived_at": "", "archived_with": ""}
+    if (meta.get("status") or "").strip().lower() == "archived":
+        ch["status"] = "drafting"   # the old label replaced the real status
+    return ch
+
+
+@app.route("/api/projects/<project_slug>/archive", methods=["POST"])
+def archive_project(project_slug):
+    """{archived: true, writing: [slugs]} puts a project away, with the pieces
+    chosen. {archived: false} brings it back, with the pieces that went with it."""
+    fp = PROJECTS_DIR / (project_slug + ".md")
+    if not re.fullmatch(r"[\w\-]{1,80}", project_slug) or not fp.is_file():
+        return jsonify({"error": "Project not found"}), 404
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict) or not isinstance(d.get("archived"), bool):
+        return jsonify({"error": "Send {archived: true} or {archived: false}"}), 400
+    on, meta, moved, note = d["archived"], _front(fp), [], ""
+    if on == _is_archived(meta):
+        return jsonify({"status": "unchanged", "archived": on, "writing": []})
+    if not _set_front(fp, _archive_front(meta, on)):
+        return jsonify({"error": "This project file could not be read"}), 400
+    pick = {str(x) for x in d["writing"]} if isinstance(d.get("writing"), list) else set()
+    for wf in sorted(WRITING_DIR.glob("*.md")):
+        wm = _read_writing(wf.stem)[1]
+        if on and wm.get("project") == project_slug and wm.get("slug") in pick and not _is_archived(wm):
+            ok = _set_front(wf, _archive_front(wm, True, project_slug))
+        elif not on and wm.get("archived_with") == project_slug:
+            ok = _set_front(wf, _archive_front(wm, False))
+        else:
+            continue
+        if ok:
+            moved.append({"slug": wm.get("slug"), "title": wm.get("title", wf.stem)})
+    if on and (load_settings() or {}).get("default_project") == project_slug:
+        update_settings({"default_project": ""})
+        note = "It was your default project; there is none now. You can pick another in Settings."
+    return jsonify({"status": "archived" if on else "reactivated", "archived": on, "writing": moved, "note": note})
+
+
+@app.route("/api/writing/<writing_slug>/archive", methods=["POST"])
+def archive_writing(writing_slug):
+    """{archived: true|false} for one writing piece."""
+    fp, meta, _b = _read_writing(writing_slug) if re.fullmatch(r"[\w\-]{1,120}", writing_slug) else (None, {}, "")
+    if not fp:
+        return jsonify({"error": "Writing piece not found"}), 404
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict) or not isinstance(d.get("archived"), bool):
+        return jsonify({"error": "Send {archived: true} or {archived: false}"}), 400
+    on = d["archived"]
+    if on == _is_archived(meta):
+        return jsonify({"status": "unchanged", "archived": on})
+    if not _set_front(fp, _archive_front(meta, on)):
+        return jsonify({"error": "This file could not be read"}), 400
+    ch = _read_writing(writing_slug)[1]
+    return jsonify({"status": "archived" if on else "reactivated", "archived": on, "piece_status": ch.get("status", "")})
+
+
+@app.route("/api/writing/<writing_slug>/reuse", methods=["POST"])
+def reuse_writing(writing_slug):
+    """A new piece for another target, started from this one: its sections,
+    linked notes and latest text. This piece is not changed."""
+    fp, meta, body = _read_writing(writing_slug) if re.fullmatch(r"[\w\-]{1,120}", writing_slug) else (None, {}, "")
+    if not fp:
+        return jsonify({"error": "Writing piece not found"}), 404
+    d = request.get_json(silent=True)
+    d = d if isinstance(d, dict) else {}
+    title, target = _clean_fm_value(d.get("title"))[:300], _clean_fm_value(d.get("target"))[:200]
+    if not title:
+        return jsonify({"error": "The new piece needs a title"}), 400
+    project = _clean_fm_value(d.get("project", meta.get("project", "")))
+    if project and (not re.fullmatch(r"[\w\-]{1,80}", project) or not (PROJECTS_DIR / (project + ".md")).is_file()):
+        return jsonify({"error": f"No project has the slug '{project}'"}), 400
+    slug = normalise_slug_writing(str(d.get("slug") or "").strip())
+    if not slug:   # the first one's name, with the target
+        words = re.findall(r"[a-z0-9]+", (target or title).lower())
+        slug = normalise_slug_writing("-".join([re.sub(r"[^a-z0-9\-]+", "-", (meta.get("slug") or fp.stem).lower()).strip("-")[:40]] + words[:4]))
+        base, n = slug, 2
+        while (WRITING_DIR / (slug + ".md")).exists() or (WRITING_TEXT_DIR / slug).exists():
+            slug, n = f"{base}-{n}", n + 1
+    if not slug or not _TEXT_DIR_RE.match(slug):
+        return jsonify({"error": "That slug can't be used; try letters, numbers and dashes"}), 400
+    dest = WRITING_DIR / (slug + ".md")
+    if dest.exists() or (WRITING_TEXT_DIR / slug).exists():
+        return jsonify({"error": f"The slug '{slug}' is already in use"}), 409
+    now = datetime.now(timezone.utc)
+    new = {"title": title, "slug": slug, "type": meta.get("type", "other"), "project": project, "status": "drafting", "target": target,
+           "abstract": meta.get("abstract", ""), "notes": meta.get("notes", ""), "reuse_of": meta.get("slug") or fp.stem,
+           "created_at": now.isoformat(), "updated_at": now.isoformat()}
+    text, vname = _writing_text(meta, meta.get("slug") or fp.stem)
+    if vname:
+        folder = WRITING_TEXT_DIR / slug
+        folder.mkdir(parents=True)
+        stem = vname.split("__", 1)[-1]
+        _write_whole(folder / f"{now.strftime('%Y%m%dT%H%M%S.%fZ')}__{stem}", text.encode("utf-8"))
+        new.update(text_dir=slug, text_source=meta.get("text_source", "") or stem, text_imported=now.isoformat(), text_versions="1")
+    _write_writing(dest, new, body)
+    return jsonify({"status": "created", "slug": slug, "title": title, "text": bool(vname), "source_status": meta.get("status", "")})
+
+
+def _para_diff(a: str, b: str) -> list:
+    """What changed between two texts, by paragraph, and by word inside a
+    paragraph that was reworked."""
+    import difflib
+    split = lambda t: [p.strip() for p in re.split(r"\r?\n[ \t]*\r?\n", _split_yaml_front(t)[1]) if p.strip()]
+    pa, pb, out = split(a), split(b), []
+
+    def words(x, y):
+        wa, wb = re.findall(r"\s+|[^\s]+", x), re.findall(r"\s+|[^\s]+", y)
+        if len(wa) > 3000 or len(wb) > 3000:
+            return None
+        sm = difflib.SequenceMatcher(None, wa, wb, autojunk=False)
+        if sm.quick_ratio() < 0.4 or sm.ratio() < 0.4:
+            return None
+        parts = []
+        for op, i1, i2, j1, j2 in sm.get_opcodes():
+            if op == "equal":
+                parts.append(["", "".join(wa[i1:i2])])
+            else:
+                if i2 > i1:
+                    parts.append(["-", "".join(wa[i1:i2])])
+                if j2 > j1:
+                    parts.append(["+", "".join(wb[j1:j2])])
+        return parts
+
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, pa, pb, autojunk=False).get_opcodes():
+        if op == "equal":
+            out.append({"t": "same", "n": i2 - i1})
+            continue
+        old, j = pa[i1:i2], j1
+        for x in old:
+            w = None
+            for k in range(j, min(j2, j + 4)):   # the paragraph it became, if one is near
+                w = words(x, pb[k])
+                if w:
+                    out += [{"t": "add", "text": p} for p in pb[j:k]]
+                    out.append({"t": "changed", "parts": w})
+                    j = k + 1
+                    break
+            if not w:
+                out.append({"t": "cut", "text": x})
+        out += [{"t": "add", "text": p} for p in pb[j:j2]]
+    return out
+
+
+@app.route("/api/writing/<writing_slug>/changes", methods=["GET"])
+def writing_changes(writing_slug):
+    """?from=&to= two of this piece's versions; by default the latest against
+    the one before it, or against the copy it was started from. Reads only."""
+    fp, meta, _b = _read_writing(writing_slug) if re.fullmatch(r"[\w\-]{1,120}", writing_slug) else (None, {}, "")
+    if not fp:
+        return jsonify({"error": "Writing piece not found"}), 404
+    slug = meta.get("slug") or fp.stem
+    vs = [v.name for v in _writing_versions(meta, slug)]
+    if len(vs) < 2:
+        return jsonify({"error": "There is one version so far. Import the reworked text to see what changed."}), 400
+    a = request.args.get("from") or (vs[0] if meta.get("reuse_of") else vs[-2])
+    b = request.args.get("to") or vs[-1]
+    if a not in vs or b not in vs:
+        return jsonify({"error": "No such version"}), 404
+    ta, tb = _writing_text(meta, slug, a)[0], _writing_text(meta, slug, b)[0]
+    if max(len(ta), len(tb)) > 400_000:
+        return jsonify({"error": "These are too long to compare here"}), 400
+    keys = lambda t: list(dict.fromkeys(k.rstrip(".:") for k in _CITE_AT_RE.findall(_split_yaml_front(t)[1])))
+    ka, kb = keys(ta), keys(tb)
+    count = lambda t: len(re.findall(r"\S+", _split_yaml_front(t)[1]))
+    return jsonify({"from": a, "to": b, "words": [count(ta), count(tb)], "rows": _para_diff(ta, tb),
+                    "cites_added": [k for k in kb if k not in ka], "cites_dropped": [k for k in ka if k not in kb]})
 
 
 # ─── Project page (v1.8.34) ──────────────────────────────────────────────────
@@ -5418,6 +5718,7 @@ def project_contents(project_slug):
         if meta.get("project", "") == slug:
             writing.append({"slug": meta.get("slug", fp.stem), "title": meta.get("title", fp.stem),
                             "status": meta.get("status", ""), "type": meta.get("type", ""),
+                            "archived": _is_archived(meta), "archived_with": meta.get("archived_with", ""), "target": meta.get("target", ""),
                             "text_imported": meta.get("text_imported", ""),
                             "text_versions": meta.get("text_versions", "")})
     notes = []
@@ -6574,7 +6875,7 @@ def patch_session(session_filename):
         meta["title"] = _clean_fm_value(data["title"])
 
     fm_lines = "\n".join(f"{k}: {v}" for k, v in meta.items())
-    filepath.write_text(f"---\n{fm_lines}\n---\n{parts[2]}", encoding="utf-8")
+    filepath.write_text(f"---\n{fm_lines}\n---\n{_body_start(parts[2])}", encoding="utf-8")
     return jsonify({"status": "updated", "filename": session_filename})
 
 
@@ -7288,7 +7589,7 @@ def academic_save_to_references():
         "authors":             data.get("authors", ""),
         "year":                data.get("year", ""),
         "url_doi":             data.get("url_doi", ""),
-        "source_type":         data.get("source_type", "journal-article"),
+        "source_type":         data.get("source_type", "journal"),
         "verification_status": "surfaced",
         "tags":                data.get("tags", ""),
         "keywords":            data.get("keywords", "") or data.get("themes", ""),
@@ -7663,6 +7964,17 @@ def enrich_doi_refetch(ref_filename):
                     if "keywords_source" not in meta_keys:
                         meta_keys.append("keywords_source")
 
+    # v1.8.46: the type too (Raj). Blank or "other" is filled; a different kind
+    # (chapter / journal / book / conference) is corrected, since it's the same
+    # work by now and the type decides how it prints.
+    _rt, _ot = str(result.get("source_type") or ""), _one_type(meta.get("source_type", ""))
+    if _rt not in ("", "other", _ot) and (force or _ot.lower() in ("", "other") or _doi_type_note({"source_type": _ot}, result)):
+        history_entries.append(f"source_type: {_fm_value(_ot)} → {_fm_value(_rt)} ({result.get('_source', 'CrossRef')} re-fetch)")
+        meta["source_type"] = _rt
+        if "source_type" not in meta_keys:
+            meta_keys.append("source_type")
+        updated_fields.append("type")
+
     # v1.8.23.x: CrossRef `subject` is journal-level and usually empty, so
     # refs created before the v1.8.21 OpenAlex fallback never got keywords.
     # Blank keywords only (junk lists are left for the Fix review); runs
@@ -7688,7 +8000,7 @@ def enrich_doi_refetch(ref_filename):
             _ab = _fetch_openalex_abstract(doi)
             _absrc = "OpenAlex" if _ab else ""
         if _ab:
-            new_body = _set_section(new_body, "Abstract", _ab)
+            new_body = _set_section(new_body, "Abstract", _esc_heads(_ab))   # v1.8.46 audit
             meta["abstract_source"] = _absrc
             if "abstract_source" not in meta_keys:
                 meta_keys.append("abstract_source")
@@ -8098,7 +8410,7 @@ def update_note(note_filename):
     if "connections" in data:
         body = replace_note_section(body, "Connections I'm noticing", data["connections"])
     fm_lines = "\n".join(f"{k}: {v}" for k, v in meta.items() if v is not None)
-    filepath.write_text(f"---\n{fm_lines}\n---\n{body}", encoding="utf-8")
+    filepath.write_text(f"---\n{fm_lines}\n---\n{_body_start(body)}", encoding="utf-8")
     return jsonify({"status": "updated"})
 
 
@@ -9053,7 +9365,11 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
             add("year", "set", m.group(1), "rule: year from cite key", False, group="year_mismatch", note=
                 f"Tick this if {m.group(1)} is the right year (the record is wrong). Online-first and print years often differ by one.")
             add("key_year_ok", "set", "true", "researcher", False, group="year_mismatch", note=
-                f"Tick this instead if {m.group(2)} is right: the key keeps its year (renaming breaks documents) and this warning stops. Tick one, not both.")
+                f"Tick this instead if {m.group(2)} is right: the key keeps its year (renaming breaks documents) and this warning stops. Tick one only.")
+            _nk = _rekey(ref, {})
+            if _nk:
+                add("cite_key", "set", _nk, "rule: key from the record", False, group="year_mismatch", also={"keep_old_key": True}, note=
+                    f"Tick this instead if {m.group(2)} is right and the key should say so. The old key goes on working in Zettlr.")
         break
     if has("thesis has no genre"):
         add("genre", "pick", "", "rule", False, "Which kind of thesis?", candidates=["Master's thesis", "PhD thesis"])
@@ -9305,6 +9621,8 @@ def pen_apply():
                 continue
         g = groups.setdefault(p["source"], {"_source": p["source"]})
         g[p["field"]] = val
+        if p["field"] == "cite_key" and (p.get("also") or {}).get("keep_old_key"):
+            g["_keep_old_key"] = True   # v1.8.46
         _oy = str((p.get("also") or {}).get("original_year") or "")   # v1.8.39: a reprint's two years go together
         if p["field"] == "year" and re.fullmatch(r"\d{4}", _oy):
             if "original_year" in fields_seen:
@@ -9506,6 +9824,50 @@ def _doi_theirs(rec: dict) -> str:
     return "\u201c" + str(rec.get("title") or "no title") + "\u201d (" + ", ".join(x for x in (who, str(rec.get("year") or "")) if x) + ")"
 
 
+_VERSION_FIELDS = ("title", "authors", "year", "source_type", "journal", "volume", "issue", "pages", "article_number",
+                   "publisher", "isbn", "editors", "event_title", "event_place", "event_date", "original_year")
+
+
+def _doi_version_plan(ref: dict, rec: dict) -> list:
+    """v1.8.46: what "use the DOI's version" would change, one row per field:
+    replaced, filled in, or emptied because it belongs to the version you had.
+    A key that named the old year or author gets a new one; the old key goes on
+    working. Notes, keywords and connections are never in it."""
+    flat = lambda v: re.sub(r"[\s\u2013\u2014-]+", " ", str(v or "")).strip().casefold()
+    plain = lambda v: re.sub(r"\s+", " ", re.sub(r"</?[a-zA-Z][^<>]{0,80}>", "", str(v or ""))).strip()
+    new = {f: plain(rec.get(f)) for f in _VERSION_FIELDS if f != "original_year"}
+    sub = plain(rec.get("subtitle"))
+    if new["title"] and sub and flat(sub) not in flat(new["title"]):
+        new["title"] = new["title"].rstrip(" :") + ": " + sub
+    for f in ("authors", "editors"):
+        new[f] = _normalise_author_tokens(new[f]) if new[f] else ""
+    kind, ours = new["source_type"], str(ref.get("source_type") or "").strip()
+    if kind in ("", "other") or ours.lower().startswith(kind):
+        new["source_type"] = ours
+    other = new["source_type"] != ours or bool(new["year"] and flat(new["year"]) != flat(ref.get("year")))
+    rows = []
+    for f in _VERSION_FIELDS:
+        old, val = str(ref.get(f) or "").strip(), new.get(f, "")
+        if f == "original_year":   # only makes sense beside a later year
+            if old and old[:4] == (new["year"] or str(ref.get("year") or ""))[:4]:
+                rows.append({"field": f, "old": old, "new": "", "tick": True, "note": "the same as the year"})
+            continue
+        if flat(old) == flat(val) or (not val and f in ("title", "authors", "year", "source_type")):
+            continue
+        row = {"field": f, "old": old, "new": val, "tick": True, "note": ""}
+        if not val:
+            row["tick"], row["note"] = other, "from the version you had; the DOI's record has none"
+        elif f == "title" and flat(old).startswith(flat(val)) and flat(old)[len(flat(val)):].lstrip().startswith(":"):
+            row["tick"], row["note"] = False, "yours has a subtitle the DOI's record leaves out"
+        elif f == "title" and val.isupper() and not old.isupper():
+            row["tick"], row["note"] = False, "the DOI's record is all capitals"
+        rows.append(row)
+    key = _rekey(ref, {r["field"]: r["new"] for r in rows if r["tick"]})
+    if key:
+        rows.append({"field": "cite_key", "old": _export_cite_key(ref)[0], "new": key, "tick": True, "note": "the old key keeps working"})
+    return rows
+
+
 def _doi_payload(ref: dict, rec: dict, doi: str) -> dict:
     """Both works side by side, and which of the reference's fields hold the
     other work's values."""
@@ -9524,7 +9886,8 @@ def _doi_payload(ref: dict, rec: dict, doi: str) -> dict:
     if str(ref.get("keywords") or "").strip() and src("keywords_source"):
         took.append({"field": "keywords", "value": str(ref["keywords"]), "tick": False, "note": "fetched with a DOI; tick if they are about the other work"})
     g = lambda r: {k: str(r.get(k) or "") for k in ("title", "authors", "editors", "year", "journal", "source_type", "publisher")}
-    return {"doi": doi, "why": _doi_why(ref, rec), "ok": _doi_is_ok(ref, doi), "yours": g(ref), "theirs": g(rec), "took": took}
+    return {"doi": doi, "why": _doi_why(ref, rec), "ok": _doi_is_ok(ref, doi), "yours": g(ref), "theirs": g(rec), "took": took,
+            "plan": _doi_version_plan(ref, rec), "pdf": bool(str(ref.get("pdf_file") or "").strip()), "passages": len(ref.get("source_passages") or [])}
 
 
 def _doi_type_note(ref: dict, rec: dict) -> str:
@@ -9622,7 +9985,9 @@ def doi_compare():
 def doi_check_ref(ref_filename):
     """GET: this reference beside the work its DOI is registered for. POST
     {action: "ok"}: the DOI is right. POST {action: "clear", fields}: take the
-    wrong DOI out, with the fields chosen."""
+    wrong DOI out, with the fields chosen. POST {action: "use", fields, doi}:
+    make this reference the version the DOI is for (v1.8.46). The values come
+    from the DOI's record, never from the page."""
     ref = _ref_by_file(ref_filename)
     if ref is None:
         return jsonify({"error": "Reference not found"}), 404
@@ -9646,12 +10011,46 @@ def doi_check_ref(ref_filename):
         payload = {"url_doi": "", "doi_ok": "", "_source": "wrong DOI", **{f: "" for f in fields}}
         if "abstract" in fields:   # an empty value is ignored; a comment counts as empty
             payload.update(abstract="<!-- cleared: it came with a wrong DOI -->", abstract_source="")
+    elif d.get("action") == "use":
+        if _norm_doi(str(d.get("doi") or "")) != doi:
+            return jsonify({"error": "The DOI on this reference has changed since this window opened. Close it and try again"}), 409
+        rec = lookup_doi(doi)
+        if rec.get("_error"):
+            return jsonify({"error": "Nothing was changed: " + rec["_error"]}), 502
+        want = d.get("fields") if isinstance(d.get("fields"), list) else []
+        take = {r["field"]: r["new"] for r in _doi_version_plan(ref, rec) if r["field"] in [f for f in want if isinstance(f, str)]}
+        if not take:
+            return jsonify({"error": "Nothing is ticked"}), 400
+        take.pop("cite_key", None)   # worked out again from what was ticked
+        if not take:
+            return jsonify({"error": "Nothing is ticked"}), 400
+        key = _rekey(ref, take) if "cite_key" in want else ""
+        if key:
+            take["cite_key"] = key
+        payload = {**take, "_keep_old_key": bool(key), "doi_ok": doi, "doi_none": "", "_source": str(rec.get("_source") or "CrossRef")}
+        if "authors" in take:
+            payload["author_orcids"] = rec.get("author_orcids") or ""
+        # a key left as it is on purpose isn't a question any more
+        if not key and take.get("year") and re.search(r"(?<!\d)(1[5-9]\d{2}|20\d{2})(?!\d)", _export_cite_key(ref)[0]) and take["year"] not in _export_cite_key(ref)[0]:
+            payload["key_year_ok"] = "true"
+        ab = str(ref.get("abstract") or "").strip()
+        if (not ab or ab.startswith("<!--")) and rec.get("abstract"):
+            payload.update(abstract=_esc_heads(rec["abstract"]), abstract_source=str(rec.get("abstract_source") or "CrossRef"))
+        if not str(ref.get("keywords") or "").strip():
+            try:
+                kw = normalise_keywords(_fetch_openalex_keywords(doi) or "")
+            except Exception:
+                kw = ""
+            if kw:
+                payload.update(keywords=kw, _keywords_source="openalex")
     else:
         return jsonify({"error": "Nothing to do"}), 400
     with app.test_request_context(json=payload):
         resp = update_reference(ref_filename)
     if isinstance(resp, tuple) and resp[1] != 200:
         return resp
+    if d["action"] == "use":
+        return jsonify({"status": "saved", "updated": list(take)})
     return jsonify({"status": "saved", "cleared": [k for k in payload if payload[k] == "" and k != "doi_ok"] + (["abstract"] if "abstract" in payload else [])
                     if d["action"] == "clear" else []})
 

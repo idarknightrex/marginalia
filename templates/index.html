@@ -934,7 +934,7 @@
       <div><div class="field-label">Type</div>
         <!-- v1.8.21: full type list, same as the edit panel and _VALID_SOURCE_TYPES -->
         <select class="field-input" id="ref-type" onchange="updateTypeFields('ref')">
-          <option value="journal">Journal</option><option value="journal article">Journal article</option><option value="book">Book</option><option value="chapter">Chapter</option><option value="conference">Conference</option><option value="conference paper">Conference paper</option><option value="conference presentation">Conference presentation</option><option value="thesis">Thesis</option><option value="report">Report</option><option value="web">Web</option><option value="preprint">Preprint</option><option value="dataset">Dataset</option><option value="essay">Essay</option><option value="keynote">Keynote</option><option value="poster">Poster</option><option value="talk">Talk</option><option value="other">Other</option>
+          <option value="journal">Journal article</option><option value="book">Book</option><option value="chapter">Chapter</option><option value="conference">Conference</option><option value="conference paper">Conference paper</option><option value="conference presentation">Conference presentation</option><option value="thesis">Thesis</option><option value="report">Report</option><option value="web">Web</option><option value="preprint">Preprint</option><option value="dataset">Dataset</option><option value="essay">Essay</option><option value="keynote">Keynote</option><option value="poster">Poster</option><option value="talk">Talk</option><option value="other">Other</option>
         </select>
       </div>
     </div>
@@ -984,7 +984,7 @@
         <!-- v1.8.21: full type list. 1.8.20 listed six types, so any other
              stored type selected nothing and saving blanked it (Dec 3 bug). -->
         <select id="edit-type" onchange="updateTypeFields('edit')">
-          <option value="journal">Journal</option><option value="journal article">Journal article</option><option value="book">Book</option><option value="chapter">Chapter</option><option value="conference">Conference</option><option value="conference paper">Conference paper</option><option value="conference presentation">Conference presentation</option><option value="thesis">Thesis</option><option value="report">Report</option><option value="web">Web</option><option value="preprint">Preprint</option><option value="dataset">Dataset</option><option value="essay">Essay</option><option value="keynote">Keynote</option><option value="poster">Poster</option><option value="talk">Talk</option><option value="other">Other</option>
+          <option value="journal">Journal article</option><option value="book">Book</option><option value="chapter">Chapter</option><option value="conference">Conference</option><option value="conference paper">Conference paper</option><option value="conference presentation">Conference presentation</option><option value="thesis">Thesis</option><option value="report">Report</option><option value="web">Web</option><option value="preprint">Preprint</option><option value="dataset">Dataset</option><option value="essay">Essay</option><option value="keynote">Keynote</option><option value="poster">Poster</option><option value="talk">Talk</option><option value="other">Other</option>
         </select>
       </div>
     </div>
@@ -997,7 +997,7 @@
         <button type="button" class="btn-secondary" id="edit-doi-refetch-btn" style="font-size:10px" onclick="doiRefetch(editingFilename)" data-tooltip="Fills blank fields from the DOI: citation fields (journal, volume, issue, pages, publisher, ISBN) from CrossRef, keywords from OpenAlex when the keywords field is empty, and the abstract (CrossRef, then OpenAlex) when the Abstract is empty. Never changes a filled field unless Override existing is ticked; never replaces an abstract.">&#x1F504; Enrich from DOI</button>
         <label style="font-size:10px;color:var(--muted);cursor:pointer"><input type="checkbox" id="edit-doi-refetch-force" style="margin-right:4px">Override existing</label>
       </div>
-      <div style="font-size:10px;color:var(--muted);margin-top:3px"><span id="edit-doi-refetch-status">fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex) · abstract (CrossRef, then OpenAlex)</span> <span id="edit-find-doi-status"></span></div>
+      <div style="font-size:10px;color:var(--muted);margin-top:3px"><span id="edit-doi-refetch-status">updates the type; fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex) · abstract (CrossRef, then OpenAlex)</span> <span id="edit-find-doi-status"></span></div>
       <div id="edit-doi-fit" style="font-size:11px;margin-top:3px"></div>
       <label style="font-size:10px;color:var(--muted);cursor:pointer;display:block;margin-top:3px"><input type="checkbox" id="edit-doi-none" style="margin-right:4px">No DOI exists for this work (stops the "no DOI" warning)</label>
       <div id="edit-find-doi-results" style="display:none;margin-top:6px;border:1px solid var(--border);border-radius:4px;padding:8px;background:var(--bg);max-height:260px;overflow-y:auto"></div>
@@ -1244,11 +1244,11 @@
         <select id="writing-edit-status" style="width:100%;padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px">
           <option value="drafting">Drafting</option><option value="in-progress">In progress</option>
           <option value="submitted">Submitted</option><option value="published">Published</option>
-          <option value="archived">Archived</option>
         </select>
       </div>
     </div>
-    <div class="edit-field"><label>Project Connection</label><input id="writing-edit-project" type="text" placeholder="project-slug (optional)"></div>
+    <div class="edit-field"><label>Target <span style="font-family:monospace;font-size:10px;color:var(--muted);font-weight:normal">where it is going or went: a funder, journal, conference, year</span></label><input id="writing-edit-target" type="text" placeholder="optional"></div>
+    <div class="edit-field"><label>Project Connection</label><input id="writing-edit-project" type="text" placeholder="project-slug (optional)" list="project-slugs-list" autocomplete="off"></div>
     <div class="edit-field">
       <label>Abstract <span style="font-family:monospace;font-size:10px;color:var(--muted);font-weight:normal">2–4 sentences — argument, scope, intended venue</span></label>
       <textarea id="writing-edit-abstract" rows="4" placeholder="What this piece argues, its scope, and where it's headed..."></textarea>
