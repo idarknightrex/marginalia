@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.47.0101-0129
+Marginalia — app.py  v1.8.48.0101-0223
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -118,7 +118,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.47.0101-0129"
+APP_VERSION = "1.8.48.0101-0223"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.

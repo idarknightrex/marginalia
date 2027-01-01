@@ -741,6 +741,7 @@ async function loadReferences() {
   allRefs = await res.json();
   document.getElementById('ref-count').textContent = allRefs.length + ' sources';
   renderRefs();
+  if (_auditShown) runLibraryAudit(true);   // v1.8.48: what you fixed leaves the audit list
   // Backfill audit flags on any refs written before v1.8.13 — fire-and-forget, reload when done
   if (allRefs.some(r => !r.audit_worst)) {
     fetch('/api/references/audit/backfill', { method: 'POST' })
@@ -1770,22 +1771,24 @@ async function syncBibtex(btn) {
   }
 }
 
-async function runLibraryAudit() {
+// quiet: after a fix, the list is brought up to date where it stands (v1.8.48)
+let _auditShown = false;
+async function runLibraryAudit(quiet) {
   const btn     = document.getElementById('run-audit-btn');
   const summary = document.getElementById('audit-summary');
   const result  = document.getElementById('audit-result');
-  btn.textContent = 'Scanning...'; btn.disabled = true;
-  result.innerHTML = '';
-  summary.textContent = '';
+  if (!quiet) { btn.textContent = 'Scanning...'; btn.disabled = true; result.innerHTML = ''; summary.textContent = ''; }
+  const top = window.scrollY;
   try {
     const res  = await fetch('/api/references/audit?limit=500');
     const data = await res.json();
     // Auto-expand the bar to show results
     const expanded = document.getElementById('audit-expanded');
     const chevron  = document.getElementById('audit-bar-chevron');
-    if (expanded) { expanded.style.display = 'block'; }
-    if (chevron)  { chevron.innerHTML = '&#9650;'; }
+    if (expanded && !quiet) { expanded.style.display = 'block'; }
+    if (chevron && !quiet)  { chevron.innerHTML = '&#9650;'; }
     if (data.error) {
+      if (quiet) return;
       result.innerHTML = '<div style="color:#c84b4b;font-family:monospace;font-size:11px">Error: ' + escHtml(data.error) + '</div>';
     } else {
       _auditData = data.refs || [];
@@ -1800,12 +1803,14 @@ async function runLibraryAudit() {
           '<span style="color:#c9a832">' + warn + ' warn</span> · ' +
           '<span style="color:var(--muted)">' + noise + ' noise</span>' +
           (info ? ' · <span style="color:var(--muted)">' + info + ' info only (no keywords)</span>' : '');
-      renderAuditTable();
+      renderAuditTable(); _auditShown = true;
+      if (quiet && window.scrollY !== top) window.scrollTo(0, top);
     }
   } catch(e) {
+    if (quiet) return;
     result.innerHTML = '<div style="color:#c84b4b;font-family:monospace;font-size:11px">Scan failed: ' + escHtml(e.message) + '</div>';
   }
-  btn.textContent = 'Run'; btn.disabled = false;
+  if (!quiet) { btn.textContent = 'Run'; btn.disabled = false; }
 }
 
 // v1.8.36: keywords too broad to tell sources apart
@@ -1897,13 +1902,12 @@ function renderAuditTable() {
       (i.doi_why ? ' <button class="btn-secondary" style="font-size:10px;padding:0 6px" data-doi="' + escHtml(r.filename) + '">Look at both</button>' : '') + '</div>'
     ).join('');
     const titleDisp = r.title ? escHtml(r.title) : '<em style="color:var(--muted)">(no title)</em>';
-    const fnJson    = JSON.stringify(r.filename);
-    const plainTitle = (r.title || r.filename.replace(/\.md$/, '')).replace(/<[^>]*>/g, '');
-    const titleJson = JSON.stringify(plainTitle);
-    html += '<tr style="border-bottom:1px solid var(--border)">';
+    // v1.8.48: the arrow's click was written with quotes that cut it short, so it never worked
+    html += '<tr data-ref="' + escHtml(r.filename) + '" title="Open in Edit" style="border-bottom:1px solid var(--border);cursor:pointer">';
     html += '<td style="padding:6px 4px;vertical-align:top;white-space:nowrap">'
           + '<span style="color:' + color + ';font-size:13px;margin-right:6px">' + icon + '</span>'
-          + '<button onclick="auditOpenRef(' + fnJson + ',' + titleJson + ')" style="background:none;border:1px solid var(--border);border-radius:3px;color:var(--accent);font-family:monospace;font-size:10px;padding:1px 5px;cursor:pointer" title="Find in References">→</button>'
+          + '<button class="btn-secondary" style="font-size:10px;padding:1px 6px" data-edit>Edit</button> '
+          + '<button class="btn-secondary" style="font-size:10px;padding:1px 6px" data-fix title="See what can be fixed. Nothing is saved until you apply">&#128295; Fix</button>'
           + '</td>';
     html += '<td style="padding:6px 6px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:top">' + titleDisp + '</td>';
     html += '<td style="padding:6px 6px;color:var(--muted);white-space:nowrap;vertical-align:top">' + escHtml((r.authors || '').split(';')[0].split(',')[0]) + ' ' + escHtml(r.year || '') + '</td>';
@@ -1913,6 +1917,11 @@ function renderAuditTable() {
   html += '</tbody></table></div>';
   result.style.display = 'block';
   result.innerHTML = html;
+  result.querySelectorAll('tr[data-ref]').forEach(tr => {
+    const f = tr.dataset.ref, edit = () => { const ref = (allRefs || []).find(x => x._filename === f); if (ref) openEditModal(ref); else auditOpenRef(f, ''); };
+    tr.onclick = e => { if (!e.target.closest('button,a') && !String(window.getSelection())) edit(); };
+    tr.querySelector('[data-edit]').onclick = edit; tr.querySelector('[data-fix]').onclick = () => openFix(f);
+  });
   result.querySelectorAll('[data-merge]').forEach(b => { b.onclick = () => openMerge(b.dataset.merge, b.dataset.with); });
   result.querySelectorAll('[data-doi]').forEach(b => { b.onclick = () => openDoiCheck(b.dataset.doi); });
 }
@@ -4229,15 +4238,15 @@ function openClusterModal(sessions, clusterTitle) {
   }
   modal.innerHTML = '<div style="background:var(--bg);border:1px solid var(--border);border-radius:6px;width:min(680px,92vw);max-height:80vh;display:flex;flex-direction:column;overflow:hidden">' +
     '<div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">' +
-    '<div><span style="font-family:monospace;font-size:12px;color:var(--text)">' + clusterTitle + '</span>' +
+    '<div><span style="font-family:monospace;font-size:12px;color:var(--text)">' + escHtml(clusterTitle) + '</span>' +
     '<span style="font-family:monospace;font-size:10px;color:var(--muted);margin-left:10px">' + sessions.length + ' sessions in this thread</span></div>' +
     '<span onclick="document.getElementById(\'session-view-modal\').remove()" style="cursor:pointer;color:var(--muted);font-size:18px;line-height:1">&times;</span>' +
     '</div>' +
     '<div style="padding:10px 16px;overflow-y:auto;flex:1">' +
     sessions.map(s => '<div style="padding:8px 0;border-bottom:1px solid var(--border)">' +
       '<div style="font-family:monospace;font-size:9px;color:var(--muted);margin-bottom:3px">' + (s.created || s.filename || '').slice(0,16).replace('T',' ') + ' UTC</div>' +
-      '<div style="font-family:Georgia,serif;font-size:12px;color:var(--accent);cursor:pointer;text-decoration:underline dotted" onclick="openSessionModal(\'' + s.filename + '\',\'' + (s.title || s.filename).replace(/'/g, "\\'") + '\')">' +
-      (s.title || s.filename) + '</div>' +
+      '<div style="font-family:Georgia,serif;font-size:12px;color:var(--accent);cursor:pointer;text-decoration:underline dotted" data-session="' + escHtml(s.filename) + '" data-title="' + escHtml(s.title || s.filename) + '" onclick="openSessionModal(this.dataset.session, this.dataset.title)">' +
+      escHtml(s.title || s.filename) + '</div>' +
       '</div>'
     ).join('') +
     '</div>' +
@@ -7817,7 +7826,6 @@ function renderMerge(d, host) {
       (r.cited_via_moved.length ? '; ' + r.cited_via_moved.length + ' secondary citation(s) repointed' : '') + '. The other file is in Trash.';
     go.textContent = 'Done';
     await loadReferences();
-    if (_auditData.length) runLibraryAudit();   // v1.8.44: the pair leaves the list
   };
   foot.appendChild(msg); foot.appendChild(go);
   host.appendChild(foot);
@@ -8826,7 +8834,6 @@ async function openDoiCheck(filename, data) {
     try {
       const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ER ? { action: action === 'ok' ? 'keep' : action, fields, id: ER } : { action, fields, doi: d.doi }) }), j = await r.json(); if (!r.ok) throw new Error(j.error || 'not saved');
       await loadReferences();
-      if (_auditData.length) runLibraryAudit();
       if (document.getElementById('doi-all-out')) pollDoiAll();
       const ref = (allRefs || []).find(x => x._filename === filename);
       if (editing && ref) {   // so a later Save doesn't put the old values back
