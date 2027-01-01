@@ -3200,7 +3200,8 @@ function renderWritingRefcheck(rc) {
       go.className = 'ref-action'; go.style.cssText = 'font-size:9px;padding:0 5px;margin-left:4px';
       go.textContent = '→'; go.title = 'Find in References';
       go.onclick = () => auditOpenRef(x.filename, x.title || '');
-      t.appendChild(fix); t.appendChild(go);
+      if (x.issues.some(i => i.field !== 'two_keys' && (i.severity === 'warning' || i.severity === 'critical'))) t.appendChild(fix);   // v1.8.51: two keys are mended in the text, not here
+      t.appendChild(go);
       row.appendChild(t);
       x.issues.filter(i => i.severity === 'warning' || i.severity === 'critical').forEach(i => {
         const d = document.createElement('div');
@@ -3338,6 +3339,8 @@ async function openWritingPanel(slug, version) {
     go.textContent = '→'; go.title = 'Find in References';
     go.onclick = () => { document.getElementById('writing-panel').remove(); auditOpenRef(c.filename, c.title || ''); };
     row.appendChild(go);
+    const twin = d.cites.filter(x => x.filename === c.filename && x.key !== c.key).map(x => '@' + x.key);   // v1.8.51
+    if (twin.length) row.appendChild(_el('div', 'color:#c0392b;padding-left:10px', '✖ same source as ' + twin.join(', ') + '. Use one of them in Zettlr, or it is listed twice.'));
     cs.appendChild(row);
   });
 
@@ -7088,7 +7091,11 @@ const _FIX_KIND_HELP = {
 // function that applies the ticked proposals.
 function renderFixEntry(entry, host, onDone) {
   host.innerHTML = '';
-  const props = entry.proposals || [];
+  // v1.8.50: answers to one question stand together and only one can be picked
+  const raw = entry.proposals || [], props = [], count = g => raw.filter(x => x.group === g && x.kind === 'set').length;
+  raw.forEach(p => { if (props.includes(p)) return; props.push(p); if (p.group) raw.forEach(q => { if (q.group === p.group && !props.includes(q)) props.push(q); }); });
+  const ASK = { argconn: 'Where does this text belong?', year_mismatch: 'The cite key and the year disagree. Which is right?', absmodel: 'How much of the Abstract is model text?' }, asked = new Set();
+  const clash = (p, q) => p !== q && ((p.group && p.group === q.group) || (p.field === q.field && !(p.append && q.append)));
   const writable = props.filter(p => ['set', 'choose', 'pick'].includes(p.kind));
   if (!props.length) {
     host.appendChild(_el('div', 'color:var(--muted);padding:6px 0', 'Nothing to fix here that Fix knows how to propose.'));
@@ -7096,15 +7103,23 @@ function renderFixEntry(entry, host, onDone) {
   }
   const state = {};
   props.forEach(p => {
-    const row = _el('div', 'padding:7px 0;border-bottom:1px solid var(--border)');
+    const either = p.kind === 'set' && p.group && count(p.group) > 1;
+    if (either && !asked.has(p.group)) { asked.add(p.group); const h = _el('div', 'margin-top:8px;font-size:12px;font-weight:bold', ASK[p.group] || 'These are alternatives.'); h.appendChild(_el('span', 'font-weight:normal;color:var(--muted)', '  Pick one. Click it again to leave things as they are.')); host.appendChild(h); }
+    const row = _el('div', 'padding:7px 0;border-bottom:1px solid var(--border)' + (either ? ';padding-left:12px' : ''));
     const top = _el('div', 'display:flex;gap:8px;align-items:flex-start');
     const label = _el('div', 'flex:1');
-    const fieldName = ({ _library: 'library', key_year_ok: 'year check', url_doi: 'DOI / URL' })[p.field] || p.field;
+    const fieldName = ({ _library: 'library', key_year_ok: 'keep both as they are', url_doi: 'DOI / URL', user_notes: 'Your Notes', imported_notes: 'Imported notes', cite_key: 'cite key' })[p.field] || p.field;
     label.appendChild(_el('span', 'font-family:monospace;font-size:10px;color:var(--muted);margin-right:6px', fieldName));
     const src = _el('span', 'font-size:9px;border:1px solid var(--border);border-radius:3px;padding:0 4px;color:var(--muted)', p.source || '');
     if (p.kind === 'set') {
-      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!p.ticked;
-      state[p.id] = { cb };
+      const cb = document.createElement('input'); cb.type = either ? 'radio' : 'checkbox'; cb.style.cursor = 'pointer';
+      cb.checked = !!p.ticked && !props.some(q => state[q.id] && state[q.id].cb && state[q.id].cb.checked && clash(p, q));
+      let on = cb.checked;
+      cb.onclick = () => {
+        cb.checked = on = !on;
+        if (on) props.forEach(q => { const o = state[q.id]; if (o && o.cb && clash(p, q)) o.off(); });
+      };
+      state[p.id] = { cb, off: () => { cb.checked = on = false; } };
       top.appendChild(cb);
       const diff = _el('div', 'margin-top:2px');
       if (p.append) {   // v1.8.36: a move adds to the field; nothing there is removed
@@ -7151,7 +7166,7 @@ function renderFixEntry(entry, host, onDone) {
         b.onclick = () => { const r = (allRefs || []).find(x => x._filename === entry.ref); if (r) { document.getElementById('fix-overlay')?.remove(); document.getElementById('pen-overlay')?.remove(); openEditModal(r); setTimeout(() => findDoi(entry.ref), 200); } };
         const n = _el('button', 'font-size:10px', 'None exists for this work'); n.className = 'btn-secondary';
         n.onclick = async () => { n.disabled = true; await fetch('/api/references/' + encodeURIComponent(entry.ref), { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ doi_none: 'true', _source: 'researcher' }) }); n.textContent = '✓ marked'; };
-        btns.appendChild(b); btns.appendChild(n);
+        btns.appendChild(b); if (!(((allRefs || []).find(x => x._filename === entry.ref) || {}).core_id || {}).kind) btns.appendChild(n);   // v1.8.50: it has an identifier already
       } else if (p.proposed === 'doi_check') {   // v1.8.44
         const b = _el('button', 'font-size:10px', 'Look at both'); b.className = 'btn-secondary';
         b.onclick = () => { document.getElementById('fix-overlay')?.remove(); document.getElementById('pen-overlay')?.remove(); openDoiCheck(entry.ref); };

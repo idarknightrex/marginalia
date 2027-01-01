@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.49.0101-0551
+Marginalia — app.py  v1.8.51.0101-2259
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -118,7 +118,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.49.0101-0551"
+APP_VERSION = "1.8.51.0101-2259"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -3520,6 +3520,27 @@ def _apa_annotate(refs: list) -> list:
     return refs
 
 
+def _keys_used(body: str) -> dict:
+    """{@key: times} as cited in a text, in order of first use."""
+    out = {}
+    for k in _CITE_AT_RE.findall(body or ""):
+        k = k.rstrip(".:")
+        out[k] = out.get(k, 0) + 1
+    return out
+
+
+def _two_keys_note(ref: dict, used: dict) -> str:
+    """v1.8.51: one source cited under its old and its new key in the same text.
+    Both keys work, but Zettlr counts two works. "" when there is only one."""
+    own = [k for k in dict.fromkeys([ref.get("export_key", ""), _export_cite_key(ref)[0]] + _aliases(ref)) if k and used.get(k)]
+    if len(own) < 2:
+        return ""
+    yr = str(ref.get("year") or "n.d.")
+    return ("one source under " + ("two" if len(own) == 2 else str(len(own))) + " keys: " + ", ".join(f"@{k} ({used[k]}\u00d7)" for k in own)
+            + f". Zettlr lists it {'twice' if len(own) == 2 else str(len(own)) + ' times'}, as {yr}a and {yr}b. In Zettlr, replace "
+            + " and ".join("@" + k for k in own[1:]) + f" with @{own[0]}, then import the text again")
+
+
 def _writing_refcheck(refs: list = None) -> dict:
     """Per Writing file: cited references with their problems, and @keys
     that no reference answers to (Pandoc prints those as ???)."""
@@ -3548,10 +3569,8 @@ def _writing_refcheck(refs: list = None) -> dict:
         if _wfp:
             body = _writing_cite_text(_wmeta, slug, _wbody)   # v1.8.34: the imported text counts
         keys, unknown = [], []
-        for k in _CITE_AT_RE.findall(body):
-            k = k.rstrip(".:")
-            if k in keys or k in unknown:
-                continue
+        used = _keys_used(body)
+        for k in used:
             (keys if k in key_to_ref else unknown).append(k)
         rows, seen = [], set()
         for k in keys:
@@ -3575,6 +3594,9 @@ def _writing_refcheck(refs: list = None) -> dict:
                 issues.append({"field": "secondary_citation", "cls": "prints", "severity": "critical",
                                "reason": "secondary citation cited with @ — it is not in the export, so it prints as ???; "
                                          "cite the source you read and write \"as cited in\""})
+            _two = _two_keys_note(r, used)
+            if _two:
+                issues.append({"field": "two_keys", "cls": "prints", "severity": "critical", "reason": _two})
             fa = feats.get(fn)
             for r2 in refs:
                 fn2 = r2.get("_filename", "")
@@ -9783,7 +9805,7 @@ def pen_apply():
         if p["field"] in fields_seen and not (p.get("append") and (p["field"] in _appends or p["field"] in _cleared)):
             return jsonify({"error": f"two changes to {p['field']} ticked; untick one"}), 409
         if p.get("group") and p["group"] in fields_seen:
-            return jsonify({"error": "two alternatives for the same issue are ticked (e.g. change the year AND keep it); untick one"}), 409
+            return jsonify({"error": "two answers to the same question are picked. Keep one of them"}), 409
         fields_seen.add(p["field"])
         if p.get("group"):
             fields_seen.add(p["group"])
