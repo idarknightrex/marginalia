@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.46.0101-0112
+Marginalia — app.py  v1.8.47.0101-0129
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -118,7 +118,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.46.0101-0112"
+APP_VERSION = "1.8.47.0101-0129"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -375,6 +375,9 @@ def write_canonical_reference(data: dict) -> Path:
     # if it already looked like a URL, so the audit can show it, never dropped
     # silently when it carried a URL.
     _raw_url = (data.get("url_doi") or "").strip()
+    _eric = _eric_id(data.get("eric_id")) or _eric_id(_raw_url)   # v1.8.47
+    if _eric and _ERIC_NUM_RE.match(_raw_url):
+        _raw_url = _eric_page(_eric)
     _hk, _hv = _norm_handle(_raw_url)
     if _hk:
         _raw_url = _hv   # v1.8.26: Handle (or DOI written as a Handle)
@@ -426,6 +429,7 @@ def write_canonical_reference(data: dict) -> Path:
                    ("author_orcids", re.sub(r"[\r\n]+", " ", str(data.get("author_orcids") or ""))[:400]),
                    ("s2_id", re.sub(r"[^\w]", "", str(data.get("s2_id") or ""))[:40]),
                    ("openalex_id", re.sub(r"[^\w]", "", str(data.get("openalex_id") or ""))[:40]),
+                   ("eric_id", _eric),
                    ("abstract_source", re.sub(r"[\r\n]+", " ", str(data.get("abstract_source") or "")).strip()[:60]
                     if str(data.get("abstract") or "").strip() else ""),
                    # v1.8.31: APA 7 elements (CrossRef supplies some of them)
@@ -616,6 +620,38 @@ def _norm_handle(raw: str):
     return "hdl", "https://hdl.handle.net/" + h
 
 
+# ─── ERIC numbers (v1.8.47) ───────────────────────────────────────────────────
+# EJ: a journal article ERIC indexes. ED: a document ERIC holds. seeds: eric
+_ERIC_URL_RE = re.compile(r"^https?://(?:www\.|files\.)?eric\.ed\.gov/\S*?\b(E[DJ]\d{5,7})(?!\d)", re.I)
+_ERIC_NUM_RE = re.compile(r"^(?:ERIC\s*(?:no\.?|number|#)?\s*:?\s*)?(E[DJ])[\s-]?(\d{3})[\s-]?(\d{2,4})$", re.I)
+
+
+def _eric_id(raw) -> str:
+    """"EJ1234567" or "ED123456" from a number as typed or an ERIC link, or ""."""
+    t = str(raw or "").strip()
+    m = _ERIC_URL_RE.match(t)
+    if m:
+        return m.group(1).upper()
+    m = _ERIC_NUM_RE.match(t)
+    return (m.group(1) + m.group(2) + m.group(3)).upper() if m else ""
+
+
+def _ref_eric(ref: dict) -> str:
+    """The stored number, or the one in an ERIC link."""
+    return _eric_id(ref.get("eric_id")) or _eric_id(ref.get("url_doi"))
+
+
+def _eric_page(eid: str) -> str:
+    return "https://eric.ed.gov/?id=" + eid if eid else ""
+
+
+def _eric_only(ref: dict) -> str:
+    """The ED number, when the researcher has said the work is only in ERIC.
+    APA 7 prints the number and "ERIC" for those and for nothing else."""
+    eid = _ref_eric(ref)
+    return eid if eid.startswith("ED") and str(ref.get("eric_only") or "").lower() == "true" and not _norm_doi(ref.get("url_doi") or "") else ""
+
+
 def _one_type(t) -> str:
     """v1.8.46: "journal" and "journal article" were two menu entries for one
     kind (they always exported the same). Read as "journal"; a file is only
@@ -765,6 +801,12 @@ def _split_suffix(tok: str):
     parts = [x.strip() for x in tok.split(",")]
     if len(parts) == 3 and parts[0] and parts[1] and _NAME_SUFFIX_RE.match(parts[2]):
         return parts[0] + ", " + parts[1], parts[2]
+    # v1.8.47: "Eagan, Jr., M. K." (BibTeX order) and "Eagan Jr., M. K."
+    if len(parts) == 3 and parts[0] and parts[2] and _NAME_SUFFIX_RE.match(parts[1]):
+        return parts[0] + ", " + parts[2], parts[1]
+    m = re.match(r"^(.+\S)\s+((?:jr|sr)\.?|ii|iii|iv)$", parts[0], re.I) if len(parts) == 2 and parts[1] else None
+    if m:
+        return m.group(1) + ", " + parts[1], m.group(2)
     return tok, ""
 
 
@@ -1560,6 +1602,8 @@ def read_all_references() -> list:
                     meta["_filename"] = filepath.name
                     if meta.get("source_type"):
                         meta["source_type"] = _one_type(meta["source_type"])
+                    if _ref_eric(meta):
+                        meta["eric_id"] = _ref_eric(meta)   # an ERIC link counts; the file is not touched
                     body = _tidy_logs(parts[2])   # v1.8.38: in memory; the file is put right on its next save
                     extract_section = _extract_section_text
                     meta["abstract"]             = extract_section(body, "Abstract")
@@ -2109,6 +2153,7 @@ def parse_ris_import(text: str) -> list:
         elif tag in ("AU","A1","A2"): authors.append(val)
         elif tag in ("PY","Y1"): current["year"] = val[:4]
         elif tag == "DO": current["url_doi"] = val
+        elif tag in ("AN", "ID") and _eric_id(val): current["eric_id"] = _eric_id(val)   # v1.8.47
         elif tag == "UR": current.setdefault("url_doi", val)
         elif tag in ("JO","JF","T2"): current.setdefault("journal", val)
         elif tag == "VL": current["volume"] = val
@@ -2147,6 +2192,72 @@ def lookup_doi(doi: str) -> dict:
         return {"_error": "this DOI is not registered anywhere (CrossRef and doi.org both: not found). "
                           "It is probably mistyped: use Find DOI, or tick No DOI exists.", "url_doi": res.get("url_doi", doi)}
     return {"_error": f"CrossRef: {res['_error']}; doi.org: {alt['_error']}", "url_doi": res.get("url_doi", doi)}
+
+
+_ERIC_FIELDS = ("id,title,author,source,sourceid,publicationdateyear,description,subject,publicationtype,peerreviewed,"
+                "isbn,issn,publisher,url,e_fulltextauth,institution")
+
+
+def _eric_get(search: str, rows: int = 1) -> list:
+    """Records from ERIC's public API (no key). Raises with a plain reason."""
+    import urllib.request as _ur, urllib.parse as _up
+    last = None
+    for extra in ({"fields": _ERIC_FIELDS}, {}):   # without the list if it is refused
+        q = _up.urlencode({"search": search, "format": "json", "start": 0, "rows": rows, **extra})
+        try:
+            with _ur.urlopen(_ur.Request("https://api.ies.ed.gov/eric/?" + q, headers={"User-Agent": f"Marginalia/{APP_VERSION}", "Accept": "application/json"}), timeout=15) as r:
+                docs = (json.loads(r.read(4_000_000)).get("response") or {}).get("docs")
+            if isinstance(docs, list):
+                return [d for d in docs if isinstance(d, dict)]
+            last = "the answer had no records in it"
+        except Exception as e:
+            last = str(e)
+    raise RuntimeError(f"ERIC didn't answer as expected: {str(last)[:160]}")
+
+
+def _eric_rec(doc: dict) -> dict:
+    """An ERIC record in Marginalia's fields (same shape as lookup_doi)."""
+    one = lambda v: str((v[0] if v else "") if isinstance(v, list) else (v or "")).strip()
+    many = lambda v: [str(x).strip() for x in (v if isinstance(v, list) else [v] if v else []) if str(x).strip()]
+    eid = _eric_id(one(doc.get("id")))
+    kinds = " | ".join(many(doc.get("publicationtype"))).lower()
+    kind = "journal" if eid.startswith("EJ") or "journal articles" in kinds else "thesis" if "dissertation" in kinds else \
+        "book" if "books" in kinds else "conference presentation" if "speeches/meeting" in kinds else "report" if "reports" in kinds else "other"
+    sid = one(doc.get("sourceid"))
+    part = lambda rx: (re.search(rx, sid) or [None, ""])[1]
+    pages = part(r"\bp(\d+(?:-\d+)?)\b")
+    if "-" in pages:   # ERIC shortens the second number: p101-09
+        x, y = pages.split("-")
+        pages = x + "-" + (x[:len(x) - len(y)] + y if len(y) < len(x) else y)
+    source, pub = one(doc.get("source")), one(doc.get("publisher"))
+    if kind == "journal":
+        pub = ""   # not printed for an article, and ERIC's holds a postal address
+    else:
+        pub = re.split(r"(?<!Ltd)(?<!Inc)(?<!Co)(?<!St)\. |;", source if source and source.lower() != "online submission" else pub)[0].strip(" .")[:120]
+    url = one(doc.get("url"))
+    doi = _norm_doi(url) if "10." in url else ""
+    full = one(doc.get("e_fulltextauth")).upper() in ("T", "TRUE", "1")
+    page = f"https://files.eric.ed.gov/fulltext/{eid}.pdf" if full else _eric_page(eid)
+    ab = re.sub(r"\s*\[(?:ABSTRACT FROM AUTHOR|Author)\]\s*$", "", one(doc.get("description")), flags=re.I)
+    return {"title": _decode_entities(one(doc.get("title"))), "authors": _decode_entities("; ".join(many(doc.get("author")))),
+            "year": one(doc.get("publicationdateyear"))[:4], "source_type": kind, "journal": _decode_entities(source) if kind == "journal" else "",
+            "volume": part(r"\bv(\d[\w-]*)"), "issue": part(r"\bn(\d[\w-]*)"), "pages": pages, "publisher": _decode_entities(pub),
+            "genre": "PhD thesis" if "doctoral" in kinds else "Master's thesis" if "master" in kinds else "",
+            "isbn": next((i for i in (_norm_isbn(x) for x in many(doc.get("isbn"))) if i), ""),
+            "abstract": _decode_entities(strip_jats(ab)) if ab else "", "abstract_source": "ERIC" if ab else "",
+            "keywords": ", ".join(many(doc.get("subject"))), "keywords_source": "eric" if doc.get("subject") else "",
+            "eric_id": eid, "url_doi": doi or (page if eid.startswith("ED") else ""), "doi": doi, "full_text": full,
+            "peer_reviewed": one(doc.get("peerreviewed")).upper() in ("T", "TRUE", "1"), "_source": "ERIC"}
+
+
+def lookup_eric(eid: str) -> dict:
+    """One ERIC record by its number, or {"_error"}."""
+    try:
+        docs = _eric_get(f'id:"{eid}"')
+    except RuntimeError as e:
+        return {"_error": str(e)}
+    doc = next((d for d in docs if _eric_id((d.get("id") or [""])[0] if isinstance(d.get("id"), list) else d.get("id")) == eid), None)
+    return _eric_rec(doc) if doc else {"_error": f"ERIC has no record {eid}. Check the number"}
 
 
 def _lookup_doi_csl(doi: str) -> dict:
@@ -2477,6 +2588,7 @@ def _dupe_features(ref: dict) -> dict:
         "nwords": len(words),
         "vol":    (ref.get("volume") or "").strip().lower(),
         "isbn":   _isbn13(ref.get("isbn") or ""),   # v1.8.33: 10 and 13 of one edition match
+        "eric":   _ref_eric(ref),   # v1.8.47
     }
 
 
@@ -2495,6 +2607,10 @@ def _dupe_compare(a: dict, b: dict):
     # (editions, hardcover/paperback), so it never blocks on its own.
     if a.get("isbn") and a["isbn"] == b.get("isbn"):
         return ("duplicate", "same ISBN (10- or 13-digit form of the same edition)")
+    if a.get("eric") and a["eric"] == b.get("eric"):
+        if same_title:
+            return ("duplicate", "same ERIC number")
+        return ("review", "same ERIC number but different titles, probably a wrong number on one of them")
     if a["doi"] and b["doi"] and a["doi"] == b["doi"]:
         if same_title:
             return ("duplicate", "DOI match")
@@ -2698,7 +2814,9 @@ def _audit_ref(ref: dict) -> list:
     # report). The warning stops; the confirmation shows in the edit panel.
     doi_none = str(ref.get("doi_none") or "").strip().lower() == "true"
     # v1.8.26: a Handle (hdl.handle.net) is a persistent ID like a DOI.
-    is_hdl = _norm_handle(url_doi)[0] == "hdl"
+    # v1.8.47: so is an ERIC document number. An EJ number isn't enough: the
+    # article may have a DOI, and APA wants that.
+    is_hdl = _norm_handle(url_doi)[0] == "hdl" or _ref_eric(ref).startswith("ED")
     if stype in scholarly and not doi_bare and not doi_none and not is_hdl:
         flag("url_doi", "warning", "no DOI")
 
@@ -3789,6 +3907,8 @@ REFERENCE LIST:
 def doi_lookup():
     doi = request.json.get("doi", "")
     if not doi: return jsonify({"error": "No DOI provided"}), 400
+    if _eric_id(doi):
+        return jsonify(lookup_eric(_eric_id(doi)))   # v1.8.47
     return jsonify(lookup_doi(doi))
 
 
@@ -4719,7 +4839,7 @@ def update_reference(ref_filename):
                "journal","volume","issue","pages","publisher",
                "physical_holding","holding_location","verification_status","reading_status","needs_review","keywords",
                "genre","secondary_citation","cited_via","accessed","doi_none","isbn","key_year_ok","doi_ok",
-               "cite_key_aliases","s2_id","openalex_id","author_orcids","pdf_file","pdf_sha256",
+               "cite_key_aliases","s2_id","openalex_id","eric_id","eric_only","author_orcids","pdf_file","pdf_sha256",
                "weights","abstract_source",
                # v1.8.31: APA 7 elements
                "editors","authors_are_editors","event_title","event_place","event_date",
@@ -4758,12 +4878,19 @@ def update_reference(ref_filename):
             if field == "url_doi" and val and val != (old_meta.get("url_doi") or "").strip():
                 # A NEW value is normalised (DOI bare, URL cleaned). An
                 # unchanged stored value is left exactly as it was.
+                if _ERIC_NUM_RE.match(val):   # v1.8.47: an ERIC number typed here
+                    meta["eric_id"] = _eric_id(val)
+                    val = _eric_page(_eric_id(val))
                 _hk, _hv = _norm_handle(val)
                 if _hk:
                     val = _hv
                 _d = _norm_doi(val)
                 val = _d or ((_clean_url(val) or val) if val.startswith("http") else val)
-            if field in ("secondary_citation", "doi_none", "key_year_ok", "authors_are_editors"):
+            if field == "eric_id":
+                if val and not _eric_id(val):
+                    return jsonify({"error": f"\u201c{val[:40]}\u201d isn't an ERIC number. They look like EJ1234567 or ED123456."}), 400
+                val = _eric_id(val)
+            if field in ("secondary_citation", "doi_none", "key_year_ok", "authors_are_editors", "eric_only"):
                 val = "true" if val.lower() in ("true", "1", "yes") else ""
             if field == "doi_ok":
                 val = _norm_doi(val)
@@ -6038,6 +6165,12 @@ def export_bibtex():
                 fields.append(f"  isbn      = {{{_isbn13(ref['isbn'])}}}")   # v1.8.33: always the 13
             if genre and entry_type == "techreport":
                 fields.append(f"  type      = {{{genre}}}")
+            _ed = _eric_only(ref)   # v1.8.47: APA 7, a work only ERIC holds
+            if _ed:
+                fields = [f for f in fields if not re.match(r"\s*(number|publisher|institution|school|organization)\s*=", f)]
+                fields += [f"  number    = {{{_ed}}}", f"  {'institution' if entry_type == 'techreport' else 'publisher'} = {{ERIC}}"]
+                if not any(re.match(r"\s*url\s*=", f) for f in fields):
+                    fields.append(f"  url       = {{{_eric_page(_ed)}}}")
             via = (ref.get("cited_via","") or "").strip()
             if str(ref.get("secondary_citation","")).strip().lower() == "true" and via:
                 fields.append(f"  note      = {{as cited in {via}}}")
@@ -6225,6 +6358,10 @@ def export_csl_json():
             _acc = _norm_date(ref.get("accessed","") or "")
             if _acc:
                 item["accessed"] = {"date-parts": [[int(x) for x in _acc.split("-")]]}
+            _ed = _eric_only(ref)   # v1.8.47
+            if _ed:
+                item.update(number=_ed, publisher="ERIC")
+                item.setdefault("url", _eric_page(_ed))
             _via = (ref.get("cited_via","") or "").strip()
             if str(ref.get("secondary_citation","")).strip().lower() == "true" and _via:
                 item["note"] = f"as cited in {_via}"
@@ -9019,6 +9156,9 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
                       "proposed": proposed, "source": source, "ticked": bool(ticked), "note": note,
                       "candidates": candidates or [], "keywords_source": keywords_source,
                       "abstract_source": abstract_source, "also": also or {}})
+    def real(ps):
+        """v1.8.47: a change that changes nothing would never "stick"."""
+        return [p for p in ps if not (p["kind"] == "set" and str(p["proposed"]).strip() == str(p["current"]).strip() and not p.get("also") and not p.get("append") and not p.get("clear"))]
     _doi_cache = {}
     def _doi(d):
         if d not in _doi_cache:
@@ -9092,6 +9232,16 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
                     candidates=_kw_candidates([x for x in oa.split(",")], vocab, lambda v, il: True),
                     keywords_source="openalex")
                 filled = True
+        if not filled and _ref_eric(ref) and network:   # v1.8.47
+            _er = lookup_eric(_ref_eric(ref))
+            if _er.get("keywords"):
+                vocab = vocab if vocab is not None else _library_vocab()
+                add("keywords", "choose", "", "ERIC", True,
+                    "ERIC's subject terms for this record, given by its indexers. Dashed chips add little here; tick them if you want them.",
+                    candidates=_kw_candidates([x.strip() for x in _er["keywords"].split(",")], vocab, lambda v, il: True), keywords_source="eric")
+                filled = True
+            elif _er.get("_error"):
+                add("keywords", "info", note=_er["_error"])
         if not filled and book and isbn and network:
             res = _ol_isbn(isbn)
             if res["subjects"]:
@@ -9485,7 +9635,7 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
         if k not in seen:
             seen.add(k)
             out.append(p)
-    return out
+    return real(out)
 
 
 # ── Holding pen storage ──────────────────────────────────────────────────────
@@ -9868,7 +10018,7 @@ def _doi_version_plan(ref: dict, rec: dict) -> list:
     return rows
 
 
-def _doi_payload(ref: dict, rec: dict, doi: str) -> dict:
+def _doi_payload(ref: dict, rec: dict, doi: str, src_re: str = r"crossref|openalex|doi\.org") -> dict:
     """Both works side by side, and which of the reference's fields hold the
     other work's values."""
     def flat(v):
@@ -9878,7 +10028,7 @@ def _doi_payload(ref: dict, rec: dict, doi: str) -> dict:
         v = str(ref.get(f) or "").strip()
         if v and flat(v) == flat(rec.get(f)):
             took.append({"field": f, "value": v, "tick": True, "note": "the same as the other work"})
-    src = lambda k: re.match(r"crossref|openalex|doi\.org", str(ref.get(k) or ""), re.I)
+    src = lambda k: re.match(src_re, str(ref.get(k) or ""), re.I)
     ab = str(ref.get("abstract") or "").strip()
     if ab and (src("abstract_source") or (rec.get("abstract") and _text_similarity(ab, rec["abstract"]) >= 0.8)):
         same = bool(rec.get("abstract")) and _text_similarity(ab, rec["abstract"]) >= 0.8
@@ -10053,6 +10203,105 @@ def doi_check_ref(ref_filename):
         return jsonify({"status": "saved", "updated": list(take)})
     return jsonify({"status": "saved", "cleared": [k for k in payload if payload[k] == "" and k != "doi_ok"] + (["abstract"] if "abstract" in payload else [])
                     if d["action"] == "clear" else []})
+
+
+# ─── ERIC on a reference (v1.8.47) ────────────────────────────────────────────
+def _eric_keywords(rec: dict) -> str:
+    """ERIC's subject terms, without the ones that say little in this library."""
+    broad, out = _too_broad_words(), []
+    for t in normalise_keywords(rec.get("keywords") or "").split(","):
+        t = t.strip()
+        if t and t not in out and not _kw_broad_note(t, broad):
+            out.append(t)
+    return ", ".join(out[:12])
+
+
+@app.route("/api/references/<ref_filename>/eric", methods=["GET", "POST"])
+def ref_eric(ref_filename):
+    """GET: records in ERIC that look like this reference. POST {id, action}:
+    "fill" (blanks only; stops and shows both when they differ), "use" with
+    fields (take ERIC's version), "keep" (the number only), "clear"."""
+    ref = _ref_by_file(ref_filename)
+    if ref is None:
+        return jsonify({"error": "Reference not found"}), 404
+    if request.method == "GET":
+        title = re.sub(r'[^\w\s\'-]', " ", str(ref.get("title") or "")).strip()
+        if len(title) < 4:
+            return jsonify({"error": "This reference has no title to search for"}), 400
+        main = re.sub(r'[^\w\s\'-]', " ", str(ref.get("title") or "").split(":")[0]).strip()
+        who = _first_surname(ref.get("authors") or "")
+        found = {}
+        try:
+            for q in (f'title:"{main if len(main.split()) > 2 else title}"', f"{title} {who}".strip()):
+                for d in _eric_get(q[:300], 15):
+                    r = _eric_rec(d)
+                    if r["eric_id"]:
+                        found.setdefault(r["eric_id"], r)
+                if any(_same_work_title(ref["title"], r["title"]) for r in found.values()):
+                    break
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 502
+        rank = lambda r: (not _same_work_title(ref["title"], r["title"]), -_text_similarity(ref["title"], r["title"]))
+        return jsonify({"records": [{k: r[k] for k in ("eric_id", "title", "authors", "year", "journal", "publisher", "full_text", "peer_reviewed")}
+                                    for r in sorted(found.values(), key=rank)[:8]]})
+    d = request.get_json(silent=True)
+    d = d if isinstance(d, dict) else {}
+    act, eid = d.get("action"), _eric_id(d.get("id"))
+    own_link = bool(_eric_id(ref.get("url_doi")))
+    if act == "clear":
+        payload = {"eric_id": "", "eric_only": "", "_source": "wrong ERIC number", **({"url_doi": ""} if own_link else {})}
+        took = [r["field"] for r in _doi_payload(ref, lookup_eric(eid), eid, "eric")["took"]] if eid and not d.get("fields") == [] else []
+        for f in (d.get("fields") if isinstance(d.get("fields"), list) else []):
+            if isinstance(f, str) and f in took:
+                payload[f] = "" if f != "abstract" else "<!-- cleared: it came with a wrong ERIC number -->"
+                if f == "abstract":
+                    payload["abstract_source"] = ""
+        done = []
+    elif act in ("fill", "use", "keep"):
+        if not eid:
+            return jsonify({"error": "That isn't an ERIC number. They look like EJ1234567 or ED123456"}), 400
+        payload, done = {"eric_id": eid, "_source": "researcher" if act == "keep" else "ERIC"}, []
+        if act != "keep":
+            rec = lookup_eric(eid)
+            if rec.get("_error"):
+                return jsonify({"error": "Nothing was changed: " + rec["_error"]}), 502
+            plan = _doi_version_plan(ref, rec)
+            if act == "fill" and _doi_why(ref, rec):
+                return jsonify({"status": "mismatch", "eric": eid, **_doi_payload(ref, rec, eid, "eric")}), 409
+            if act == "use":
+                want = [f for f in (d.get("fields") if isinstance(d.get("fields"), list) else []) if isinstance(f, str)]
+                take = {r["field"]: r["new"] for r in plan if r["field"] in want and r["field"] != "cite_key"}
+                if not take:
+                    return jsonify({"error": "Nothing is ticked"}), 400
+                key = _rekey(ref, take) if "cite_key" in want else ""
+                if key:
+                    take["cite_key"], payload["_keep_old_key"] = key, True
+            else:
+                take = {r["field"]: r["new"] for r in plan if r["new"] and r["field"] != "cite_key"
+                        and (not r["old"] or (r["field"] == "source_type" and (r["old"] == "other" or _doi_type_note(ref, rec))))}
+            payload.update(take)
+            done = list(take)
+            u = str(ref.get("url_doi") or "").strip()
+            if rec["url_doi"] and (not u or u.lower() in _DOI_PLACEHOLDERS or own_link) and rec["url_doi"] != u:
+                payload["url_doi"] = rec["url_doi"]
+                done.append("DOI" if rec["doi"] else "link")
+            if rec["genre"] and rec["source_type"] == "thesis" and not str(ref.get("genre") or "").strip():
+                payload["genre"] = rec["genre"]
+            ab = str(ref.get("abstract") or "").strip()
+            if (not ab or ab.startswith("<!--")) and rec["abstract"]:
+                payload.update(abstract=_esc_heads(rec["abstract"]), abstract_source="ERIC")
+                done.append("abstract")
+            kw = _eric_keywords(rec) if not str(ref.get("keywords") or "").strip() else ""
+            if kw:
+                payload.update(keywords=kw, _keywords_source="eric")
+                done.append("keywords")
+    else:
+        return jsonify({"error": "Nothing to do"}), 400
+    with app.test_request_context(json=payload):
+        resp = update_reference(ref_filename)
+    if isinstance(resp, tuple) and resp[1] != 200:
+        return resp
+    return jsonify({"status": "saved", "updated": done, "eric": "" if act == "clear" else eid})
 
 
 # ─── Reprints (v1.8.39) ──────────────────────────────────────────────────────
@@ -10601,7 +10850,7 @@ def export_report():
 
 _MERGE_FIELDS = ["title", "authors", "year", "source_type", "url_doi", "journal", "volume", "issue", "pages",
                  "publisher", "isbn", "genre", "keywords", "verification_status", "reading_status",
-                 "physical_holding", "holding_location", "accessed", "author_orcids", "s2_id", "openalex_id",
+                 "physical_holding", "holding_location", "accessed", "author_orcids", "s2_id", "openalex_id", "eric_id", "eric_only",
                  "editors", "authors_are_editors", "article_number", "event_title", "event_place", "event_date", "original_year"]
 _MERGE_SECTIONS = ["abstract", "annotation", "user_notes", "argument_connection", "connections", "imported_notes", "source_text"]
 

@@ -1385,7 +1385,7 @@ function renderRefs() {
       const isDoi = doi.startsWith('10.') || doi.includes('doi.org');
       const linkBtn = document.createElement('a');
       linkBtn.className = 'ref-action';
-      linkBtn.textContent = isDoi ? 'DOI' : (/hdl\.handle\.net\//i.test(doi) ? 'HDL' : 'URL');
+      linkBtn.textContent = isDoi ? 'DOI' : (/hdl\.handle\.net\//i.test(doi) ? 'HDL' : /\/(?:files\.)?eric\.ed\.gov\//i.test(doi) ? 'ERIC' : 'URL');
       linkBtn.href = isDoi && !doi.startsWith('http') ? 'https://doi.org/' + doi : doi;
       linkBtn.target = '_blank';
       linkBtn.rel = 'noopener noreferrer';
@@ -1522,7 +1522,7 @@ async function lookupDOI() {
   try {
     const res  = await fetch('/api/doi-lookup', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ doi }) });
     const data = await res.json();
-    if (data._error) { alert('DOI not found: ' + data._error); }
+    if (data._error) { alert('Not found: ' + data._error); }
     else {
       doiPreviewData = data;
       document.getElementById('doi-preview-title').textContent = data.title || '(no title)';
@@ -2130,6 +2130,8 @@ function openEditModal(ref, runAnnotate) {
   // v1.8.21: setSelectSafe never blanks a stored value missing from the list
   setSelectSafe('edit-type', ref.source_type, 'journal');
   document.getElementById('edit-doi').value                = ref.url_doi || '';
+  document.getElementById('edit-eric').value = ref.eric_id || ''; document.getElementById('edit-eric-only').checked = String(ref.eric_only || '') === 'true'; ericTyped();   // v1.8.47
+  document.getElementById('edit-eric-status').textContent = ''; document.getElementById('edit-eric-results').style.display = 'none';
   document.getElementById('edit-cite-key').value           = ref.cite_key || '';
   document.getElementById('edit-journal').value            = ref.journal || '';
   document.getElementById('edit-volume').value             = ref.volume || '';
@@ -2242,6 +2244,7 @@ async function saveEdit() {
     doi_none:           document.getElementById('edit-doi-none').checked ? 'true' : '',
     cited_via:          document.getElementById('edit-cited-via').value.trim(),
     isbn:               (document.getElementById('edit-isbn')?.value || '').trim(),
+    eric_id:            document.getElementById('edit-eric').value.trim(), eric_only: document.getElementById('edit-eric-only').checked ? 'true' : '',
     // v1.8.31: APA 7 elements
     editors:            (document.getElementById('edit-editors')?.value || '').trim(),
     event_title:        (document.getElementById('edit-event-title')?.value || '').trim(),
@@ -6611,7 +6614,8 @@ function _apaAuthors(str) {
   const names = toks.map(t => {
     if (/^\{.*\}$/.test(t)) return t.slice(1, -1);
     if (t.includes(',')) {
-      const p = t.split(',').map(x => x.trim());
+      const p = t.split(',').map(x => x.trim()), SX = /^(jr|sr|ii|iii|iv|v)\.?$/i, e = p.length === 2 && p[0].match(/^(.+\S)\s+((?:jr|sr)\.?|ii|iii|iv)$/i);
+      if (p.length === 3 && SX.test(p[1])) [p[1], p[2]] = [p[2], p[1]]; else if (e) { p[0] = e[1]; p[2] = e[2]; }   // v1.8.47: "Eagan, Jr., M. K."
       const sfx = p.length === 3 && /^(jr|sr|ii|iii|iv|v)\.?$/i.test(p[2]) ? p[2] : '';
       const ini = _apaInitials(p[1] || '');
       return p[0] + (ini ? ', ' + ini : '') + (sfx ? ', ' + sfx : '');
@@ -6665,7 +6669,9 @@ function _citeAPA(ref) {
   } else if (type !== 'thesis' && ref.journal) {
     src = I(ref.journal) + '.';
   }
-  const link = _refLink(ref);
+  const ed = String(ref.eric_only) === 'true' && /^ED\d+$/.test(ref.eric_id || '') && !/10\.\d{4,9}\//.test(ref.url_doi || '') ? ref.eric_id : '';   // v1.8.47: APA 7, only in ERIC
+  if (ed) { t = (italicTitle ? I(title.replace(/\.$/, '')) : E(title.replace(/\.$/, ''))) + ' (' + ed + ').'; src = 'ERIC.'; }
+  const link = _refLink(ref) || (ed ? 'https://eric.ed.gov/?id=' + ed : '');
   const parts = auth ? [E(_endDot(auth)), year, t] : [t, year];
   if (src) parts.push(src);
   if (link) parts.push(E(link));
@@ -7855,8 +7861,9 @@ function renderRefDetails(ref, el) {
   row('status', [ref.verification_status, ref.reading_status].filter(Boolean).join(' · '));
   row('holding', [ref.physical_holding, ref.holding_location].filter(x => x && x !== 'none').join(' · '));
   if (ref.pdf_file) row('PDF', ref.pdf_file, '/api/attachments/' + encodeURIComponent(ref.pdf_file));
-  const ids = [ref.s2_id, ref.openalex_id, ref.author_orcids].some(x => String(x || '').trim());
+  const ids = [ref.eric_id, ref.s2_id, ref.openalex_id, ref.author_orcids].some(x => String(x || '').trim());
   if (ids) head('Identifiers');
+  row('ERIC', ref.eric_id ? ref.eric_id + (String(ref.eric_only) === 'true' ? ' (only in ERIC)' : '') : '', ref.eric_id ? 'https://eric.ed.gov/?id=' + encodeURIComponent(ref.eric_id) : null);
   row('Semantic Scholar', ref.s2_id ? 'Corpus ID ' + ref.s2_id : '', ref.s2_id ? 'https://api.semanticscholar.org/CorpusID:' + encodeURIComponent(ref.s2_id) : null);
   row('OpenAlex', ref.openalex_id, ref.openalex_id ? 'https://openalex.org/' + encodeURIComponent(ref.openalex_id) : null);
   String(ref.author_orcids || '').split(';').map(x => x.trim()).filter(Boolean).forEach(o => {
@@ -8779,18 +8786,19 @@ document.querySelectorAll('[data-self-url]').forEach(e => { e.textContent = loca
 // Both works side by side. Nothing is written until a button is clicked.
 // seeds: doi-check
 async function openDoiCheck(filename, data) {
-  const box = _overlay('doi-check-overlay', 'This reference and its DOI'), host = _el('div', '', 'Looking it up\u2026'); box.appendChild(host);
+  const ER = (data && data.eric) || '';   // v1.8.47: the same window for an ERIC number
+  const box = _overlay('doi-check-overlay', ER ? 'This reference and its ERIC number' : 'This reference and its DOI'), host = _el('div', '', 'Looking it up\u2026'); box.appendChild(host);
   let d = data;
   if (!d) {
     try { const r = await fetch('/api/references/' + encodeURIComponent(filename) + '/doi-check'); d = await r.json(); if (!r.ok) throw new Error(d.error); }
     catch (e) { host.textContent = 'Could not look it up: ' + e.message; return; }
   }
-  const url = '/api/references/' + encodeURIComponent(filename) + '/doi-check', close = () => document.getElementById('doi-check-overlay')?.remove();
+  const url = '/api/references/' + encodeURIComponent(filename) + (ER ? '/eric' : '/doi-check'), NUM = ER ? 'ERIC number' : 'DOI', close = () => document.getElementById('doi-check-overlay')?.remove();
   host.innerHTML = '';
-  const a = _el('a', 'color:var(--accent)', 'https://doi.org/' + d.doi); a.href = 'https://doi.org/' + encodeURI(d.doi); a.target = '_blank'; a.rel = 'noopener';
+  const at = ER ? 'https://eric.ed.gov/?id=' + ER : 'https://doi.org/' + d.doi, a = _el('a', 'color:var(--accent)', at); a.href = encodeURI(at); a.target = '_blank'; a.rel = 'noopener';
   const top = _el('div', 'font-size:11px;color:var(--muted);margin-bottom:8px', !d.why.length ? 'The title, authors and year fit. ' : ({ title: 'The titles', author: 'The authors', year: 'The years' }[d.why[0]]) + ' don\u2019t match. '); top.appendChild(a); host.appendChild(top);
   const line = (l, x, y, bad) => { const g = _el('div', 'display:grid;grid-template-columns:80px 1fr 1fr;gap:8px;font-size:12px;padding:4px 0;border-bottom:1px solid var(--border)' + (bad ? ';color:#c9a832' : '')); [l, x || '\u2014', y || '\u2014'].forEach((t, i) => g.appendChild(_el('div', i ? 'word-break:break-word' : 'font-size:10px;color:var(--muted)', t))); host.appendChild(g); };
-  line('', 'Your reference', 'What the DOI is for');
+  line('', 'Your reference', 'What the ' + NUM + ' is for');
   line('title', d.yours.title, d.theirs.title, d.why.includes('title'));
   line('authors', d.yours.authors || d.yours.editors, d.theirs.authors || d.theirs.editors, d.why.includes('author'));
   line('year', d.yours.year, d.theirs.year, d.why.includes('year'));
@@ -8803,11 +8811,11 @@ async function openDoiCheck(filename, data) {
   const name = f => ({ source_type: 'type', article_number: 'article number', original_year: 'original year', event_title: 'event', event_place: 'event place', event_date: 'event dates', isbn: 'ISBN', cite_key: 'cite key' }[f] || f);
   const both = l => l.filter(Boolean).join(' '), typed = t => t === 'journal' ? 'journal article' : t === 'chapter' ? 'book chapter' : t, rekey = d.plan.find(p => p.field === 'cite_key'), ver = both([d.theirs.year, d.theirs.source_type === 'other' ? '' : typed(d.theirs.source_type)]);
   const cut = t => t.length > 160 ? t.slice(0, 160) + '\u2026' : t;
-  host.appendChild(_el('div', 'font-size:14px;font-weight:bold;margin-top:14px', 'Use the DOI\u2019s details for this reference?'));
+  host.appendChild(_el('div', 'font-size:14px;font-weight:bold;margin-top:14px', ER ? 'Use ERIC\u2019s details for this reference?' : 'Use the DOI\u2019s details for this reference?'));
   const gone = d.took.filter(p => p.tick).map(p => name(p.field) + ' ' + cut(p.value).slice(0, 40));
   const says = _el('div', 'font-size:11px;line-height:1.6;margin-top:4px');
-  [['Yes', both(['it becomes the ' + (ver || 'DOI\u2019s') + (ver ? '.' : ' version.'), rekey ? 'Its cite key becomes @' + rekey.new + ', and @' + rekey.old + ' keeps working in Zettlr. Notes, keywords and connections stay.' : 'Cite key, notes, keywords and connections stay.', d.pdf ? 'So does the attached PDF; check it\u2019s this version.' : '', d.passages ? 'Copied passages keep their page numbers.' : ''])],
-   ['No', 'the DOI comes out' + (gone.length ? ', and so does what came with it: ' + gone.join(', ') + '. The rest of yours stays.' : '. Yours stays as it is.')], ['Cancel', 'nothing changes.']]
+  [['Yes', both(['it becomes the ' + (ver || (ER ? 'ERIC' : 'DOI\u2019s')) + (ver ? '.' : ' version.'), rekey ? 'Its cite key becomes @' + rekey.new + ', and @' + rekey.old + ' keeps working in Zettlr. Notes, keywords and connections stay.' : 'Cite key, notes, keywords and connections stay.', d.pdf ? 'So does the attached PDF; check it\u2019s this version.' : '', d.passages ? 'Copied passages keep their page numbers.' : ''])],
+   ['No', 'the ' + NUM + ' comes out' + (gone.length ? ', and so does what came with it: ' + gone.join(', ') + '. The rest of yours stays.' : '. Yours stays as it is.')], ['Cancel', 'nothing changes.']]
     .forEach(([k, t]) => { const r = _el('div', ''); r.appendChild(_el('b', '', k + ': ')); r.appendChild(document.createTextNode(t)); says.appendChild(r); });
   host.appendChild(says);
   const save = async (action, box) => {
@@ -8816,14 +8824,14 @@ async function openDoiCheck(filename, data) {
     if (editing && _editTouched() && !window.confirm('This reloads the Edit form. Anything you typed there and haven\u2019t saved is lost. Go on?')) return;
     const all = [...foot.querySelectorAll('button')]; all.forEach(b => { b.disabled = true; }); msg.textContent = '';
     try {
-      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, fields, doi: d.doi }) }), j = await r.json(); if (!r.ok) throw new Error(j.error || 'not saved');
+      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ER ? { action: action === 'ok' ? 'keep' : action, fields, id: ER } : { action, fields, doi: d.doi }) }), j = await r.json(); if (!r.ok) throw new Error(j.error || 'not saved');
       await loadReferences();
       if (_auditData.length) runLibraryAudit();
       if (document.getElementById('doi-all-out')) pollDoiAll();
       const ref = (allRefs || []).find(x => x._filename === filename);
       if (editing && ref) {   // so a later Save doesn't put the old values back
-        openEditModal(ref); const st = document.getElementById('edit-doi-refetch-status');
-        if (st) { st.style.color = 'var(--verified)'; st.textContent = '\u2713 Saved. ' + ({ use: 'Updated from the DOI: ' + (j.updated || []).map(name).join(', '), clear: 'The DOI is out', ok: 'Your details and the DOI stay' })[action] + '.'; }
+        openEditModal(ref); const st = document.getElementById(ER ? 'edit-eric-status' : 'edit-doi-refetch-status');
+        if (st) { st.style.color = 'var(--verified)'; st.textContent = '\u2713 Saved. ' + ({ use: 'Updated from ' + (ER ? 'ERIC' : 'the DOI') + ': ' + (j.updated || []).map(name).join(', '), clear: 'The ' + NUM + ' is out', ok: 'Your details and the ' + NUM + ' stay' })[action] + '.'; }
       }
       close();
     } catch (e) { msg.textContent = e.message; all.forEach(b => { b.disabled = false; }); }
@@ -8831,15 +8839,15 @@ async function openDoiCheck(filename, data) {
   const more = _el('details', 'margin-top:12px;font-size:11px'), sm = _el('summary', 'cursor:pointer;color:var(--muted)', 'Details'), yes = _el('div', ''), no = _el('div', '');
   more.appendChild(sm); yes.appendChild(_el('div', 'margin-top:6px;font-weight:bold', 'Yes changes:'));
   d.plan.forEach(p => tickRow(yes, name(p.field) + ': ' + (!p.new ? 'emptied (was ' + cut(p.old) + ')' : cut(p.new) + (p.old && p.field !== 'title' ? ' (was ' + cut(p.old) + ')' : '')), p.field, p.tick, p.note)); more.appendChild(yes);
-  if (d.took.length) { no.appendChild(_el('div', 'margin-top:8px;font-weight:bold', 'No also empties these, which may have come with the DOI:')); d.took.forEach(p => tickRow(no, name(p.field) + ': ' + cut(p.value), p.field, p.tick, p.note)); more.appendChild(no); }
-  const keep = _el('a', 'display:inline-block;margin-top:8px;color:var(--accent);cursor:pointer', 'Keep mine and the DOI, and stop asking'); keep.onclick = () => save('ok'); more.appendChild(keep);
+  if (d.took.length) { no.appendChild(_el('div', 'margin-top:8px;font-weight:bold', 'No also empties these, which may have come with the ' + NUM + ':')); d.took.forEach(p => tickRow(no, name(p.field) + ': ' + cut(p.value), p.field, p.tick, p.note)); more.appendChild(no); }
+  const keep = _el('a', 'display:inline-block;margin-top:8px;color:var(--accent);cursor:pointer', ER ? 'Keep mine and the ERIC number' : 'Keep mine and the DOI, and stop asking'); keep.onclick = () => save('ok'); more.appendChild(keep);
   btn('Yes', () => save('use', yes), 'btn-primary'); btn('No', () => save('clear', no)); btn('Cancel', close2); foot.appendChild(msg); host.appendChild(foot); host.appendChild(more);
 }
 // A reference by any key it answers to: its own, or an older one kept working.
 const _refByKey = k => k ? (allRefs || []).find(x => x.export_key === k || x.cite_key === k) || (allRefs || []).find(x => String(x.cite_key_aliases || '').split(/[,\s]+/).includes(k)) : undefined;
 // Has anything in the Edit form been typed since it was filled in? (A typed DOI is saved before the check.)
 let _editSnap = '';
-const _editState = () => JSON.stringify([...document.querySelectorAll('#edit-modal [id^="edit-"]')].filter(e => /^(INPUT|TEXTAREA|SELECT)$/.test(e.tagName) && !/^edit-(doi|doi-refetch-force|find-doi|enrich-query|merge-with)/.test(e.id))
+const _editState = () => JSON.stringify([...document.querySelectorAll('#edit-modal [id^="edit-"]')].filter(e => /^(INPUT|TEXTAREA|SELECT)$/.test(e.tagName) && !/^edit-(doi|doi-refetch-force|find-doi|enrich-query|merge-with|eric$)/.test(e.id))
   .map(e => [e.id, e.type === 'checkbox' ? e.checked : e.value]).concat([document.querySelector('.reading-status-btn.active')?.dataset.value, readPassageEditor()]));
 function _editTouched() { return _editState() !== _editSnap; }
 // As typed in Edit or Add: a line under the box, nothing saved.
@@ -8984,4 +8992,39 @@ function _changesBox(slug, d) {
   row.appendChild(a); row.appendChild(document.createTextNode('\u2192')); row.appendChild(b); box.appendChild(sm); box.appendChild(row); box.appendChild(out);
   box.ontoggle = () => { if (box.open && !out.childNodes.length) run(); };
   return box;
+}
+
+// ── v1.8.47: ERIC numbers ────────────────────────────────────────────────────
+// seeds: eric
+function ericTyped() { const v = document.getElementById('edit-eric').value; document.getElementById('edit-eric-only-row').style.display = /\bED[\s-]?\d/i.test(v) ? 'block' : 'none'; }
+const _ericSay = (t, ok) => { const e = document.getElementById('edit-eric-status'); e.style.color = ok === true ? 'var(--verified)' : ok === false ? '#c9a832' : 'var(--muted)'; e.textContent = t; };
+async function findEric(filename) {
+  if (!filename) return;
+  const out = document.getElementById('edit-eric-results'); _ericSay('Searching ERIC\u2026'); out.style.display = 'none'; out.innerHTML = '';
+  let d; try { const r = await fetch('/api/references/' + encodeURIComponent(filename) + '/eric'); d = await r.json(); if (!r.ok) throw new Error(d.error); } catch (e) { _ericSay(e.message, false); return; }
+  if (editingFilename !== filename) return;
+  if (!d.records.length) { _ericSay('Nothing in ERIC looks like this title.'); return; }
+  _ericSay('Pick the one that is this work. It fills blanks only.');
+  d.records.forEach(x => {
+    const row = _el('div', 'display:flex;gap:8px;padding:5px 0;border-bottom:1px solid var(--border);font-size:11px;align-items:flex-start'), t = _el('div', 'flex:1'), b = _el('button', 'font-size:10px', 'This one'), a = _el('a', 'color:var(--accent)', x.eric_id);
+    t.appendChild(_el('div', '', x.title)); const m = _el('div', 'color:var(--muted);font-size:10px', [x.authors, x.year, x.journal || x.publisher].filter(Boolean).join(' \u00b7 ') + ' \u00b7 '); a.href = 'https://eric.ed.gov/?id=' + encodeURIComponent(x.eric_id); a.target = '_blank'; a.rel = 'noopener'; m.appendChild(a); if (x.full_text) m.appendChild(document.createTextNode(' \u00b7 full text')); t.appendChild(m);
+    b.type = 'button'; b.className = 'btn-secondary'; b.onclick = () => { document.getElementById('edit-eric').value = x.eric_id; fillEric(filename); }; row.appendChild(t); row.appendChild(b); out.appendChild(row);
+  });
+  out.style.display = 'block';
+}
+async function fillEric(filename) {
+  const id = document.getElementById('edit-eric').value.trim(), b = document.getElementById('edit-eric-fill-btn'); if (!filename) return;
+  if (!id) { _ericSay('Type an ERIC number first, or use Find in ERIC.', false); return; }
+  if (_editTouched() && !window.confirm('This reloads the Edit form. Anything you typed there and haven\u2019t saved is lost. Go on?')) return;
+  b.disabled = true; _ericSay('Asking ERIC\u2026');
+  try {
+    const r = await fetch('/api/references/' + encodeURIComponent(filename) + '/eric', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'fill', id }) }), d = await r.json();
+    if (d.status === 'mismatch') { _ericSay('\u26a0 Your reference and ERIC\u2019s differ. Nothing was filled in.', false); openDoiCheck(filename, d); }
+    else if (!r.ok) throw new Error(d.error || 'not saved');
+    else {
+      await loadReferences(); const ref = (allRefs || []).find(x => x._filename === filename); if (ref && editingFilename === filename) openEditModal(ref);
+      const n = f => ({ source_type: 'type', isbn: 'ISBN' }[f] || f.replace('_', ' ')); _ericSay('\u2713 ' + d.eric + ' saved. ' + (d.updated.length ? 'Filled: ' + d.updated.map(n).join(', ') + '.' : 'Nothing was blank.'), true);
+    }
+  } catch (e) { _ericSay(e.message, false); }
+  b.disabled = false;
 }

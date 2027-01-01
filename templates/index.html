@@ -353,9 +353,9 @@
     </div>
 
     <div style="margin-bottom:16px">
-      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px">Quick DOI Import</div>
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px">Quick import: DOI or ERIC number</div>
       <div class="doi-row">
-        <input class="doi-input" id="doi-input" placeholder="10.xxxx/... or paste full DOI URL" onkeydown="if(event.key==='Enter') lookupDOI()">
+        <input class="doi-input" id="doi-input" placeholder="10.xxxx/… , EJ1234567, ED123456, or a doi.org / eric.ed.gov link" onkeydown="if(event.key==='Enter') lookupDOI()">
         <button class="btn-secondary" onclick="lookupDOI()">Look up</button>
       </div>
       <div class="doi-preview" id="doi-preview">
@@ -1000,6 +1000,13 @@
       <div style="font-size:10px;color:var(--muted);margin-top:3px"><span id="edit-doi-refetch-status">updates the type; fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex) · abstract (CrossRef, then OpenAlex)</span> <span id="edit-find-doi-status"></span></div>
       <div id="edit-doi-fit" style="font-size:11px;margin-top:3px"></div>
       <label style="font-size:10px;color:var(--muted);cursor:pointer;display:block;margin-top:3px"><input type="checkbox" id="edit-doi-none" style="margin-right:4px">No DOI exists for this work (stops the "no DOI" warning)</label>
+      <div style="display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap"><span style="font-size:10px;color:var(--muted)">ERIC number</span>
+        <input id="edit-eric" type="text" placeholder="EJ1234567 or ED123456" style="flex:1;min-width:150px;max-width:210px" oninput="ericTyped()">
+        <button type="button" class="btn-secondary" id="edit-eric-find-btn" style="font-size:10px" onclick="findEric(editingFilename)" title="Search ERIC for this title">&#x1F50E; Find in ERIC</button>
+        <button type="button" class="btn-secondary" id="edit-eric-fill-btn" style="font-size:10px" onclick="fillEric(editingFilename)" title="Fills blanks only: journal, volume, issue, pages, DOI, abstract, subject terms">&#x1F504; Fill from ERIC</button></div>
+      <label id="edit-eric-only-row" style="font-size:10px;color:var(--muted);cursor:pointer;display:none;margin-top:3px"><input type="checkbox" id="edit-eric-only"> Only in ERIC, not published elsewhere (APA then prints the number and &ldquo;ERIC&rdquo;)</label>
+      <div id="edit-eric-status" role="status" style="font-size:11px;margin-top:3px;color:var(--muted)"></div>
+      <div id="edit-eric-results" style="display:none;margin-top:6px;border:1px solid var(--border);border-radius:4px;padding:8px;max-height:280px;overflow-y:auto"></div>
       <div id="edit-find-doi-results" style="display:none;margin-top:6px;border:1px solid var(--border);border-radius:4px;padding:8px;background:var(--bg);max-height:260px;overflow-y:auto"></div>
     </div>
     <div class="edit-field" id="edit-isbn-row" style="display:none"><label>ISBN <span style="font-weight:normal;color:var(--muted);font-size:10px">— of the edition you read (page numbers follow the edition). Used for duplicate checks and book subject headings.</span></label>
