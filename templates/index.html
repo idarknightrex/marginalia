@@ -999,7 +999,7 @@
       </div>
       <div style="font-size:10px;color:var(--muted);margin-top:3px"><span id="edit-doi-refetch-status">updates the type; fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex) · abstract (CrossRef, then OpenAlex)</span> <span id="edit-find-doi-status"></span></div>
       <div id="edit-doi-fit" style="font-size:11px;margin-top:3px"></div>
-      <label style="font-size:10px;color:var(--muted);cursor:pointer;display:block;margin-top:3px"><input type="checkbox" id="edit-doi-none" style="margin-right:4px">No DOI exists for this work (stops the "no DOI" warning)</label>
+      <label style="font-size:10px;color:var(--muted);cursor:pointer;display:block;margin-top:3px"><input type="checkbox" id="edit-doi-none" style="margin-right:4px">No DOI, ISBN or other identifier exists for this work (stops the warning)</label>
       <div style="display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap"><span style="font-size:10px;color:var(--muted)">ERIC number</span>
         <input id="edit-eric" type="text" placeholder="EJ1234567 or ED123456" style="flex:1;min-width:150px;max-width:210px" oninput="ericTyped()">
         <button type="button" class="btn-secondary" id="edit-eric-find-btn" style="font-size:10px" onclick="findEric(editingFilename)" title="Search ERIC for this title">&#x1F50E; Find in ERIC</button>

@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.48.0101-0223
+Marginalia — app.py  v1.8.49.0101-0551
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -118,7 +118,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.48.0101-0223"
+APP_VERSION = "1.8.49.0101-0551"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -650,6 +650,42 @@ def _eric_only(ref: dict) -> str:
     APA 7 prints the number and "ERIC" for those and for nothing else."""
     eid = _ref_eric(ref)
     return eid if eid.startswith("ED") and str(ref.get("eric_only") or "").lower() == "true" and not _norm_doi(ref.get("url_doi") or "") else ""
+
+
+def _doi_in_link(url) -> str:
+    """The DOI inside a publisher's own article link (…/doi/pdf/10.1234/x), or ""."""
+    m = re.match(r"^https?://[^\s?#]+?/doi/(?:(?:abs|full|pdf|epdf|pdfplus|epub|book)/)?(10\.\d{4,9}/[^\s?#]+)", str(url or "").strip(), re.I)
+    return _norm_doi(m.group(1)) if m and "/doi.org/" not in str(url).lower() else ""
+
+
+def _core_id(ref: dict) -> dict:
+    """v1.8.49: the one identifier this work is best known by, whatever kind it
+    is: {kind, value, url}, or {}. Worked out on read, never stored. A plain
+    link counts only for a thesis or report, where APA prints the link.
+    seeds: core-identifier"""
+    raw = str(ref.get("url_doi") or "").strip()
+    doi = _norm_doi(raw)
+    if doi:
+        return {"kind": "DOI", "value": doi, "url": "https://doi.org/" + doi}
+    hk, hv = _norm_handle(raw)
+    if hk == "hdl":
+        return {"kind": "Handle", "value": re.sub(r"^https?://hdl\.handle\.net/", "", hv), "url": hv}
+    isbn = _norm_isbn(ref.get("isbn") or "")
+    if isbn:
+        return {"kind": "ISBN", "value": isbn, "url": "https://openlibrary.org/isbn/" + isbn}
+    eid = _ref_eric(ref)
+    if eid:
+        return {"kind": "ERIC", "value": eid, "url": _eric_page(eid)}
+    for kind, rx in (("arXiv", r"^https?://(?:www\.)?arxiv\.org/(?:abs|pdf|html)/(\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[A-Z]{2})?/\d{7})"),
+                     ("PubMed Central", r"^https?://(?:www\.ncbi\.nlm\.nih\.gov/pmc|pmc\.ncbi\.nlm\.nih\.gov)/articles/(PMC\d+)"),
+                     ("PubMed", r"^https?://(?:pubmed\.ncbi\.nlm\.nih\.gov|www\.ncbi\.nlm\.nih\.gov/pubmed)/(\d+)"),
+                     ("JSTOR", r"^https?://(?:www\.)?jstor\.org/stable/(?:pdf/)?([\w.]+?)(?:\.pdf)?(?:[?#/]|$)")):
+        m = re.match(rx, raw, re.I)
+        if m:
+            return {"kind": kind, "value": m.group(1), "url": raw}
+    if _one_type(ref.get("source_type")).lower() in ("thesis", "report") and re.match(r"^https?://[^/\s]+/[^\s]+$", raw):
+        return {"kind": "link", "value": raw, "url": raw}
+    return {}
 
 
 def _one_type(t) -> str:
@@ -2809,16 +2845,21 @@ def _audit_ref(ref: dict) -> list:
     doi_bare = _norm_doi(url_doi)
     scholarly = {"journal", "journal article", "chapter", "thesis", "report"}
 
-    # No DOI (scholarly types only; web refs, trade books etc. are exempt)
-    # doi_none: the researcher confirmed no DOI exists (old article, thesis,
-    # report). The warning stops; the confirmation shows in the edit panel.
+    # v1.8.49: one core identifier of any kind is enough (Raj: a book has an
+    # ISBN, not a DOI). doi_none: the researcher confirmed there is none.
     doi_none = str(ref.get("doi_none") or "").strip().lower() == "true"
-    # v1.8.26: a Handle (hdl.handle.net) is a persistent ID like a DOI.
-    # v1.8.47: so is an ERIC document number. An EJ number isn't enough: the
-    # article may have a DOI, and APA wants that.
-    is_hdl = _norm_handle(url_doi)[0] == "hdl" or _ref_eric(ref).startswith("ED")
-    if stype in scholarly and not doi_bare and not doi_none and not is_hdl:
-        flag("url_doi", "warning", "no DOI")
+    core = _core_id(ref)
+    if not core and not doi_none:
+        if stype in scholarly:
+            flag("url_doi", "warning", "no identifier: " + (
+                "the book's ISBN would do, or a DOI" if stype == "chapter" else
+                "a DOI, Handle, ISBN, ERIC number or a link to the document would do" if stype in ("thesis", "report") else
+                "the link has a DOI in it, Fix can take it out" if _doi_in_link(url_doi) else
+                "an article usually has a DOI" + ("" if (ref.get("journal") or "").strip() else " (if it's a book, change the type and its ISBN will do)")))
+        elif stype in ("book", "edited book"):
+            flag("isbn", "info", "no identifier: the ISBN of the edition you read would do")
+    elif core.get("kind") == "ERIC" and core["value"].startswith("EJ") and not doi_none:
+        flag("url_doi", "info", "ERIC number but no DOI: APA prints the DOI when the article has one")
 
     # Enrichment failed. 1.8.20 leaves no marker when a CrossRef lookup
     # fails (checked Dec 4: a failed single lookup writes nothing, a failed
@@ -3472,6 +3513,7 @@ def _apa_annotate(refs: list) -> list:
         fn = r.get("_filename", "")
         c = cited.get(fn, [])
         r["cited_in"] = c
+        r["core_id"] = _core_id(r)   # v1.8.49
         r["apa"] = _apa_level(_apa_check(r, ctx), bool(c))
         r["apa_title"] = _apa_title_out(str(r.get("title") or ""), ctx)
         r["apa_worst"] = _apa_worst(r["apa"])
@@ -6558,7 +6600,7 @@ def export_incomplete_check():
     used, and listed three truncated titles with no way to open them.
 
     Returns counts by reason and the full list of flagged refs as
-    {filename, title, reasons}. Reasons: "no DOI", "citation fields blank",
+    {filename, title, reasons}. Reasons: "no identifier", "citation fields blank",
     "other" (any other critical/warning audit issue). "No keywords" is not
     counted here: keywords do not affect export.
     """
@@ -6582,7 +6624,7 @@ def export_incomplete_check():
             r = i.get("reason", "")
             if r == "no keywords" or "possible duplicate" in r:
                 continue
-            if r == "no DOI":
+            if r.startswith("no identifier"):
                 key = "no_doi"
             elif r.startswith("citation fields blank"):
                 key = "enrichment_failed"
@@ -9394,8 +9436,13 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
         if i["field"] in ("event", "chapter") or (i["field"] == "publisher" and not doi):
             add("_apa", "info", note="APA 7: " + i["reason"] + ". Add it in Edit."
                 + (" Find ISBN can fill it from the edition you read." if i["field"] == "publisher" and book and not isbn else ""))
-    if has("no DOI", "url_doi") and str(ref.get("doi_none") or "") != "true":
-        add("url_doi", "action", "find_doi", note="Search CrossRef for this work's DOI, or mark that none exists.")
+    _in = _doi_in_link(ref.get("url_doi"))
+    if _in and not doi:
+        add("url_doi", "set", _in, "rule: the DOI in the link", True, "The publisher's link contains the DOI.")
+    elif has("no identifier", "url_doi") and str(ref.get("doi_none") or "") != "true":
+        add("url_doi", "action", "find_doi", note="Nothing identifies this work yet. " + (
+            "For a chapter the book's ISBN is enough: add it in Edit. Or search for a DOI, or mark that it has none." if str(ref.get("source_type") or "") == "chapter"
+            else "Search for its DOI, or mark that it has none."))
     for r in has("not a clean URL — suggested:"):
         m = re.search(r'suggested: (\S+)', r)
         if m:

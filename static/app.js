@@ -1386,12 +1386,14 @@ function renderRefs() {
       const isDoi = doi.startsWith('10.') || doi.includes('doi.org');
       const linkBtn = document.createElement('a');
       linkBtn.className = 'ref-action';
-      linkBtn.textContent = isDoi ? 'DOI' : (/hdl\.handle\.net\//i.test(doi) ? 'HDL' : /\/(?:files\.)?eric\.ed\.gov\//i.test(doi) ? 'ERIC' : 'URL');
+      linkBtn.textContent = isDoi ? 'DOI' : (/hdl\.handle\.net\//i.test(doi) ? 'HDL' : /\/(?:files\.)?eric\.ed\.gov\//i.test(doi) ? 'ERIC' : /^(arXiv|PubMed|PubMed Central|JSTOR)$/.test((ref.core_id || {}).kind) ? ref.core_id.kind : 'URL');
       linkBtn.href = isDoi && !doi.startsWith('http') ? 'https://doi.org/' + doi : doi;
       linkBtn.target = '_blank';
       linkBtn.rel = 'noopener noreferrer';
       linkBtn.style.cssText = 'text-decoration:none;color:var(--accent)';
       actions.appendChild(linkBtn);
+    } else if ((ref.core_id || {}).url) {   // v1.8.49: known by its ISBN or ERIC number
+      const a = _el('a', 'text-decoration:none;color:var(--accent)', ref.core_id.kind); a.className = 'ref-action'; a.href = ref.core_id.url; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = ref.core_id.value; actions.appendChild(a);
     }
     actions.appendChild(editBtn);
     actions.appendChild(deleteBtn);
@@ -1802,7 +1804,7 @@ async function runLibraryAudit(quiet) {
         : '<span style="color:#c84b4b">' + crit + ' crit</span> · ' +
           '<span style="color:#c9a832">' + warn + ' warn</span> · ' +
           '<span style="color:var(--muted)">' + noise + ' noise</span>' +
-          (info ? ' · <span style="color:var(--muted)">' + info + ' info only (no keywords)</span>' : '');
+          (info ? ' · <span style="color:var(--muted)">' + info + ' info only (keywords, ISBNs)</span>' : '');
       renderAuditTable(); _auditShown = true;
       if (quiet && window.scrollY !== top) window.scrollTo(0, top);
     }
@@ -1899,6 +1901,7 @@ function renderAuditTable() {
       '<div style="color:' + (sevColor[i.severity] || 'var(--muted)') + ';margin-bottom:2px">' +
       '<span style="opacity:.6">' + escHtml(i.field) + ':</span> ' + escHtml(i.reason) +
       (i.dup ? ' <button class="btn-secondary" style="font-size:10px;padding:0 6px" data-merge="' + escHtml(r.filename) + '" data-with="' + escHtml(i.dup) + '">Compare and merge</button>' : '') +
+      (/^no identifier/.test(i.reason) ? ' <button class="btn-secondary" style="font-size:10px;padding:0 6px" data-noid title="Records that this work has no DOI, ISBN or other number. The warning stops">None exists</button>' : '') +
       (i.doi_why ? ' <button class="btn-secondary" style="font-size:10px;padding:0 6px" data-doi="' + escHtml(r.filename) + '">Look at both</button>' : '') + '</div>'
     ).join('');
     const titleDisp = r.title ? escHtml(r.title) : '<em style="color:var(--muted)">(no title)</em>';
@@ -1921,6 +1924,11 @@ function renderAuditTable() {
     const f = tr.dataset.ref, edit = () => { const ref = (allRefs || []).find(x => x._filename === f); if (ref) openEditModal(ref); else auditOpenRef(f, ''); };
     tr.onclick = e => { if (!e.target.closest('button,a') && !String(window.getSelection())) edit(); };
     tr.querySelector('[data-edit]').onclick = edit; tr.querySelector('[data-fix]').onclick = () => openFix(f);
+    tr.querySelectorAll('[data-noid]').forEach(b => { b.onclick = async () => {   // v1.8.49
+      b.disabled = true;
+      try { const r = await fetch('/api/references/' + encodeURIComponent(f), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ doi_none: 'true', _source: 'researcher' }) }); if (!r.ok) throw new Error((await r.json()).error || 'not saved'); await loadReferences(); }
+      catch (e) { b.disabled = false; alert('Not saved: ' + e.message); }
+    }; });
   });
   result.querySelectorAll('[data-merge]').forEach(b => { b.onclick = () => openMerge(b.dataset.merge, b.dataset.with); });
   result.querySelectorAll('[data-doi]').forEach(b => { b.onclick = () => openDoiCheck(b.dataset.doi); });
@@ -2455,7 +2463,7 @@ async function findDoi(filename) {
   const where = (data.checked || ['CrossRef']).join(', ');
   status.textContent = c.length ? 'Pick the work this reference is — or none.'
     : recs.length ? 'No DOI found in ' + where + ', but index records exist (below).'
-    : 'No match in ' + where + '. If none exists, tick "No DOI exists": it records that these were searched.';
+    : 'No match in ' + where + '. If none exists, tick "No identifier exists": it records that these were searched.';
   if (!c.length && !recs.length) return;
   const q = document.createElement('div');
   q.style.cssText = 'font-family:monospace;font-size:9px;color:var(--muted);margin-bottom:6px';
@@ -6783,7 +6791,7 @@ async function checkExportIncomplete() {
     if (data.flagged && data.flagged > 0) {
       const c = data.counts || {};
       const parts = [];
-      if (c.no_doi)            parts.push(c.no_doi + ' no DOI');
+      if (c.no_doi)            parts.push(c.no_doi + ' with no identifier');
       if (c.enrichment_failed) parts.push(c.enrichment_failed + ' DOI but citation fields blank');
       if (c.other)             parts.push(c.other + ' other issues');
       bannerEl.innerHTML = '';
@@ -7141,7 +7149,7 @@ function renderFixEntry(entry, host, onDone) {
       if (p.proposed === 'find_doi') {
         const b = _el('button', 'font-size:10px', 'Find DOI'); b.className = 'btn-secondary';
         b.onclick = () => { const r = (allRefs || []).find(x => x._filename === entry.ref); if (r) { document.getElementById('fix-overlay')?.remove(); document.getElementById('pen-overlay')?.remove(); openEditModal(r); setTimeout(() => findDoi(entry.ref), 200); } };
-        const n = _el('button', 'font-size:10px', 'No DOI exists for this work'); n.className = 'btn-secondary';
+        const n = _el('button', 'font-size:10px', 'None exists for this work'); n.className = 'btn-secondary';
         n.onclick = async () => { n.disabled = true; await fetch('/api/references/' + encodeURIComponent(entry.ref), { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ doi_none: 'true', _source: 'researcher' }) }); n.textContent = '✓ marked'; };
         btns.appendChild(b); btns.appendChild(n);
       } else if (p.proposed === 'doi_check') {   // v1.8.44
@@ -7857,9 +7865,10 @@ function renderRefDetails(ref, el) {
   row('volume · issue', [ref.volume, ref.issue ? '(' + ref.issue + ')' : ''].filter(Boolean).join(' '));
   row('pages', ref.pages);
   row('publisher', ref.publisher);
+  if ((ref.core_id || {}).kind && !/^(DOI|link)$/.test(ref.core_id.kind)) row('identified by', ref.core_id.kind + ' ' + ref.core_id.value, ref.core_id.url);
   const link = _refLink(ref);
   row(/doi\.org/.test(link) ? 'DOI' : (/hdl\.handle\.net/.test(link) ? 'Handle' : 'URL'), ref.url_doi, link || null);
-  if (String(ref.doi_none) === 'true') row('DOI', 'none exists' + (ref.doi_checked ? ' — checked ' + ref.doi_checked : ''));
+  if (String(ref.doi_none) === 'true') row('identifier', 'none exists' + (ref.doi_checked ? ' — checked ' + ref.doi_checked : ''));
   row('ISBN', ref.isbn ? _isbnBoth(ref.isbn) : '', ref.isbn ? 'https://openlibrary.org/isbn/' + encodeURIComponent(ref.isbn) : null);
   row('accessed', ref.accessed);
   if (String(ref.secondary_citation) === 'true') row('secondary', 'not read directly' + (ref.cited_via ? ' — cited via @' + ref.cited_via : ' — no Cited via set'));
