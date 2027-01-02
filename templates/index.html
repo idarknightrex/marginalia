@@ -439,7 +439,7 @@
           <option value="added">Sort: recently added</option>
           <option value="action">Sort: seeing action</option>
         </select>
-        <select id="ref-weight-filter" title="Source weight is yours alone: how much a source carries for the project picked on the left (or for all projects). Anchor / support / context. Separate from whether it agrees or disagrees." style="padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px;width:150px" onchange="filterRefs()">
+        <select id="ref-weight-filter" title="Source weight is yours alone, for the project picked on the left (or for all projects).&#10;&#10;Anchor: the argument rests on it.&#10;Support: backs up a point you make.&#10;Context: background. You could drop it and the argument would stand.&#10;&#10;Separate from whether it agrees or disagrees." style="padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);font-family:monospace;font-size:11px;width:150px" onchange="filterRefs()">
           <option value="">Weight: any</option>
           <option value="anchor">anchor</option>
           <option value="support">support</option>
@@ -480,16 +480,17 @@
         <span style="font-family:monospace;font-size:10px;color:var(--muted);width:58px;flex:none">audit:</span>
         <button class="filter-btn active" data-audit="all" id="audit-filter-all" onclick="setAuditFilter(this)">all</button>
         <button class="filter-btn" data-audit="clean" id="audit-filter-clean" onclick="setAuditFilter(this)" style="color:#3d8b37;border-color:#3d8b37">clean</button>
-        <button class="filter-btn" data-audit="missing" id="audit-filter-missing" onclick="setAuditFilter(this)" title="Prints without something a reader needs: publisher, pages, editors, book title" style="color:#4285f4;border-color:#4285f4">missing data</button>
+        <button class="filter-btn" data-audit="missing" id="audit-filter-missing" onclick="setAuditFilter(this)" title="Prints without something a reader needs: publisher, pages, editors, book title" style="color:#4285f4;border-color:#4285f4">missing</button>
         <button class="filter-btn" data-audit="noise" id="audit-filter-noise" onclick="setAuditFilter(this)" style="color:var(--muted);border-color:var(--muted)">noise</button>
         <button class="filter-btn" data-audit="warning" id="audit-filter-warning" onclick="setAuditFilter(this)" style="color:#c9a832;border-color:#c9a832">warning</button>
         <button class="filter-btn" data-audit="critical" id="audit-filter-critical" onclick="setAuditFilter(this)" style="color:#c0392b;border-color:#c0392b">critical</button>
         <button class="filter-btn" data-audit="unscored" id="audit-filter-unscored" onclick="setAuditFilter(this)" style="color:#888;border-color:#888;display:none">unscored</button>
         <button id="audit-act" class="btn-secondary" style="font-size:10px;padding:3px 10px;display:none" onclick="fixShown()">Fix these</button>
-        <span style="flex:1"></span>
+        <span style="margin-left:auto;display:flex;gap:4px;flex:none">
         <button id="holdings-btn" class="btn-secondary" style="font-size:10px;padding:3px 10px;display:none" onclick="openHoldings()" data-tooltip="Move the old Holding and Location values to the shorter list. You see it all before anything is saved.">Simplify holdings</button>
         <button id="pen-btn" class="btn-secondary" style="font-size:10px;padding:3px 10px;display:none" onclick="openPen()" data-tooltip="What was found, as a few questions. Nothing is saved until you say Yes">Review</button>
-        <button id="audit-tools-btn" class="btn-secondary" style="font-size:10px;padding:3px 10px" onclick="toggleAuditTools()" data-tooltip="Wrong DOIs, duplicates, names in titles, reprints">Audit tools</button>
+        <button id="audit-tools-btn" class="btn-secondary" style="font-size:10px;padding:3px 10px" onclick="toggleAuditTools()" data-tooltip="Wrong DOIs, duplicates, names in titles, reprints">Tools</button>
+        </span>
         <span id="audit-doi-note" style="font-family:monospace;font-size:10px;color:var(--muted);flex-basis:100%"></span>
       </div>
     </div>

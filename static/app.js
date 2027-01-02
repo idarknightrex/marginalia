@@ -785,6 +785,9 @@ function _parseWeights(raw) {
 }
 function _refWeight(ref, scope) { const d = _parseWeights(ref.weights); return d[scope || '*'] || d['*'] || ''; }
 const _W_ORDER = ['', 'anchor', 'support', 'context'];
+const _W_SAYS = '\n\nAnchor: the argument rests on it. Comes up first in prompts, and the models are told.'
+  + '\nSupport: backs up a point you make. Comes up a little sooner, and the models are told.'
+  + '\nContext: background. You could drop it and the argument would stand. Only a label: prompts treat it as if no weight were set.';
 const _W_COLOR = { anchor: '#3d8b37', support: '#4285f4', context: '#888' };
 function _weightChip(ref) {
   const el = document.createElement('span');
@@ -797,7 +800,7 @@ function _weightChip(ref) {
     el.textContent = w ? (w[0].toUpperCase() + ' ' + w + (fromDefault ? ' (default)' : '')) : '+ weight';
     el.style.cssText = 'font-family:monospace;font-size:9px;cursor:pointer;color:' + (w ? _W_COLOR[w] : 'var(--muted)');
     el.title = 'Source weight for ' + (scope ? 'project "' + scope + '"' : 'all projects (your default)') + ': ' + (w || 'not set')
-      + '.\nClick to cycle: anchor → support → context → none. Pick a project in the filter above to set a weight for that project only.'
+      + '.' + _W_SAYS + '\n\nClick to cycle: anchor → support → context → none. Pick a project in the filter above to set a weight for that project only.'
       + '\nYour judgment only (no fixer or model sets it); separate from whether the source agrees or disagrees.';
   };
   paint();
@@ -942,7 +945,7 @@ function _auditLevel(r) {
 function _drawAuditCounts(c) {
   ['all', 'clean', 'missing', 'noise', 'warning', 'critical', 'unscored'].forEach(k => {
     const b = document.getElementById('audit-filter-' + k); if (!b) return;
-    b.textContent = (k === 'missing' ? 'missing data' : k) + ' (' + c[k] + ')'; if (k === 'unscored' || k === 'noise') b.style.display = c[k] || activeAuditFilter === k ? '' : 'none';
+    b.textContent = k + ' (' + c[k] + ')'; if (k === 'unscored' || k === 'noise') b.style.display = c[k] || activeAuditFilter === k ? '' : 'none';
   });
 }
 // DOIs not looked up before are checked against their titles once, in the background.
@@ -1343,6 +1346,14 @@ function renderRefs() {
         const short = r => r.split(' — ')[0].replace(/^prints in sentence case: /, 'prints as: ');
         cardApaReasons.textContent = 'APA · ' + apa.slice(0, 2).map(i => short(i.reason)).join(' · ') + (apa.length > 2 ? ' · +' + (apa.length - 2) + ' more' : '');
       }
+    }
+    const gone = apa.filter(i => i.cls === 'missing');   // v1.8.59: the card says what is missing
+    if (gone.length && !cardApaReasons) {
+      cardApaReasons = _el('div', 'font-family:monospace;font-size:10px;color:#4285f4;margin-top:4px;line-height:1.7', '\u25cb Missing: ');
+      gone.forEach((i, n) => {
+        cardApaReasons.appendChild(document.createTextNode((n ? ' \u00b7 ' : '') + i.reason.replace(/^(book|journal article|chapter|conference item|presentation|report) (with no|missing) /, '').replace(/^no /, '') + ' '));
+        const b = _el('button', 'font-size:9px;padding:0 5px', 'There is none'); b.className = 'ref-action'; b.title = 'This work doesn\u2019t have it. Not counted again'; b.onclick = e => { e.stopPropagation(); apaNone(ref._filename, i.field, b); }; cardApaReasons.appendChild(b);
+      });
     }
     topRow.appendChild(left);
     if (cardAuditReasons) left.appendChild(cardAuditReasons);
@@ -1810,6 +1821,13 @@ async function openHoldings() {
     d.choices.forEach(k => { const o = document.createElement('option'); o.value = k; o.textContent = _holdName[k]; sel.appendChild(o); }); sel.value = i.new; sel.onchange = () => { pick[i.file] = sel.value; draw(); };
     r.appendChild(_el('div', i.unsure ? 'color:#c9a832' : '', i.label)); r.appendChild(_el('div', 'color:var(--muted);word-break:break-word', [i.was === 'none' ? '' : i.was, i.location].filter(Boolean).join(' \u00b7 ') + (i.link ? ' (kept as the link)' : ''))); r.appendChild(sel); list.appendChild(r); });
   box.appendChild(list);
+}
+// v1.8.59: "missing data" that doesn't exist. One click, and it isn't counted again.
+async function apaNone(f, field, b) {
+  b.disabled = true;
+  const ref = (allRefs || []).find(x => x._filename === f) || {};
+  try { const r = await fetch('/api/references/' + encodeURIComponent(f), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ apa_none: (String(ref.apa_none || '') + ' ' + field).trim(), _source: 'researcher' }) }); if (!r.ok) throw new Error((await r.json()).error || 'not saved'); await loadReferences(); return true; }
+  catch (e) { b.disabled = false; alert('Not saved: ' + e.message); return false; }
 }
 async function markNoId(f, b) {
   b.disabled = true;
@@ -7341,6 +7359,9 @@ function renderFixEntry(entry, host, onDone) {
         const b = _el('button', 'font-size:10px', 'Look at both'); b.className = 'btn-secondary';
         b.onclick = () => { document.getElementById('fix-overlay')?.remove(); document.getElementById('pen-overlay')?.remove(); openDoiCheck(entry.ref); };
         btns.appendChild(b);
+      } else if (p.proposed === 'apa_none') {   // v1.8.59
+        const b = _el('button', 'font-size:10px', 'There is none'); b.className = 'btn-secondary'; b.title = 'This work doesn\u2019t have it. Not asked again';
+        b.onclick = () => apaNone(entry.ref, p.apa_field, b).then(ok => { if (ok) row.remove(); }); btns.appendChild(b);
       } else if (p.proposed === 'merge') {
         const b = _el('button', 'font-size:10px', 'Compare and merge'); b.className = 'btn-secondary';
         b.onclick = () => { document.getElementById('fix-overlay')?.remove(); document.getElementById('pen-overlay')?.remove(); openMerge(entry.ref, (p.candidates || [])[0]); };
@@ -7520,7 +7541,7 @@ function _refNeedsFix(r) {
     || /^[ \t]*(claude|chatgpt|gpt(-?\d[\w.]*)?|gemini)\b[ \t]*:/im.test(String(r.abstract || ''));   // v1.8.37
 }
 // v1.8.58: one row. Pick a kind on it, and the button beside it acts on what is shown.
-const _ACTS = { missing: ['missing', 'Look these up'], noise: ['fix', 'Fix these'], warning: ['fix', 'Fix these'], critical: ['fix', 'Fix these'] };
+const _ACTS = { missing: ['missing', 'Look up'], noise: ['fix', 'Fix'], warning: ['fix', 'Fix'], critical: ['fix', 'Fix'] };
 const _act = () => _ACTS[activeAuditFilter] || (activeAuditFilter === 'all' && activeReadingFilter === 'no-keywords' ? ['keywords', 'Find keywords'] : null);
 function updateFixShownBtn() {
   const b = document.getElementById('audit-act'), a = _act(); if (!b) return;

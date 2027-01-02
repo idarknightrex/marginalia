@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.58.0102-0407
+Marginalia — app.py  v1.8.59.0102-0443
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -118,7 +118,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.58.0102-0407"
+APP_VERSION = "1.8.59.0102-0443"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -3686,7 +3686,7 @@ def _apa_keep_context(refs: list = None) -> dict:
             elif any(ord(ch) > 127 for ch in fam):
                 words[fam.lower()] = fam   # no word list: only names no English word spells (Abramović)
     phrases = sorted(set(phrases), key=len, reverse=True)
-    return {"not_names": not_names, "words": words, "phrases": phrases, "user": user, "dict": _apa_dict_proper()}
+    return {"doi_recs": _doi_records(), "not_names": not_names, "words": words, "phrases": phrases, "user": user, "dict": _apa_dict_proper()}
 
 
 def _apa_sentence_case(text: str, ctx: dict) -> tuple:
@@ -3831,7 +3831,15 @@ def _apa_check(ref: dict, ctx: dict) -> list:
     """APA 7 issues for one reference: {field, cls, reason}.
     cls: prints (prints wrong), missing (APA element absent), case."""
     out, ref = [], _tidy(ref)   # v1.8.57: as it prints
+    # v1.8.59: what the DOI's own record doesn't have isn't missing (many online
+    # journals give no pages), nor is what the researcher says doesn't exist.
+    _rec = (ctx.get("doi_recs") or {}).get(_norm_doi(str(ref.get("url_doi") or ""))) or {}
+    _none = set(str(ref.get("apa_none") or "").split())
+    if _rec.get("title") and not _rec.get("error"):
+        _none |= ({"pages"} if not _rec.get("pages") and not _rec.get("article_number") else set()) | ({"volume"} if not _rec.get("volume") else set())
     def add(field, cls, reason, **more):
+        if cls == "missing" and field in _none:
+            return
         out.append({"field": field, "cls": cls, "reason": reason, **more})
     g = lambda k: str(ref.get(k) or "").strip()
     stype = g("source_type").lower()
@@ -5389,7 +5397,7 @@ def update_reference(ref_filename):
                "weights","abstract_source",
                # v1.8.31: APA 7 elements
                "editors","authors_are_editors","event_title","event_place","event_date",
-               "article_number","original_year","edition","chapter_number","publisher_place","translator","oclc","ids_ok"]
+               "article_number","original_year","edition","chapter_number","publisher_place","translator","oclc","ids_ok","apa_none"]
     _moved_oclc = False
     if {"authors", "editors", "source_type"} & set(data):
         _who = _edited_book({k: data[k] if k in data else old_meta.get(k) for k in ("source_type", "authors", "editors", "authors_are_editors")})
@@ -5449,6 +5457,8 @@ def update_reference(ref_filename):
                 val = "true" if val.lower() in ("true", "1", "yes") else ""
             if field == "doi_ok":
                 val = _norm_doi(val)
+            if field == "apa_none":   # v1.8.59: parts this work doesn't have
+                val = " ".join(x for x in ("journal", "volume", "pages", "publisher", "chapter", "event") if x in val.split())
             if field == "oclc":
                 val = _norm_oclc(val)
             if field in ("editors", "translator") and val:
@@ -9688,6 +9698,48 @@ def openlibrary_editions(work_id):
     return jsonify({"work": work_id, "editions": eds})
 
 
+def _ol_publishers(ref: dict) -> dict:
+    """v1.8.59: who published this book in the year on the reference, from the
+    editions Open Library lists for that title and author. {"year": [names],
+    "other": ["1990 Name"], "error": ""}. Another year's publisher is only named,
+    never offered as this edition's."""
+    title, year = _decode_entities(str(ref.get("title") or "")).strip(), str(ref.get("year") or "")[:4]
+    who = _first_surname(ref.get("authors", "") or ref.get("editors", ""))
+    out = {"year": [], "other": [], "error": ""}
+    if not title or not year.isdigit() or not who:
+        return out
+    short = re.split(r"[:?]\s", title)[0].strip()
+    works = []
+    try:
+        for t in dict.fromkeys((title[:200], short[:200])):
+            for d in _ol_get("/search.json", {"title": t, "author": who[:100], "limit": "8", "fields": "key,title,subtitle,author_name,edition_count"}).get("docs") or []:
+                wid = str(d.get("key", "")).rsplit("/", 1)[-1]
+                names = " ".join(_plain_words(" ".join(str(x) for x in d.get("author_name") or [])))
+                full = str(d.get("title") or "") + (": " + str(d["subtitle"]) if d.get("subtitle") else "")
+                if _OL_WORK_RE.match(wid) and " ".join(_plain_words(who)) in names and _same_work_title(title, full) and wid not in [w for w, _ in works]:
+                    works.append((wid, d.get("edition_count") or 0))
+            if works:
+                break
+        eds = []
+        for wid, _n in sorted(works, key=lambda w: -w[1])[:2]:
+            eds += _ol_get(f"/works/{wid}/editions.json", {"limit": "200"}).get("entries") or []
+    except Exception as e:
+        out["error"] = str(e)[:120]
+        return out
+    key = lambda n: re.sub(r"\b(?:the|inc|incorporated|ltd|limited|llc|co|company|corp|publishers?|publishing|publications|pub|books|group)\b|[^\w]+", " ", n.lower()).strip() or n.lower()
+    same, other = {}, {}
+    for e in eds:
+        y = re.search(r"\b(1[5-9]\d\d|20\d\d)\b", str(e.get("publish_date") or ""))
+        for n in (e.get("publishers") or [])[:2]:
+            n = re.sub(r",?\s*(?:Inc|Ltd|LLC|Co)\.?$", "", re.sub(r"\s+", " ", str(n)).strip(" .,;[]"))
+            if not n or not y or re.search(r"audio|blackstone|tantor|print on demand|createspace|^s\.?n\.?$", n, re.I):
+                continue
+            (same if y.group(1) == year else other).setdefault(" ".join(key(n).split()), (y.group(1), n))
+    out["year"] = [n for _y, n in same.values()][:6]
+    out["other"] = [f"{y} {n}" for y, n in sorted(other.values())][:4]
+    return out
+
+
 # ── Fixers ───────────────────────────────────────────────────────────────────
 
 _PASTED_CITE_RE = re.compile(r"^(?P<auth>.{2,120}?)\s*\((?P<year>\d{4}[a-z]?)\)\.?\s*(?P<title>.+?)(?:\.\s+(?P<rest>[^.]{2,120}?))?\.?\s*$")
@@ -10009,12 +10061,23 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
             add("editors", "set", _ed["editors"], "Open Library (edition)", False,
                 f"Open Library lists the editor{'s' if ';' in _ed['editors'] else ''} as \"{_ed['editors_raw']}\". "
                 "Name order is a guess (last word as surname); check it before ticking.")
+    _pub_note = ""
+    if network and book and not isbn and not _pub_proposed and any(i["field"] == "publisher" for i in _apa_missing) and not any(p["field"] == "publisher" for p in props):
+        _op = _ol_publishers(ref)
+        if len(_op["year"]) == 1:
+            add("publisher", "set", _op["year"][0], "Open Library (title, author, year)", True, f"The only publisher Open Library lists for {str(ref.get('year'))[:4]}.")
+        elif _op["year"]:
+            add("publisher", "pick", "", "Open Library (title, author, year)", False, f"More than one publisher in {str(ref.get('year'))[:4]}. Which one is yours?", candidates=_op["year"])
+        else:
+            _pub_note = (" Open Library didn't answer; try again later." if _op["error"] else
+                         f" Open Library has no {str(ref.get('year'))[:4]} edition. It lists " + "; ".join(_op["other"]) + "." if _op["other"] else " Open Library doesn't have it.")
     for i in _apa_missing:
-        if i["field"] == "publisher" and _pub_proposed:
+        if i["field"] == "publisher" and _pub_proposed or any(p["field"] == i["field"] and p["kind"] in ("set", "pick") for p in props):
             continue
-        if i["field"] in ("event", "chapter") or (i["field"] == "publisher" and not doi):
-            add("_apa", "info", note="APA 7: " + i["reason"] + ". Add it in Edit."
-                + (" Find ISBN can fill it from the edition you read." if i["field"] == "publisher" and book and not isbn else ""))
+        add("_apa", "action", "apa_none", note="Missing: " + i["reason"] + "."
+            + (_pub_note + " Find ISBN can fill it from the edition you read." if i["field"] == "publisher" and book and not isbn
+               else " CrossRef, OpenAlex and Open Library don't have it." if doi or isbn else " Add it in Edit."))
+        props[-1]["apa_field"] = i["field"]
     _in = _doi_in_link(ref.get("url_doi"))
     if _in and not doi:
         add("url_doi", "set", _in, "rule: the DOI in the link", True, "The publisher's link contains the DOI.")
