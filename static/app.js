@@ -857,6 +857,11 @@ function recordFilterHistory() {
   const last = _filterHistory[0];
   if (last && last.status === state.status && last.reading === state.reading &&
       last.project === state.project && last.search === state.search) return;
+  // v1.8.58: "cul", "cult", "cultural": one search, not three
+  if (last && state.search && last.search && last.status === state.status && last.reading === state.reading && last.project === state.project && (state.search.startsWith(last.search) || last.search.startsWith(state.search))) {
+    if (state.search.length > last.search.length) { _filterHistory[0] = state; renderFilterHistory(); }
+    return;
+  }
   _filterHistory.unshift(state);
   if (_filterHistory.length > 3) _filterHistory.pop();
   renderFilterHistory();
@@ -1116,9 +1121,10 @@ function renderRefs() {
   const auditCounts = { all: 0, clean: 0, missing: 0, noise: 0, warning: 0, critical: 0, unscored: 0 };
   const filtered = allRefs.filter(r => {
     const matchFilter  = activeFilter === 'all' || r.verification_status === activeFilter;
-    const searchFields = [r.title, r.authors, r.keywords, r.annotation, r.user_notes,
+    const searchFields = [r.url_doi, r.isbn, r.oclc, r.eric_id, (r.core_id || {}).value, r.export_key, r.cite_key_aliases, r.title, r.authors, r.keywords, r.annotation, r.user_notes,
       (r.keywords_list || []).join(' ')];
-    const matchSearch  = !q || searchFields.some(f => f && f.toLowerCase().includes(q));
+    const num = /\d/.test(q) && /^[\dx\s-]{6,}$/i.test(q) ? q.replace(/[\s-]/g, '') : '';   // v1.8.58: a number, however it is spaced
+    const matchSearch  = !q || searchFields.some(f => f && String(f).toLowerCase().includes(q)) || (num && [r.isbn, r.oclc].some(f => f && String(f).toLowerCase().replace(/-/g, '').includes(num)));
     const matchProject = !slug ? true
       : slug === '__none__' ? !(r.conn_list || []).some(line => line.trim().length > 0)
       : (r.conn_list || []).some(line => line.split('|')[0].trim() === slug);
@@ -7501,7 +7507,7 @@ async function refreshPenCount() {
   try {
     const d = await (await fetch('/api/pen')).json();
     b.style.display = d.count ? '' : 'none';
-    b.textContent = '🔧 Review (' + d.count + ')';
+    b.textContent = 'Review (' + d.count + ')';
   } catch (e) {}
 }
 
@@ -7513,20 +7519,20 @@ function _refNeedsFix(r) {
     || !!String(r.argument_connection || '').trim() || !!r._hidden_note || !!r._hidden_annote   // v1.8.36
     || /^[ \t]*(claude|chatgpt|gpt(-?\d[\w.]*)?|gemini)\b[ \t]*:/im.test(String(r.abstract || ''));   // v1.8.37
 }
+// v1.8.58: one row. Pick a kind on it, and the button beside it acts on what is shown.
+const _ACTS = { missing: ['missing', 'Look these up'], noise: ['fix', 'Fix these'], warning: ['fix', 'Fix these'], critical: ['fix', 'Fix these'] };
+const _act = () => _ACTS[activeAuditFilter] || (activeAuditFilter === 'all' && activeReadingFilter === 'no-keywords' ? ['keywords', 'Find keywords'] : null);
 function updateFixShownBtn() {
-  const b = document.getElementById('fix-shown-btn'); if (!b) return;
-  const c = { fix: 0, missing: 0, keywords: 0 }, g = document.getElementById('fill-shown-btn'); (window._shownRefs || []).forEach(r => { if (_fixGroup(r)) c[_fixGroup(r)]++; });
-  b.style.display = c.fix ? '' : 'none'; b.textContent = '🔧 Fix problems (' + c.fix + ')';
-  const kw = activeReadingFilter === 'no-keywords', m = kw ? c.keywords : c.missing;
-  if (g) { g.style.display = m ? '' : 'none'; g.textContent = (kw ? 'Find keywords (' : 'Find missing data (') + m + ')'; }
+  const b = document.getElementById('audit-act'), a = _act(); if (!b) return;
+  b.style.display = a && (window._shownRefs || []).length ? '' : 'none'; if (a) b.textContent = '🔧 ' + a[1];
+  b.title = 'Asks CrossRef, OpenAlex and Open Library. What they find goes to Review; nothing is saved until you say Yes';
 }
-const _fixGroup = r => { const l = _auditLevel(r); return ['noise', 'warning', 'critical'].includes(l) ? 'fix' : activeReadingFilter === 'no-keywords' ? 'keywords' : l === 'missing' ? 'missing' : ''; };
-async function fixShown(which) {
-  if (which === 'missing' && activeReadingFilter === 'no-keywords') which = 'keywords';
-  const files = (window._shownRefs || []).filter(r => _fixGroup(r) === (which || 'fix')).map(r => r._filename).slice(0, 500);
+async function fixShown() {
+  if (!_act()) return;
+  const files = (window._shownRefs || []).map(r => r._filename).slice(0, 500);
   if (!files.length) return;
   if (!confirm('Look up fixes for ' + files.length + ' references? This asks CrossRef, OpenAlex and Open Library and puts proposals in Review. Nothing in your library changes until you apply.')) return;
-  const b = document.getElementById(which && which !== 'fix' ? 'fill-shown-btn' : 'fix-shown-btn');
+  const b = document.getElementById('audit-act');
   const r = await (await fetch('/api/fix/batch', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ files }) })).json();
   if (r.error && !r.running) { alert(r.error); return; }
   b.disabled = true;
@@ -7735,8 +7741,22 @@ const _idStatus = kind => (_ID_UI[kind] || _ID_UI.link)[2];
 function _oclcMove(from) {
   const el = document.getElementById(from), v = (el?.value || '').trim(), to = document.getElementById('edit-oclc');
   if (!to || !/^(?:\(?OCoLC\)?|ocm|ocn|on|oclc)[\s:#]*\d{4,12}$|^\d{6,9}$/i.test(v)) return false;
-  to.value = v.replace(/\D/g, ''); el.value = ''; updateTypeFields('edit'); return true;
+  _toOclc(el); return true;
 }
+// v1.8.58: said out loud, where it was typed
+function _toOclc(el) {
+  const to = document.getElementById('edit-oclc'); to.value = el.value.replace(/\D/g, '').replace(/^0+/, ''); el.value = ''; updateTypeFields('edit');
+  const st = document.getElementById(el.id === 'edit-isbn' ? 'edit-isbn-status' : 'edit-doi-refetch-status');
+  st.style.color = 'var(--verified)'; st.textContent = '\u2713 ' + to.value + ' is an OCLC number. It is in the OCLC box' + (el.id === 'edit-isbn' ? ' just below.' : '.');
+}
+const _isbnOk = v => { const d = v.replace(/[^0-9Xx]/g, '').toUpperCase(); return d.length === 13 ? [...d].reduce((t, c, i) => t + c * (i % 2 ? 3 : 1), 0) % 10 === 0 : d.length === 10 && [...d].reduce((t, c, i) => t + (c === 'X' ? 10 : +c) * (10 - i), 0) % 11 === 0; };
+function numberTyped(id) {
+  const el = document.getElementById(id), v = el.value.trim(), st = document.getElementById('edit-isbn-status'); if (!v || _oclcMove(id) || id !== 'edit-isbn') return;
+  if (_isbnOk(v)) { st.textContent = ''; return; }
+  st.style.color = '#c9a832'; st.textContent = '\u26a0 Not a valid ISBN: a digit is off. ';   // newer OCLC numbers have ten digits too
+  if (/^\d{10}$/.test(v)) { const a = _el('a', 'color:var(--accent);cursor:pointer;text-decoration:underline', 'It\u2019s an OCLC number'); a.onclick = () => _toOclc(el); st.appendChild(a); }
+}
+['edit-isbn', 'edit-doi'].forEach(i => document.getElementById(i)?.addEventListener('change', () => numberTyped(i)));
 async function enrichFrom(kind, filename) {
   if (!filename) return;
   if (kind === 'isbn' && _oclcMove('edit-isbn')) kind = 'oclc';

@@ -245,3 +245,6 @@ main { max-width: 900px; margin: 0 auto; padding: 20px; }
 }
 /* v1.8.52: a tick sits beside its words */
 .edit-field input[type="checkbox"], .edit-field input[type="radio"] { width: auto; padding: 0; vertical-align: middle; }
+
+/* v1.8.58: the picked filter stays readable whatever its colour */
+.filter-btn.active { color: #fff !important; }
