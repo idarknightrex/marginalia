@@ -928,15 +928,16 @@ function setReadingFilter(btn) {
   recordFilterHistory();
 }
 // v1.8.56: one answer to "is anything wrong here?" for the audit buttons, the
-// cards and Fix. "blanks": nothing wrong, something could be filled in or moved.
+// cards and Fix. "missing": real data the reference prints without (publisher,
+// pages, editors). Keywords and a book's ISBN don't print, so they don't count.
 function _auditLevel(r) {
-  const rank = { critical: 3, warning: 2, noise: 1 }, a = String(r.audit_worst || '').trim(), p = String(r.apa_worst || ''), q = (r.dup_of || []).length ? 'warning' : '', w = [a, p, q].reduce((x, y) => (rank[y] || 0) > (rank[x] || 0) ? y : x);   // the APA check and duplicates count too
-  return !w ? 'unscored' : w !== 'clean' ? w : _refNeedsFix(r) ? 'blanks' : 'clean';
+  const rank = { critical: 3, warning: 2, noise: 1 }, a = String(r.audit_worst || '').trim(), p = String(r.apa_worst || '').replace(/^(info|missing)$/, ''), q = (r.dup_of || []).length ? 'warning' : '', w = [a, p, q].reduce((x, y) => (rank[y] || 0) > (rank[x] || 0) ? y : x);   // the APA check and duplicates count too
+  return !a ? 'unscored' : w !== 'clean' ? w : r.apa_worst === 'missing' ? 'missing' : 'clean';
 }
 function _drawAuditCounts(c) {
-  ['all', 'clean', 'blanks', 'noise', 'warning', 'critical', 'unscored'].forEach(k => {
+  ['all', 'clean', 'missing', 'noise', 'warning', 'critical', 'unscored'].forEach(k => {
     const b = document.getElementById('audit-filter-' + k); if (!b) return;
-    b.textContent = k + ' (' + c[k] + ')'; if (k === 'unscored') b.style.display = c[k] || activeAuditFilter === k ? '' : 'none';
+    b.textContent = (k === 'missing' ? 'missing data' : k) + ' (' + c[k] + ')'; if (k === 'unscored' || k === 'noise') b.style.display = c[k] || activeAuditFilter === k ? '' : 'none';
   });
 }
 // DOIs not looked up before are checked against their titles once, in the background.
@@ -1112,7 +1113,7 @@ function renderRefs() {
   const list    = document.getElementById('ref-list');
   list.innerHTML = '';
 
-  const auditCounts = { all: 0, clean: 0, blanks: 0, noise: 0, warning: 0, critical: 0, unscored: 0 };
+  const auditCounts = { all: 0, clean: 0, missing: 0, noise: 0, warning: 0, critical: 0, unscored: 0 };
   const filtered = allRefs.filter(r => {
     const matchFilter  = activeFilter === 'all' || r.verification_status === activeFilter;
     const searchFields = [r.title, r.authors, r.keywords, r.annotation, r.user_notes,
@@ -1203,7 +1204,8 @@ function renderRefs() {
     left.style.cssText = 'flex:1;min-width:0';
     const authorEl = document.createElement('div');
     authorEl.className = 'ref-author';
-    authorEl.textContent = (ref.authors || '') + ' (' + (ref.year || '') + ')';
+    const _who = { ...ref, ...(ref.tidied || {}) }, _eds = String(_who.authors_are_editors || '') === 'true' ? (/;/.test(_who.authors || '') ? ' (Eds.)' : ' (Ed.)') : '';
+    authorEl.textContent = (_who.authors || '') + _eds + ' (' + (ref.year || '') + ')';
     const titleEl = document.createElement('div');
     titleEl.className = 'ref-title';
     titleEl.textContent = (ref.title || '').replace(/<[^>]+>/g, '');
@@ -1287,7 +1289,7 @@ function renderRefs() {
     if (actEl) badgeGroup.appendChild(actEl);
     // Audit badge
     let cardAuditReasons = null;
-    const aw = ['clean', 'blanks', 'unscored'].includes(_auditLevel(ref)) ? '' : _auditLevel(ref);
+    const aw = ['clean', 'missing', 'unscored'].includes(_auditLevel(ref)) ? '' : _auditLevel(ref);
     if (aw) {
       const AUDIT_COLORS = { critical: '#c0392b', warning: '#c9a832', noise: '#888' };
       const awEl = document.createElement('span');
@@ -1768,7 +1770,7 @@ function escHtml(s) {
 
 // ── Library audit ─────────────────────────────────────────────────────────────
 let _auditData = [];
-let _auditSev  = 'all';
+let _auditSev = '';   // the first list with something in it
 
 function toggleAuditTools() {
   const p = document.getElementById('audit-panel'), open = p.style.display === 'none';
@@ -1848,17 +1850,7 @@ async function runLibraryAudit(quiet) {
       result.innerHTML = '<div style="color:#c84b4b;font-family:monospace;font-size:11px">Error: ' + escHtml(data.error) + '</div>';
     } else {
       _auditData = data.refs || [];
-      const total = data.total || _auditData.length;
-      const crit  = _auditData.filter(r => r.worst === 'critical').length;
-      const warn  = _auditData.filter(r => r.worst === 'warning').length;
-      const noise = _auditData.filter(r => r.worst === 'noise').length;
-      const info  = _auditData.filter(r => r.worst === 'info').length;
-      summary.innerHTML = total === 0
-        ? '<span style="color:var(--accent)">&#10003; Clean</span>'
-        : '<span style="color:#c84b4b">' + crit + ' crit</span> · ' +
-          '<span style="color:#c9a832">' + warn + ' warn</span> · ' +
-          '<span style="color:var(--muted)">' + noise + ' noise</span>' +
-          (info ? ' · <span style="color:var(--muted)">' + info + ' info only (keywords, ISBNs)</span>' : '');
+      summary.textContent = '';
       renderAuditTable(); _auditShown = true;
       if (quiet && window.scrollY !== top) window.scrollTo(0, top);
     }
@@ -1922,23 +1914,22 @@ async function saveApaKeepWords(btn) {
 // the ref title, issue list, and a link to open the ref card.
 function renderAuditTable() {
   const result = document.getElementById('audit-result');
-  const rows   = _auditSev === 'all'
-    ? _auditData
-    : _auditSev === 'apa'
-      ? _auditData.filter(r => r.issues.some(i => String(i.field || '').startsWith('APA')))
-                  .map(r => Object.assign({}, r, { issues: r.issues.filter(i => String(i.field || '').startsWith('APA')) }))
-    : _auditSev === 'dup' || _auditSev === 'doi'   // v1.8.44
-      ? _auditData.map(r => Object.assign({}, r, { issues: r.issues.filter(i => _auditSev === 'dup' ? i.dup : i.doi_why || (i.field === 'url_doi' && /not registered/.test(i.reason))) })).filter(r => r.issues.length)
-      : _auditData.filter(r => r.worst === _auditSev || r.issues.some(i => i.severity === _auditSev));
+  // v1.8.57: only what the audit buttons above the list can't show (Raj: one row)
+  const keep = f => _auditData.map(r => Object.assign({}, r, { issues: r.issues.filter(f) })).filter(r => r.issues.length);
+  const lists = { doi: keep(i => i.doi_why || (i.field === 'url_doi' && /not registered/.test(i.reason))), dup: keep(i => i.dup), names: keep(i => i.names) };
+  const words = { doi: 'Wrong DOIs', dup: 'Duplicates', names: 'Names?' };
+  if (!lists[_auditSev]) _auditSev = Object.keys(lists).find(k => lists[k].length) || 'doi';
+  document.querySelectorAll('#audit-panel [data-sev]').forEach(b => { b.textContent = words[b.dataset.sev] + ' (' + lists[b.dataset.sev].length + ')'; b.classList.toggle('active', b.dataset.sev === _auditSev); });
+  const rows = lists[_auditSev];
 
   if (!rows.length) {
     result.style.display = 'block';
-    result.innerHTML = '<div style="font-family:monospace;font-size:11px;color:var(--muted);padding:10px 0">No refs in this severity tier.</div>';
+    result.innerHTML = '<div style="font-family:monospace;font-size:11px;color:var(--muted);padding:10px 0">Nothing here.</div>';
     return;
   }
 
-  const sevColor = { critical: '#c84b4b', warning: '#c9a832', noise: 'var(--muted)', info: 'var(--muted)' };
-  const sevIcon  = { critical: '✖', warning: '⚠', noise: '•', info: 'ℹ' };
+  const sevColor = { critical: '#c84b4b', warning: '#c9a832', missing: '#4285f4', noise: 'var(--muted)', info: 'var(--muted)' };
+  const sevIcon  = { critical: '✖', warning: '⚠', missing: '○', noise: '•', info: 'ℹ' };
 
   let html = '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-family:monospace;font-size:11px">';
   html += '<thead><tr style="border-bottom:1px solid var(--border);color:var(--muted);text-transform:uppercase;font-size:9px;letter-spacing:.06em">';
@@ -1956,6 +1947,7 @@ function renderAuditTable() {
       '<span style="opacity:.6">' + escHtml(i.field) + ':</span> ' + escHtml(i.reason) +
       (i.dup ? ' <button class="btn-secondary" style="font-size:10px;padding:0 6px" data-merge="' + escHtml(r.filename) + '" data-with="' + escHtml(i.dup) + '">Compare and merge</button>' : '') +
       (/^no identifier/.test(i.reason) ? ' <button class="btn-secondary" style="font-size:10px;padding:0 6px" data-noid title="Records that this work has no DOI, ISBN or other number. The warning stops">None exists</button>' : '') +
+      (i.names || []).map(w => ' <span style="white-space:nowrap;margin-left:6px">' + escHtml(w) + ': <button class="btn-secondary" style="font-size:10px;padding:0 6px" data-name="' + escHtml(w) + '" data-is="1">Name</button> <button class="btn-secondary" style="font-size:10px;padding:0 6px" data-name="' + escHtml(w) + '">Not a name</button></span>').join('') +
       (i.doi_why ? ' <button class="btn-secondary" style="font-size:10px;padding:0 6px" data-doi="' + escHtml(r.filename) + '">Look at both</button>' : '') + '</div>'
     ).join('');
     const titleDisp = r.title ? escHtml(r.title) : '<em style="color:var(--muted)">(no title)</em>';
@@ -1978,6 +1970,7 @@ function renderAuditTable() {
     const f = tr.dataset.ref, edit = () => { const ref = (allRefs || []).find(x => x._filename === f); if (ref) openEditModal(ref); else auditOpenRef(f, ''); };
     tr.onclick = e => { if (!e.target.closest('button,a') && !String(window.getSelection())) edit(); };
     tr.querySelector('[data-edit]').onclick = edit; tr.querySelector('[data-fix]').onclick = () => openFix(f);
+    tr.querySelectorAll('[data-name]').forEach(b => { b.onclick = async () => { tr.querySelectorAll('[data-name]').forEach(x => { x.disabled = true; }); const r = await fetch('/api/apa/name', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ word: b.dataset.name, name: !!b.dataset.is }) }); if (r.ok) await loadReferences(); else alert('Not saved'); }; });
     tr.querySelectorAll('[data-noid]').forEach(b => { b.onclick = () => markNoId(f, b); });
   });
   result.querySelectorAll('[data-merge]').forEach(b => { b.onclick = () => openMerge(b.dataset.merge, b.dataset.with); });
@@ -2182,12 +2175,12 @@ const _FORM_FIELDS = { journal: ['journal', 'container'], volume: ['volume', 'vo
   orig: ['original-year', 'original year', 'orig-row'], translator: ['translator', 'translators', 'translator-row'], oclc: ['oclc', 'OCLC number', 'oclc-row'], event: ['event-title', 'conference', 'event-row'], aae: ['authors-are-editors', 'edited book', 'aae-row'], eric: ['eric', 'ERIC number', 'eric-row'] };
 const _FORM = {
   journal: { as: 'a journal article', use: 'journal volume issue pages artno eric', rare: 'translator oclc orig accessed', journal: 'Journal' },
-  book: { as: 'a book', use: 'editors publisher edition isbn orig', rare: 'oclc translator volume place accessed eric genre' },
+  book: { as: 'a book', use: 'editors publisher edition isbn oclc orig', rare: 'translator volume place accessed eric genre' },
   chapter: { as: 'a chapter', use: 'journal editors pages chapter edition publisher isbn', rare: 'translator oclc volume place orig accessed eric', journal: 'Book title' },
   'conference paper': { as: 'a conference paper', use: 'journal editors pages publisher event', rare: 'volume issue artno isbn place eric accessed', journal: 'Proceedings title' },
   'conference presentation': { as: 'a presentation', use: 'event', rare: 'genre eric accessed publisher' },
-  thesis: { as: 'a thesis', use: 'genre publisher', rare: 'translator oclc eric accessed place', publisher: 'University' },
-  report: { as: 'a report', use: 'genre publisher issue eric', rare: 'translator oclc pages isbn editors edition place accessed volume', publisher: 'Issuing organization', issue: 'Report no.' },
+  thesis: { as: 'a thesis', use: 'genre publisher isbn oclc', rare: 'issue translator eric accessed place', publisher: 'University' },
+  report: { as: 'a report', use: 'genre publisher issue eric isbn oclc', rare: 'translator pages editors edition place accessed volume', publisher: 'Issuing organization', issue: 'Report no.' },
   web: { as: 'a web page', use: 'journal accessed', rare: 'translator oclc publisher genre', journal: 'Website name' },
   dataset: { as: 'a dataset', use: 'publisher', rare: 'edition genre accessed', publisher: 'Repository' },
   preprint: { as: 'a preprint', use: 'journal', rare: 'volume issue pages publisher accessed', journal: 'Archive (arXiv, PsyArXiv)' },
@@ -2352,13 +2345,13 @@ function _keyDraw(d) {
 
 // v1.8.56: an edited book is stored with its editors as the names it is cited by
 // (authors + authors_are_editors). The form shows them where they belong.
-const _bookish = t => /^(edited )?book$/i.test(String(t || ''));
+const _bookish = t => /^((edited )?book|report)$/i.test(String(t || ''));
 function _asStored(p) {
   if (_bookish(p.source_type) && !p.authors && p.editors) return { ...p, authors: p.editors, editors: '', authors_are_editors: 'true' };
   return _bookish(p.source_type) ? { ...p, authors_are_editors: '' } : p;
 }
 function _showEditors(ref) {
-  if (!_bookish(ref.source_type) || String(ref.authors_are_editors || '').toLowerCase() !== 'true' || String(ref.editors || '').trim()) return;
+  if (!_bookish(ref.source_type) || String(ref.authors_are_editors || '').toLowerCase() !== 'true' || (String(ref.editors || '').trim() && ref.editors !== ref.authors)) return;
   document.getElementById('edit-editors').value = ref.authors || ''; document.getElementById('edit-authors').value = ''; document.getElementById('edit-authors-are-editors').checked = false;
 }
 async function saveEdit() {
@@ -2668,6 +2661,7 @@ async function findDoi(filename) {
 // ── DOI re-fetch — backfill citation fields from CrossRef ────────────────────
 async function doiRefetch(filename, confirm) {
   if (!filename) return;
+  if (_oclcMove('edit-doi')) return enrichFrom('oclc', filename);
   const btn    = document.getElementById('edit-doi-refetch-btn');
   const status = document.getElementById('edit-doi-refetch-status');
   const force = document.getElementById('edit-doi-refetch-force').checked;
@@ -6824,6 +6818,7 @@ function _apaEdition(ref) {
   return e + (n % 100 > 10 && n % 100 < 14 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th') + ' ed.';
 }
 function _citeAPA(ref) {
+  ref = { ...ref, ...(ref.tidied || {}) };   // v1.8.57: as the export prints it
   const E = s => escHtml(String(s || '').trim());
   const I = s => '<i>' + E(s) + '</i>';
   const type = String(ref.source_type || '').toLowerCase();
@@ -7453,33 +7448,52 @@ async function openFix(filename) {
 }
 
 // Holding pen: every ref with proposals waiting, from batch Fix or a closed panel.
+// v1.8.57: a few questions, not hundreds of rows. Yes, No, or See each.
+const _PEN_ASKS = [
+  ['details', 'Missing citation details', 'From CrossRef or Open Library, into empty fields. These print.'],
+  ['abstract', 'Abstracts', 'The publisher\u2019s, from CrossRef, OpenAlex or Semantic Scholar, into empty ones. Your prompts use them.'],
+  ['keywords', 'Keywords', 'From OpenAlex or Open Library, into empty ones. The broad ones are left out.'],
+  ['moved', 'Old import notes, stored out of sight', 'They came in with a BibTeX file. Yes puts them under Imported notes, where you can read them.'],
+  ['tidy', 'Small cleanups of the stored text', 'They print right either way.'],
+];
+function _penKind(p) {
+  if (!['set', 'choose', 'pick'].includes(p.kind)) return '';   // "nothing found" isn't a question
+  const ok = p.kind === 'set' ? p.ticked : p.kind === 'choose' ? (p.candidates || []).some(c => c.ticked) : false;
+  if (!ok) return 'eye';
+  const rule = /^rule/.test(p.source || '');
+  return p.append ? 'moved' : p.field === 'abstract' ? 'abstract' : p.field === 'keywords' ? 'keywords' : rule ? 'tidy' : p.current ? 'eye' : 'details';
+}
 async function openPen() {
-  const box = _overlay('pen-overlay', '🔧 Review proposed fixes');
-  const host = _el('div', '', 'Loading…'); box.appendChild(host);
-  const d = await (await fetch('/api/pen')).json();
+  const box = _overlay('pen-overlay', '🔧 Review'), host = _el('div', '', 'Loading…'); box.appendChild(host);
+  const d = await (await fetch('/api/pen')).json(), by = {};
+  (d.items || []).forEach(e => e.proposals.forEach(p => {
+    const mates = p.group ? e.proposals.filter(q => q.group === p.group && q.kind === 'set') : [], k = mates.length > 1 ? 'eye' : _penKind(p); if (!k) return;   // alternatives: yours to pick
+    const g = by[k] = by[k] || new Map(); if (!g.has(e.ref)) g.set(e.ref, { ...e, proposals: [] }); g.get(e.ref).proposals.push(p);
+  }));
   host.innerHTML = '';
-  if (!d.items || !d.items.length) { host.appendChild(_el('div', 'color:var(--muted)', 'Nothing waiting for review.')); return; }
-  host.appendChild(_el('div', 'color:var(--muted);font-size:11px;margin-bottom:8px',
-    d.count + ' proposed changes on ' + d.refs + ' references. Nothing is saved until you apply. Ticked = from a source or a simple cleanup; unticked = a guess to check.'));
-  const applies = [];
-  d.items.forEach(entry => {
-    const card = _el('div', 'border:1px solid var(--border);border-radius:4px;padding:8px;margin-bottom:10px');
-    card.appendChild(_el('div', 'font-weight:bold;margin-bottom:4px', _refLabel(entry)));
-    const inner = _el('div'); card.appendChild(inner);
-    const apply = renderFixEntry(entry, inner, async () => { card.remove(); refreshPenCount(); });
-    if (apply) {
-      const b = _el('button', 'font-size:10px;margin-top:6px', 'Apply ticked'); b.className = 'btn-primary';
-      b.onclick = () => apply(b);
-      card.appendChild(b);
-      applies.push(apply);
+  const draw = (k, title, why) => {
+    const entries = by[k] ? [...by[k].values()] : []; if (!entries.length) return;
+    const card = _el('div', 'border:1px solid var(--border);border-radius:4px;padding:10px 12px;margin-bottom:10px'), list = _el('div', 'margin-top:8px;max-height:420px;overflow:auto;display:none'), applies = [];
+    const head = _el('div', 'font-size:14px;font-weight:bold', title + ': ' + entries.length), foot = _el('div', 'display:flex;gap:8px;align-items:center;margin-top:8px'), msg = _el('span', 'font-size:11px;color:var(--muted)');
+    card.appendChild(head); card.appendChild(_el('div', 'font-size:12px;color:var(--muted);margin-top:2px', why)); card.appendChild(foot); card.appendChild(list); host.appendChild(card);
+    entries.forEach(e => {
+      const one = _el('div', 'border-top:1px solid var(--border);padding:8px 0'), inner = _el('div'); one.appendChild(_el('div', 'font-weight:bold;font-size:12px', _refLabel(e))); one.appendChild(inner); list.appendChild(one);
+      const ap = renderFixEntry(e, inner, async () => { one.remove(); refreshPenCount(); });
+      if (ap) { applies.push(ap); if (k === 'eye') { const b = _el('button', 'font-size:10px;margin-top:6px', 'Apply ticked'); b.className = 'btn-primary'; b.onclick = () => ap(b); one.appendChild(b); } }
+    });
+    const btn = (t, cls, f) => { const b = _el('button', 'font-size:11px', t); b.className = cls; b.onclick = f; foot.appendChild(b); return b; };
+    const see = () => { const shut = list.style.display === 'none'; list.style.display = shut ? '' : 'none'; };
+    const busy = on => foot.querySelectorAll('button').forEach(b => { b.disabled = on; });
+    const over = async t => { await loadReferences(); await refreshPenCount(); card.innerHTML = ''; card.appendChild(_el('div', 'font-size:12px;color:var(--verified)', '\u2713 ' + title + ': ' + t)); };
+    if (k !== 'eye') {
+      btn('Yes', 'btn-primary', async () => { busy(true); let n = 0, bad = 0; for (const a of applies) { msg.textContent = 'Saving ' + (n + 1) + ' of ' + applies.length + '\u2026'; (await a(null)) === false ? bad++ : 0; n++; } await over((n - bad) + ' saved' + (bad ? ', ' + bad + ' left as they were' : '')); });
+      btn('No', 'btn-secondary', async () => { busy(true); msg.textContent = 'Saving\u2026'; for (const e of entries) await fetch('/api/pen/reject', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ref: e.ref, ids: e.proposals.map(p => p.id) }) }); await over('left as they were, and not offered again'); });
     }
-    host.appendChild(card);
-  });
-  if (applies.length > 1) {
-    const all = _el('button', 'font-size:11px;margin-bottom:10px', 'Apply ticked on all ' + applies.length + ' references'); all.className = 'btn-primary';
-    all.onclick = async () => { all.disabled = true; all.textContent = 'Saving…'; for (const a of applies) { await a(null); } all.textContent = '✓ Done'; await loadReferences(); refreshPenCount(); };
-    host.insertBefore(all, host.firstChild.nextSibling);
-  }
+    btn('See each', 'btn-secondary', see); foot.appendChild(msg);
+  };
+  _PEN_ASKS.forEach(a => draw(...a)); draw('eye', 'Need your eye', 'Guesses, and places where only you know the answer. Nothing is ticked for you.');
+  if (!host.children.length) host.appendChild(_el('div', 'color:var(--muted)', 'Nothing waiting for review.'));
+  else host.insertBefore(_el('div', 'font-size:11px;color:var(--muted);margin-bottom:10px', 'Yes saves that kind for every reference listed. No leaves them and doesn\u2019t ask again. What was there stays in the edit history.'), host.firstChild);
 }
 
 async function refreshPenCount() {
@@ -7501,16 +7515,18 @@ function _refNeedsFix(r) {
 }
 function updateFixShownBtn() {
   const b = document.getElementById('fix-shown-btn'); if (!b) return;
-  const c = { fix: 0, blanks: 0 }, g = document.getElementById('fill-shown-btn'); (window._shownRefs || []).forEach(r => { if (_fixGroup(r)) c[_fixGroup(r)]++; });
+  const c = { fix: 0, missing: 0, keywords: 0 }, g = document.getElementById('fill-shown-btn'); (window._shownRefs || []).forEach(r => { if (_fixGroup(r)) c[_fixGroup(r)]++; });
   b.style.display = c.fix ? '' : 'none'; b.textContent = '🔧 Fix problems (' + c.fix + ')';
-  if (g) { g.style.display = c.blanks ? '' : 'none'; g.textContent = 'Fill blanks (' + c.blanks + ')'; }
+  const kw = activeReadingFilter === 'no-keywords', m = kw ? c.keywords : c.missing;
+  if (g) { g.style.display = m ? '' : 'none'; g.textContent = (kw ? 'Find keywords (' : 'Find missing data (') + m + ')'; }
 }
-const _fixGroup = r => { const l = _auditLevel(r); return ['noise', 'warning', 'critical'].includes(l) ? 'fix' : l === 'blanks' ? 'blanks' : ''; };
+const _fixGroup = r => { const l = _auditLevel(r); return ['noise', 'warning', 'critical'].includes(l) ? 'fix' : activeReadingFilter === 'no-keywords' ? 'keywords' : l === 'missing' ? 'missing' : ''; };
 async function fixShown(which) {
+  if (which === 'missing' && activeReadingFilter === 'no-keywords') which = 'keywords';
   const files = (window._shownRefs || []).filter(r => _fixGroup(r) === (which || 'fix')).map(r => r._filename).slice(0, 500);
   if (!files.length) return;
   if (!confirm('Look up fixes for ' + files.length + ' references? This asks CrossRef, OpenAlex and Open Library and puts proposals in Review. Nothing in your library changes until you apply.')) return;
-  const b = document.getElementById(which === 'blanks' ? 'fill-shown-btn' : 'fix-shown-btn');
+  const b = document.getElementById(which && which !== 'fix' ? 'fill-shown-btn' : 'fix-shown-btn');
   const r = await (await fetch('/api/fix/batch', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ files }) })).json();
   if (r.error && !r.running) { alert(r.error); return; }
   b.disabled = true;
@@ -7715,8 +7731,15 @@ const _ID_UI = { isbn: ['edit-isbn', 'edit-isbn-enrich-btn', 'edit-isbn-status',
   eric: ['edit-eric', 'edit-eric-fill-btn', 'edit-eric-status', 'Type an ERIC number first, or use Find in ERIC.', 'ERIC'],
   link: ['edit-doi', 'edit-doi-refetch-btn', 'edit-doi-refetch-status', '', 'the record'] };
 const _idStatus = kind => (_ID_UI[kind] || _ID_UI.link)[2];
+// An OCLC number typed in the ISBN or DOI box goes to its own.
+function _oclcMove(from) {
+  const el = document.getElementById(from), v = (el?.value || '').trim(), to = document.getElementById('edit-oclc');
+  if (!to || !/^(?:\(?OCoLC\)?|ocm|ocn|on|oclc)[\s:#]*\d{4,12}$|^\d{6,9}$/i.test(v)) return false;
+  to.value = v.replace(/\D/g, ''); el.value = ''; updateTypeFields('edit'); return true;
+}
 async function enrichFrom(kind, filename) {
   if (!filename) return;
+  if (kind === 'isbn' && _oclcMove('edit-isbn')) kind = 'oclc';
   const [inp, btn, , empty, from] = _ID_UI[kind], b = document.getElementById(btn), id = document.getElementById(inp).value.trim();
   const say = (t, ok) => { const e = document.getElementById(_idStatus(kind)); e.style.color = ok === true ? 'var(--verified)' : ok === false ? '#c9a832' : 'var(--muted)'; e.textContent = t; };
   if (!id) { say(empty, false); return; }

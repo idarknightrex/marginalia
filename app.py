@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.56.0102-0239
+Marginalia — app.py  v1.8.57.0102-0345
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -118,7 +118,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.56.0102-0239"
+APP_VERSION = "1.8.57.0102-0345"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -316,6 +316,10 @@ def write_canonical_reference(data: dict) -> Path:
     The slug is derived from the first 3 words of the title.
     This makes files sortable, scannable, and meaningful at a glance.
     """
+    data = _edited_book(data)
+    for _f in ("isbn", "url_doi"):   # v1.8.57: an OCLC number in the wrong box
+        if _oclc_typed(data.get(_f)):
+            data = dict(data, **{_f: "", "oclc": _oclc_typed(data[_f])})
     ref_id = data.get("id") or str(uuid.uuid4())
     data["id"] = ref_id
     # v1.8.22: clean incoming text and fill year from a biblatex date BEFORE
@@ -448,7 +452,7 @@ def write_canonical_reference(data: dict) -> Path:
             _extra_fm += f"{_k}: {_v}\n"
 
     # Persistent audit flags — computed at write time so queries/filters need no re-scan
-    _audit_issues   = _audit_ref(data)
+    _audit_issues   = _audit_ref(_tidy(data))
     _sev_rank       = {"critical": 3, "warning": 2, "noise": 1}
     _worst_sev      = max((_sev_rank.get(i["severity"], 0) for i in _audit_issues), default=0)
     _audit_worst    = {3: "critical", 2: "warning", 1: "noise", 0: "clean"}[_worst_sev]
@@ -674,6 +678,13 @@ def _norm_oclc(v) -> str:
     return m.group(1).lstrip("0") if m else ""
 
 
+def _oclc_typed(v) -> str:
+    """v1.8.57: an OCLC number typed where an ISBN or a DOI goes ("904062610",
+    "ocn904062610"), or "". Ten digits and up are left alone: a mistyped ISBN."""
+    t = str(v or "").strip()
+    return _norm_oclc(t) if re.match(r"^(?:\(?OCoLC\)?|ocm|ocn|on|oclc)[\s:#]*\d{4,12}$|^\d{6,9}$", t, re.I) and not _norm_isbn(t) else ""
+
+
 def _norm_chapter(v) -> str:
     return re.sub(r"^(?:chapter|chap|ch)\b\.?\s*", "", re.sub(r"\s+", " ", str(v or "")).strip(), flags=re.I)[:40]
 
@@ -803,6 +814,34 @@ def _split_bib_and(raw: str) -> list:
 _SURNAME_INITIALS_RE = re.compile(r"^([A-Za-zÀ-ÿ'\-]+(?: [A-Za-zÀ-ÿ'\-]+)?) ([A-Z]{1,3})\.?$")
 
 _URL_PLACEHOLDERS = {"other", "none", "n/a", "na", "null", "-", "–", "unknown"}
+
+
+_EDITED_TYPES = ("book", "edited book", "report")
+
+
+def _edited_book(d: dict) -> dict:
+    """v1.8.57: a book with editors and no author is cited by its editors. They
+    are kept as the names it goes by, marked authors_are_editors, whoever wrote
+    the record: the form, an import, CrossRef or Open Library."""
+    if str(d.get("source_type") or "").strip().lower() not in _EDITED_TYPES:
+        return d
+    a, e = (str(d.get(k) or "").strip() for k in ("authors", "editors"))
+    a = "" if a.startswith("<!--") or a.lower() in ("unknown", "n/a", "none") else a
+    if e and (not a or (str(d.get("authors_are_editors") or "").lower() == "true" and re.sub(r"\W+", "", a).lower() == re.sub(r"\W+", "", e).lower())):
+        return dict(d, authors=e, editors="", authors_are_editors="true")
+    return d
+
+
+def _record_for(ref: dict, rec: dict) -> dict:
+    """A looked-up record, read for this reference. A chapter keeps the editors as its book's."""
+    return rec if rec.get("_error") or str(ref.get("source_type") or "").lower() in ("chapter", "conference", "conference paper") else _edited_book(rec)
+
+
+def _only_editors(ref: dict, rec: dict) -> bool:
+    """Filed as authors, but the record says the same people edited it."""
+    names = lambda v: {_first_surname(t) for t in _split_authors(str(v or ""))}
+    return (str(rec.get("authors_are_editors") or "") == "true" and str(ref.get("authors_are_editors") or "").lower() != "true"
+            and str(ref.get("source_type") or "").lower() in _EDITED_TYPES and bool(ref.get("authors")) and names(ref["authors"]) == names(rec.get("authors")))
 
 
 def _first_surname(authors: str) -> str:
@@ -1910,10 +1949,10 @@ def read_all_references() -> list:
     # never picked up new rules. Cheap: regex checks over a few hundred refs.
     try:
         link_issues = _audit_cited_via(refs)
-        doi_issues = _doi_audit(refs)   # v1.8.56: a DOI for another work was only known in Audit tools (seeds: one-audit)
+        doi_issues = _doi_audit([_tidy(r) for r in refs])   # v1.8.56: a DOI for another work was only known in Audit tools (seeds: one-audit)
         _rank = {"critical": 3, "warning": 2, "noise": 1}
         for meta in refs:
-            iss = _audit_ref(meta) + link_issues.get(meta.get("_filename", ""), []) + doi_issues.get(meta.get("_filename", ""), [])
+            iss = _audit_ref(_tidy(meta)) + link_issues.get(meta.get("_filename", ""), []) + doi_issues.get(meta.get("_filename", ""), [])
             w = max((_rank.get(i["severity"], 0) for i in iss), default=0)
             meta["audit_worst"]  = {3: "critical", 2: "warning", 1: "noise", 0: "clean"}[w]
             meta["audit_issues"] = json.dumps(iss)
@@ -3012,6 +3051,107 @@ _LATEX_RE = _re.compile(r"\\[a-zA-Z]+\{|\\[a-zA-Z]+\s")
 _BRACE_RE = _re.compile(r"[\{\}]")
 _CTRL_RE  = _re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")   # control chars (not \n\r\t)
 
+_ED_TAG_RE = re.compile(r"\s*\((?:eds?|editors?)\.?\)\.?", re.I)
+_PROXY_HOST_RE = re.compile(r"^(https?)://([^/]+?)\.(?:login\.)?(?:[\w-]*(?:ezproxy|libproxy)[\w.-]*|[\w-]*proxy\.[\w.-]+|cyber\.[\w-]+\.ca|(?:[\w-]+\.)?idm\.oclc\.org)(?::\d+)?(/.*)?$", re.I)
+
+
+def _tidy_text(v: str) -> str:
+    """Accents, markup, braces, quotes and spaces a BibTeX import leaves behind."""
+    t = _decode_entities(_latex_decode(str(v or "")))
+    for _ in range(3):
+        t = re.sub(r"\\(?:textit|emph|textbf|textsc|textrm|textsuperscript|url|uppercase)\s*\{([^{}]*)\}", r"\1", t)
+        t = re.sub(r"\{([^{}]*)\}", r"\1", t)
+    t = re.sub(r"``(.*?)''", "\u201c\\1\u201d", t)
+    t = re.sub(r'(?<![\w"])"([^"]+)"(?![\w"])', "\u201c\\1\u201d", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _tidy_names(v: str) -> tuple:
+    """(names one per ";", whether every one was marked "(Ed.)")."""
+    out, tagged, n = [], 0, 0
+    for tok in _split_authors(str(v or "")):
+        if not tok.strip():
+            continue
+        if _is_institution_token(tok):
+            out.append(tok); n += 1
+            continue
+        tok = re.sub(r"\s+", " ", _latex_decode(_decode_entities(tok)).replace("{", "").replace("}", "")).strip()
+        ed = bool(_ED_TAG_RE.search(tok))
+        tok = _ED_TAG_RE.sub("", tok).strip(" ,") if ed else tok
+        if re.sub(r"[^a-z ]", "", tok.lower()).strip() in ("others", "et al", "etal"):
+            continue
+        people = _split_name_list(tok)
+        if not people and re.search(r"\s(?:&|and)\s", tok):
+            bits = [b.strip() for b in re.split(r"\s+(?:&|and)\s+", tok)]
+            people = bits if len(bits) > 1 and all(re.fullmatch(r"[^\W\d_][\w'\u2019 -]*, [A-Z][\w.'\u2019 -]{0,40}", b) for b in bits) else []
+        if not people:   # "R. Kelty, B. A. Bunten"
+            bits = [re.fullmatch(r"((?:[A-Z]\.[ -]?)+)([^\W\d_][\w'\u2019-]+(?: [A-Z][\w'\u2019-]+)?)", b.strip()) for b in re.split(r",\s*(?:and\s+|&\s*)?|\s+(?:and|&)\s+", tok)]
+            people = [f"{b.group(2)}, {b.group(1).strip()}" for b in bits] if all(bits) else []
+        fam, _, giv = tok.partition(",")
+        if not people and giv and re.search(r"\b(?:for|of|the|and)\b", giv) and len(giv.split()) >= 3:
+            people = ["{" + giv.strip() + " " + fam.strip() + "}"]      # "Learning, Center for Teaching and"
+        elif not people and not giv and len(tok.split()) >= 3 and re.search(r"\b(?:for|of|and|the|on)\b", tok):
+            people = ["{" + tok + "}"]
+        m = _SURNAME_INITIALS_RE.match(tok) if not people and "," not in tok else None
+        people = people or ([f"{m.group(1)}, {'. '.join(m.group(2))}."] if m else [tok])
+        out += people; n += len(people); tagged += len(people) if ed else 0
+    return "; ".join(out), bool(n) and tagged == n
+
+
+def _tidy_link(u: str) -> str:
+    """A library login link, or a publisher's link, as the address anyone can use."""
+    from urllib.parse import unquote
+    u = str(u or "").strip()
+    if not u.lower().startswith("http"):
+        return u
+    m = re.search(r"login\?(?:.*&)?q?url=(https?(?::|%3A).+)$", u, re.I)
+    if m:
+        u = unquote(m.group(1)) if "%3A" in m.group(1)[:10].upper() else m.group(1)
+    m = _PROXY_HOST_RE.match(u)
+    if m:
+        host = m.group(2)
+        host = host if "." in host else host.replace("--", "\0").replace("-", ".").replace("\0", "-")
+        u = f"{m.group(1)}://{host}{m.group(3) or ''}"
+    return _doi_in_link(u) or (_norm_doi(u) if re.match(r"https?://(?:dx\.)?doi\.org/10\.", u, re.I) else "") or u
+
+
+def _tidy(ref: dict) -> dict:
+    """v1.8.57 (seeds: software-can): the reference as it should print. What
+    software can put right is put right here, for the exports, the APA copy and
+    the audit, and nobody is told. The stored file is not changed."""
+    new, _e = {}, _edited_book(ref)
+    if _e is not ref:
+        new.update({k: _e[k] for k in ("authors", "editors", "authors_are_editors")})
+    for f in ("title", "journal", "publisher", "publisher_place", "event_title"):
+        v = str(ref.get(f) or "")
+        if v and not v.startswith("<!--"):
+            new[f] = _tidy_text(v)
+    if new.get("publisher"):
+        new["publisher"] = re.sub(r"(Press)(?:Oxford|New York|Cambridge|London)$", r"\1", new["publisher"])
+    m = _PASTED_CITE_RE.match(new.get("title", ""))
+    if m and m.group("title") and str(ref.get("year") or "")[:4] and f"({str(ref['year'])[:4]}" in new["title"][:120]:
+        new["title"] = m.group("title").strip()   # "Zod, A. (1999). The title. Press": each in its place
+        rest = (m.group("rest") or "").strip()
+        if rest and not new.get("publisher") and not ref.get("journal") and len(rest) <= 60 and not re.search(r"[/\d]|\.\w{2,}$", rest):
+            new["publisher"] = rest
+    m = _TITLE_PUB_RE.match(new.get("title", ""))
+    if m and str(ref.get("source_type") or "").lower() == "book" and new.get("publisher", "") in ("", m.group("p")):
+        new["title"], new["publisher"] = m.group("t"), m.group("p")
+    for f in ("authors", "editors", "translator"):
+        v = str(_e.get(f) or "")
+        if v and not v.startswith("<!--"):
+            names, eds = _tidy_names(v)
+            if f == "authors" and eds and "book" in str(ref.get("source_type") or "").lower():
+                new["authors_are_editors"] = "true"
+            elif f == "authors" and _ED_TAG_RE.search(v):
+                continue   # an editor among the authors of something else: for the researcher
+            new[f] = names
+    if ref.get("url_doi"):
+        new["url_doi"] = _tidy_link(ref["url_doi"])
+    new = {k: v for k, v in new.items() if v != str(ref.get(k) or "")}
+    return dict(ref, **new, _tidied=new) if new else ref
+
+
 def _audit_ref(ref: dict) -> list:
     """
     Return a list of {field, severity, reason} issues for one reference.
@@ -3499,6 +3639,7 @@ def _apa_keep_context(refs: list = None) -> dict:
     st = load_settings() or {}
     user = [str(w).strip() for w in (st.get("apa_keep_words") or []) if str(w).strip()]
     words, phrases = {}, []
+    not_names = {str(w).strip().lower() for w in (st.get("apa_not_names") or [])}
     for w in list(_APA_SEED_KEEP) + sorted(_apa_learned_keep(refs)) + user:
         if " " in w.strip():
             phrases.append(w.strip())
@@ -3529,6 +3670,9 @@ def _apa_keep_context(refs: list = None) -> dict:
                 fam = tail.group(1).strip() + " " + fam   # "Max van" + "Manen"
             if " " in fam and re.fullmatch(r"(?:[a-z]+ )+[A-Z][\wÀ-ÿ'’\-]+", fam):
                 phrases.append(fam)   # da Vinci, van Manen, de la Mora Velasco
+                _g = re.sub(r"(?:\b" + _PART + r"\s*)+$", "", giv).strip()
+                if re.fullmatch(r"[A-ZÀ-Þ][a-zà-ÿ'’\-]{2,}", _g):
+                    phrases.append(_g + " " + fam)   # v1.8.57: Leonardo da Vinci
                 continue
             if " " in fam or len(fam) < 3 or not fam[:1].isupper():
                 continue
@@ -3542,7 +3686,7 @@ def _apa_keep_context(refs: list = None) -> dict:
             elif any(ord(ch) > 127 for ch in fam):
                 words[fam.lower()] = fam   # no word list: only names no English word spells (Abramović)
     phrases = sorted(set(phrases), key=len, reverse=True)
-    return {"words": words, "phrases": phrases, "user": user, "dict": _apa_dict_proper()}
+    return {"not_names": not_names, "words": words, "phrases": phrases, "user": user, "dict": _apa_dict_proper()}
 
 
 def _apa_sentence_case(text: str, ctx: dict) -> tuple:
@@ -3686,9 +3830,9 @@ _APA_JOURNAL = {"journal", "journal article"}
 def _apa_check(ref: dict, ctx: dict) -> list:
     """APA 7 issues for one reference: {field, cls, reason}.
     cls: prints (prints wrong), missing (APA element absent), case."""
-    out = []
-    def add(field, cls, reason):
-        out.append({"field": field, "cls": cls, "reason": reason})
+    out, ref = [], _tidy(ref)   # v1.8.57: as it prints
+    def add(field, cls, reason, **more):
+        out.append({"field": field, "cls": cls, "reason": reason, **more})
     g = lambda k: str(ref.get(k) or "").strip()
     stype = g("source_type").lower()
     title = g("title")
@@ -3696,17 +3840,11 @@ def _apa_check(ref: dict, ctx: dict) -> list:
 
     # ── Case ───────────────────────────────────────────────────────────────
     if title and _apa_title_style(title) == "title":
-        pred = _apa_title_out(title, ctx)
-        low = _apa_lowered_words(title, ctx)
-        reason = f"prints in sentence case: \"{pred}\""
-        if low:
-            reason += " — check these are not names: " + ", ".join(low[:6])
-        add("title", "case", reason)
+        # The export sets the capitals. Only a word that may be a name is a question.
+        low = [w for w in _apa_lowered_words(title, ctx) if _apa_core(w).lower() not in ctx.get("not_names", ())]
+        if low and ctx.get("dict"):   # without a word list every word would be a question
+            add("title", "case", ("is this a name? " if len(low) == 1 else "are these names? ") + ", ".join(low[:6]) + ". Prints in lowercase", names=low[:6])
     jn = g("journal")
-    if stype in _APA_JOURNAL and jn:
-        lowsig = [w for w in _APA_TOKEN_RE.findall(jn)[1:] if w[:1].islower() and w.lower() not in _APA_SMALL]
-        if lowsig:
-            add("journal", "case", f"journal name not in title case (APA keeps the journal's own capitals): \"{jn}\"")
 
     # ── Prints wrong ───────────────────────────────────────────────────────
     if title.endswith(":"):
@@ -3763,8 +3901,8 @@ def _apa_check(ref: dict, ctx: dict) -> list:
 
 
 # Severity by use: (not cited, cited in a Writing file)
-_APA_SEV = {"prints": ("warning", "critical"), "missing": ("info", "warning"), "case": ("info", "warning")}
-_APA_RANK = {"critical": 3, "warning": 2, "noise": 1, "info": 0}
+_APA_SEV = {"prints": ("warning", "critical"), "missing": ("missing", "warning"), "case": ("info", "warning")}
+_APA_RANK = {"critical": 4, "warning": 3, "missing": 2, "noise": 1, "info": 0}
 
 
 def _apa_level(issues: list, cited: bool) -> list:
@@ -3810,9 +3948,11 @@ def _apa_annotate(refs: list) -> list:
         fn = r.get("_filename", "")
         c = cited.get(fn, [])
         r["cited_in"] = c
-        r["core_id"] = _core_id(r)   # v1.8.49
+        _t = _tidy(r)
+        r["core_id"] = _core_id(_t)   # v1.8.49
+        r["tidied"] = _t.get("_tidied") or {}   # v1.8.57: what prints instead of what is stored
         r["apa"] = _apa_level(_apa_check(r, ctx), bool(c))
-        r["apa_title"] = _apa_title_out(str(r.get("title") or ""), ctx)
+        r["apa_title"] = _apa_title_out(str(_t.get("title") or ""), ctx)
         r["apa_worst"] = _apa_worst(r["apa"])
     try:
         dup = _dupe_issues(refs)   # so the audit buttons count what Audit tools counts
@@ -3949,6 +4089,23 @@ def apa_keep_words():
                     "seed": _APA_SEED_KEEP, "word_list": bool(ctx["dict"])})
 
 
+@app.route("/api/apa/name", methods=["POST"])
+def apa_name():
+    """v1.8.57: {word, name: true|false}: the answer to "is this a name?", for
+    every title. A name keeps its capital; anything else isn't asked again."""
+    d = request.get_json(silent=True)
+    d = d if isinstance(d, dict) else {}
+    w = re.sub(r"\s+", " ", str(d.get("word") or "")).strip()[:60]
+    if not re.fullmatch(r"[\wÀ-ÖØ-öø-ÿĀ-ž'’\-\. ]+", w) or not isinstance(d.get("name"), bool):
+        return jsonify({"error": "Send {word, name: true or false}"}), 400
+    st = load_settings() or {}
+    yes = [x for x in st.get("apa_keep_words") or [] if str(x).lower() != w.lower()]
+    no = [x for x in st.get("apa_not_names") or [] if str(x).lower() != w.lower()]
+    (yes if d["name"] else no).append(w)
+    update_settings({"apa_keep_words": yes[-500:], "apa_not_names": no[-500:]})
+    return jsonify({"status": "saved", "word": w, "name": d["name"]})
+
+
 @app.route("/api/references/audit", methods=["GET"])
 def audit_references():
     """
@@ -3964,7 +4121,7 @@ def audit_references():
     except ValueError:
         limit = 200
 
-    severity_rank = {"critical": 0, "warning": 1, "noise": 2, "info": 3}
+    severity_rank = {"critical": 0, "warning": 1, "missing": 2, "noise": 3, "info": 4}
     results = []
 
     all_refs = list(read_all_references())
@@ -3981,9 +4138,9 @@ def audit_references():
     for ref in all_refs:
         fname  = ref.get("_filename", "")
         apa = [{"field": "APA " + i["field"], "severity": i["severity"],
-                "reason": i["reason"] + (" (cited in " + ", ".join(ref.get("cited_in") or []) + ")" if ref.get("cited_in") else "")}
+                **({"names": i["names"]} if i.get("names") else {}), "reason": i["reason"] + (" (cited in " + ", ".join(ref.get("cited_in") or []) + ")" if ref.get("cited_in") else "")}
                for i in (ref.get("apa") or [])]
-        issues = _audit_ref(ref) + link_issues.get(fname, []) + doi_issues.get(fname, []) + apa
+        issues = _audit_ref(_tidy(ref)) + link_issues.get(fname, []) + doi_issues.get(fname, []) + apa
         if issues:
             issue_map[fname] = issues
 
@@ -4047,7 +4204,7 @@ def audit_backfill():
                     k, v = line.split(": ", 1)
                     meta[k.strip()] = v.strip()
             # Compute audit flags
-            _issues     = _audit_ref(meta)
+            _issues     = _audit_ref(_tidy(meta))
             _sev_rank   = {"critical": 3, "warning": 2, "noise": 1}
             _worst_sev  = max((_sev_rank.get(i["severity"], 0) for i in _issues), default=0)
             _worst      = {3: "critical", 2: "warning", 1: "noise", 0: "clean"}[_worst_sev]
@@ -4290,6 +4447,14 @@ def doi_lookup():
     if not doi: return jsonify({"error": "No DOI provided"}), 400
     if _eric_id(doi):
         return jsonify(lookup_eric(_eric_id(doi)))   # v1.8.47
+    isbn, oclc = _norm_isbn(str(doi)), _oclc_typed(doi) or (_norm_oclc(doi) if "worldcat.org" in str(doi).lower() else "")
+    if isbn or oclc:   # v1.8.57
+        rec = lookup_book(isbn) if isbn else lookup_book("", oclc)
+        if rec.get("_error"):
+            if oclc and "no record" in rec["_error"]:
+                rec["_error"] += f". It is the only open catalogue that answers to OCLC numbers. See https://www.worldcat.org/oclc/{oclc} and add the book by hand"
+            return jsonify(rec)
+        return jsonify({k: v for k, v in dict(rec, keywords=_id_keywords(rec, "isbn"), keywords_source="open library", oclc=oclc).items() if v and not k.startswith("_kw")})
     return jsonify(lookup_doi(doi))
 
 
@@ -5225,6 +5390,11 @@ def update_reference(ref_filename):
                # v1.8.31: APA 7 elements
                "editors","authors_are_editors","event_title","event_place","event_date",
                "article_number","original_year","edition","chapter_number","publisher_place","translator","oclc","ids_ok"]
+    _moved_oclc = False
+    if {"authors", "editors", "source_type"} & set(data):
+        _who = _edited_book({k: data[k] if k in data else old_meta.get(k) for k in ("source_type", "authors", "editors", "authors_are_editors")})
+        if str(_who.get("authors_are_editors") or "") == "true" and _who["authors"] and not _who["editors"]:
+            data = dict(data, authors=_who["authors"], editors="", authors_are_editors="true")
     for field in tracked:
         if field in data:
             val = str(data[field]).strip() if data[field] is not None else ""
@@ -5312,6 +5482,13 @@ def update_reference(ref_filename):
                 val = re.sub(r"[^0-9a-f]", "", val.lower())[:64]
             if field in ("s2_id", "openalex_id"):
                 val = re.sub(r"[^\w]", "", val)[:40]
+            if field in ("isbn", "url_doi") and _oclc_typed(val):   # v1.8.57: in the wrong box
+                meta["oclc"] = _oclc_typed(val)
+                if str(old_meta.get("oclc") or "") != meta["oclc"]:
+                    history_entries.append(f"oclc: {_fm_value(old_meta.get('oclc', ''))} \u2192 {_fm_value(meta['oclc'])}")
+                _moved_oclc, val = True, ""
+            if field == "oclc" and _moved_oclc and not val:
+                continue
             if field == "isbn" and val:
                 # An invalid ISBN is kept as typed; the audit flags it.
                 val = _norm_isbn(val) or val
@@ -5383,7 +5560,7 @@ def update_reference(ref_filename):
         _aref = dict(meta)
         for key, heading in _section_map:
             _aref[key] = _extract_section_text(body, heading)
-        _iss = _audit_ref(_aref)
+        _iss = _audit_ref(_tidy(_aref))
         _rank = {"critical": 3, "warning": 2, "noise": 1}
         _w = max((_rank.get(i["severity"], 0) for i in _iss), default=0)
         meta["audit_worst"]  = {3: "critical", 2: "warning", 1: "noise", 0: "clean"}[_w]
@@ -6492,7 +6669,7 @@ def export_bibtex():
     }
 
     lines, errors = [], []
-    all_refs = read_all_references()
+    all_refs = [_tidy(r) for r in read_all_references()]   # v1.8.57
     _apa_ctx = _apa_keep_context(all_refs)   # v1.8.31: APA titles, proper nouns braced
     _incl_secondary = _export_includes_secondary()
     _live = {_export_cite_key(r)[0] for r in all_refs}
@@ -6520,8 +6697,10 @@ def export_bibtex():
             stype = (ref.get("source_type","") or "").lower()
             genre = (ref.get("genre","") or "").strip()
             entry_type = type_map.get(stype, "misc")
-            if stype == "thesis" and "master" in genre.lower():
-                entry_type = "mastersthesis"
+            if stype == "thesis":
+                # v1.8.57: the kind as APA words it; none is made up when it isn't known
+                entry_type = "mastersthesis" if "master" in genre.lower() else "phdthesis" if genre else "thesis"
+                genre = _apa_genre(stype, genre)
             # Phase 3: serialize
             # Institutional authors keep their single brace pair inside the
             # braced field: author = {{University of Somewhere}}.
@@ -6554,7 +6733,7 @@ def export_bibtex():
                     if url:
                         fields.append(f"  url       = {{{url}}}")
             # Reports and theses name the issuer differently in BibTeX.
-            pub_field = {"techreport": "institution", "mastersthesis": "school", "phdthesis": "school"}.get(entry_type, "publisher")
+            pub_field = {"techreport": "institution", "mastersthesis": "school", "phdthesis": "school", "thesis": "school"}.get(entry_type, "publisher")
             # v1.8.31: a chapter's or a paper's container is a book title
             # (booktitle), not a journal; an article number prints as
             # "Article e0123" (Pandoc's BibTeX reader drops eid).
@@ -6563,6 +6742,8 @@ def export_bibtex():
                 val = _decode_entities((ref.get(ref_key,"") or "").strip())
                 if bib_field == "booktitle" and val:
                     val = _apa_bib_title(val, _apa_ctx)
+                if val and bib_field == "number" and stype in ("report", "thesis"):
+                    val = _report_no(val)
                 if val:
                     fields.append(f"  {bib_field:<9} = {{{val}}}")
             _edn, _chn = (ref.get("edition","") or "").strip(), (ref.get("chapter_number","") or "").strip()   # v1.8.52
@@ -6594,8 +6775,10 @@ def export_bibtex():
                 fields.append(f"  urldate   = {{{ref['accessed'].strip()}}}")
             if _isbn13(ref.get("isbn") or ""):
                 fields.append(f"  isbn      = {{{_isbn13(ref['isbn'])}}}")   # v1.8.33: always the 13
-            if genre and entry_type == "techreport":
-                fields.append(f"  type      = {{{genre}}}")
+            if (entry_type == "techreport" and (genre or ((ref.get("issue","") or "").strip() and not _eric_only(ref)))) or (genre and stype == "thesis"):
+                fields.append(f"  type      = {{{genre or 'Report'}}}")
+            if re.search(r"(?:^| and )(?:[a-z][\w'\u2019]*\s+)+[A-Z]", f"{authors_bib} and {_eds_bib} and {_tr_bib}"):
+                fields.append("  options   = {useprefix=true}")   # van Manen, not Manen, M. van
             _ed = _eric_only(ref)   # v1.8.47: APA 7, a work only ERIC holds
             if _ed:
                 fields = [f for f in fields if not re.match(r"\s*(number|publisher|institution|school|organization)\s*=", f)]
@@ -6639,6 +6822,18 @@ def export_bibtex():
     _fname = (_scope.partition(":")[2] + ".bib") if _only is not None else "marginalia.bib"
     return Response(bib_content, mimetype="application/x-bibtex",
                     headers={"Content-Disposition": ("attachment" if _only is not None else "inline") + "; filename=" + _fname})
+
+
+def _apa_genre(stype: str, genre: str) -> str:
+    """APA 7: [Doctoral dissertation, University], [Master's thesis, University]."""
+    if stype != "thesis":
+        return genre
+    return "Doctoral dissertation" if re.fullmatch(r"(?:ph\.?\s?d\.?|doctoral)(?:\s+(?:thesis|dissertation))?", genre, re.I) else "Master\u2019s thesis" if re.fullmatch(r"master(?:['\u2019]?s)?(?:\s+thesis)?", genre, re.I) else genre
+
+
+def _report_no(n: str) -> str:
+    """"12" -> "No. 12", as APA prints a report's number."""
+    return n if re.match(r"(?:no|nr|number|report|publication)\b", n, re.I) else "No. " + n
 
 
 def _csl_names(raw_names: str) -> list:
@@ -6702,7 +6897,7 @@ def export_csl_json():
         "dataset":                   "dataset",
     }
     items, errors = [], []
-    all_refs = read_all_references()
+    all_refs = [_tidy(r) for r in read_all_references()]   # v1.8.57
     _apa_ctx = _apa_keep_context(all_refs)   # v1.8.31: sentence-case titles for APA
     _incl_secondary = _export_includes_secondary()
     _live = {_export_cite_key(r)[0] for r in all_refs}
@@ -6764,15 +6959,20 @@ def export_csl_json():
                 item["edition"] = ref["edition"].strip()   # v1.8.52
             if _stype == "chapter" and (ref.get("chapter_number","") or "").strip() and not (ref.get("pages","") or "").strip():
                 item["chapter-number"] = "Chapter " + ref["chapter_number"].strip()
-            if _stype == "report":
+            if _stype == "chapter":
+                csl_field_map.pop("issue")   # v1.8.57: a book has no issue
+            if _stype in ("report", "thesis"):
                 # A report number is not an issue ("Issues UCB/EECS-…", Dec 3).
                 csl_field_map["issue"] = "number"
             for internal, csl_key in csl_field_map.items():
                 val = _decode_entities((ref.get(internal,"") or "").strip())
                 if val:
                     item[csl_key] = val
-            if (ref.get("genre","") or "").strip():
-                item["genre"] = ref["genre"].strip()
+            _gen = _apa_genre(_stype, (ref.get("genre","") or "").strip())
+            if _gen or (_stype == "report" and item.get("number")):
+                item["genre"] = _gen or "Report"
+            if _stype in ("report", "thesis") and item.get("number"):
+                item["number"] = _report_no(item["number"])
             # v1.8.31: APA 7 elements
             if _stype == "chapter" and item.get("container-title"):
                 item["container-title"] = _apa_title_out(item["container-title"], _apa_ctx)
@@ -8483,6 +8683,7 @@ def enrich_doi_refetch(ref_filename):
     if result.get("_error"):
         return jsonify({"error": f"DOI lookup failed: {result['_error']}"}), 502
 
+    result = _record_for(meta, result)
     # v1.8.44: whose DOI is it? Nothing is written until that is settled.
     _nd = _norm_doi(doi)
     if _nd:
@@ -8533,6 +8734,13 @@ def enrich_doi_refetch(ref_filename):
                 if field_name not in meta_keys:
                     meta_keys.append(field_name)
                 updated_fields.append(field_name)
+
+    if str(result.get("authors_are_editors") or "") == "true" and ("authors" in updated_fields or _only_editors(meta, result)):
+        history_entries.append(f"authors_are_editors: {_fm_value(meta.get('authors_are_editors', ''))} \u2192 \"true\" ({result.get('_source', 'CrossRef')} re-fetch)")
+        meta["authors_are_editors"] = "true"
+        if "authors_are_editors" not in meta_keys:
+            meta_keys.append("authors_are_editors")
+        updated_fields.append("edited book")
 
     # v1.8.46: the type too (Raj). Blank or "other" is filled; a different kind
     # (chapter / journal / book / conference) is corrected, since it's the same
@@ -9594,6 +9802,10 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
             issues = json.loads(issues)
         except Exception:
             issues = []
+    try:   # the audit leaves out what the export repairs; Fix can still tidy the stored text
+        issues = list(issues) + [i for i in _audit_ref(ref) if i not in issues]
+    except Exception:
+        pass
     reasons = [(i.get("field", ""), i.get("reason", "")) for i in issues if isinstance(i, dict)]
     def has(sub, field=None):
         return [r for f, r in reasons if sub in r and (field is None or f == field)]
@@ -9726,15 +9938,7 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
         _j2 = re.sub(r"^[\s.,:;\u2014\u2013-]+", "", _rest)
         if _j2 and re.match(r"\s*[.:;\u2014\u2013]", _rest):   # "Teaching" is not in front of "Teaching Sociology"
             add("journal", "set", _j2, "rule: title out of the journal name", True, "The article's title was in front of the journal's name.")
-    if _apa_ctx and _t and not _tp and _apa_title_style(_t) == "title" and not has("pasted citation"):
-        _sc = _apa_title_out(_t, _apa_ctx)
-        _low = _apa_lowered_words(_t, _apa_ctx)
-        if _sc and _sc != _t:
-            add("title", "set", _sc, "rule: APA sentence case", False,
-                "APA titles are in sentence case; Zettlr prints this one that way already. Storing it saves you "
-                "checking it each time. Names stay capitalized only if Marginalia knows them"
-                + (": check " + ", ".join(_low[:6]) + "." if _low else ".")
-                + " Fix any it missed in Edit after saving; Marginalia learns from titles you correct.")
+    # v1.8.57: no proposal for a title's capitals. The export sets them.
     _u = (ref.get("url_doi") or "").strip()
     _m = re.search(r"doi-org\.[\w.-]*(?:cyber\.[\w-]+\.ca|proxy[\w.-]*)/(10\.\d{4,9}/\S+)", _u, re.I)
     if _m:
@@ -10106,6 +10310,8 @@ def _fix_ref(ref: dict, vocab: set = None) -> dict:
 
 def _still_open(ref: dict, p: dict) -> bool:
     """v1.8.56: a proposal made for a value that has changed since is settled."""
+    if p.get("source") == "rule: APA sentence case":
+        return False
     f, flat = str(p.get("field") or ""), lambda v: re.sub(r"\s+", " ", str(v or "")).strip()
     if p.get("kind") in ("set", "choose", "pick") and f and not f.startswith("_") and f in ref:
         now = flat(ref.get(f))
@@ -10636,7 +10842,7 @@ def doi_check_ref(ref_filename):
     if not doi:
         return jsonify({"error": "This reference has no DOI"}), 400
     if request.method == "GET":
-        rec = lookup_doi(doi)
+        rec = _record_for(ref, lookup_doi(doi))
         _doi_remember({doi: rec})
         if rec.get("_error"):
             return jsonify({"error": rec["_error"]}), 502
@@ -10655,7 +10861,7 @@ def doi_check_ref(ref_filename):
     elif d.get("action") == "use":
         if _norm_doi(str(d.get("doi") or "")) != doi:
             return jsonify({"error": "The DOI on this reference has changed since this window opened. Close it and try again"}), 409
-        rec = lookup_doi(doi)
+        rec = _record_for(ref, lookup_doi(doi))
         if rec.get("_error"):
             return jsonify({"error": "Nothing was changed: " + rec["_error"]}), 502
         want = d.get("fields") if isinstance(d.get("fields"), list) else []
@@ -10671,6 +10877,8 @@ def doi_check_ref(ref_filename):
         payload = {**take, "_keep_old_key": bool(key), "doi_ok": doi, "doi_none": "", "_source": str(rec.get("_source") or "CrossRef")}
         if "authors" in take:
             payload["author_orcids"] = rec.get("author_orcids") or ""
+        if "authors" in take or _only_editors(ref, rec):
+            payload["authors_are_editors"] = str(rec.get("authors_are_editors") or "")
         # a key left as it is on purpose isn't a question any more
         if not key and take.get("year") and re.search(r"(?<!\d)(1[5-9]\d{2}|20\d{2})(?!\d)", _export_cite_key(ref)[0]) and take["year"] not in _export_cite_key(ref)[0]:
             payload["key_year_ok"] = "true"
@@ -10938,7 +11146,7 @@ def _enrich_by(ref: dict, kind: str, d: dict):
     own_link = _link_kind(ref.get("url_doi"))[0] == kind
     rec, done, words = {}, [], {"save": [], "done": [], "notes": []}
     if num and act in ("fill", "use", "clear"):
-        rec = look(num)
+        rec = _record_for(ref, look(num))
         if rec.get("_error") and act != "clear":
             return jsonify({"error": "Nothing was changed: " + rec["_error"]}), 502
     why = [] if not rec or rec.get("_error") else _book_why(ref, rec) if books else _doi_why(ref, rec)
@@ -10983,6 +11191,9 @@ def _enrich_by(ref: dict, kind: str, d: dict):
                     and (not r["old"] or (r["field"] == "source_type" and (r["old"] == "other" or bare or _doi_type_note(ref, rec))))}
         payload.update(take)
         done = list(take)
+        if "authors" in take or _only_editors(ref, rec):
+            payload["authors_are_editors"] = str(rec.get("authors_are_editors") or "")
+            done += ["edited book"] if rec.get("authors_are_editors") else []
         if kind == "oclc" and rec.get("isbn") and not str(ref.get("isbn") or "").strip():
             payload["isbn"] = rec["isbn"]
             done.append("isbn")

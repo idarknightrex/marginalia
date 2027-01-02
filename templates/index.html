@@ -318,7 +318,7 @@
       <div style="display:flex;gap:6px;align-items:center">
         <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="toggleBibTexPanel()" data-tooltip="Export library as BibTeX or CSL JSON, and the local CSL JSON file Zettlr reads">↓ Export</button>
         <button class="btn-secondary" id="fix-shown-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="fixShown('fix')" data-tooltip="Look up fixes for the references shown that are noise, warning or critical. Proposals go to Review; nothing is saved until you apply.">🔧 Fix problems</button>
-        <button class="btn-secondary" id="fill-shown-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="fixShown('blanks')" data-tooltip="Nothing is wrong with these. Look for the keywords, ISBN or abstract they are missing. Proposals go to Review; nothing is saved until you apply.">Fill blanks</button>
+        <button class="btn-secondary" id="fill-shown-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="fixShown('missing')" data-tooltip="These print without something a reader needs: publisher, pages, editors. Look for it. Proposals go to Review; nothing is saved until you apply.">Find missing data</button>
         <button class="btn-secondary" id="holdings-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="openHoldings()" data-tooltip="Move the old Holding and Location values to the shorter list. You see it all before anything is saved.">Simplify holdings</button>
         <button class="btn-secondary" id="pen-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="openPen()" data-tooltip="Proposed fixes waiting for you to apply or reject">🔧 Review</button>
         <button class="btn-secondary" id="audit-tools-btn" style="font-size:10px;padding:4px 10px" onclick="toggleAuditTools()" data-tooltip="Duplicates, wrong DOIs, reprints, APA list, and the word lists. Ordinary warnings are on the cards: use the audit filter">&#9888; Audit tools</button>
@@ -333,15 +333,16 @@
       <div id="export-incomplete-banner" style="display:none;background:#fff3cd;border:1px solid #ffc107;border-radius:3px;padding:7px 10px;margin-bottom:8px;font-size:10px;color:#856404;font-family:var(--font-ui)"></div>
       <div style="color:var(--muted);margin-bottom:8px;font-size:10px;text-transform:uppercase;letter-spacing:.06em">Export</div>
       <div style="margin-bottom:8px">
-        <div style="color:var(--text);margin-bottom:3px">BibTeX <span style="color:var(--muted);font-size:10px">— Zettlr · Preferences → Citations</span></div>
+        <div style="color:var(--text);margin-bottom:3px">BibTeX <span style="color:var(--muted);font-size:10px">— for Zotero, Overleaf or a co-author. Not for Zettlr: use the local file below</span></div>
         <div style="display:flex;gap:6px;align-items:center">
           <code id="bibtex-url" style="background:var(--bg);border:1px solid var(--border);border-radius:3px;padding:3px 8px;color:var(--accent);flex:1;font-size:11px" data-self-url="/api/export/bibtex"></code>
           <button class="btn-secondary" style="font-size:10px;padding:3px 8px" onclick="copyBibTexUrl()">Copy</button>
+          <button class="btn-secondary" style="font-size:10px;padding:3px 8px" onclick="syncBibtex(this)" data-tooltip="Write exports/marginalia.bib on the server">Sync .bib</button>
           <a href="/api/export/bibtex" download="marginalia.bib" class="btn-primary" style="font-size:10px;padding:3px 8px;text-decoration:none">↓ .bib</a>
         </div>
       </div>
       <div>
-        <div style="color:var(--text);margin-bottom:3px">CSL JSON <span style="color:var(--muted);font-size:10px">— Zettlr 2.x · Preferences → Citations (URL or file path)</span></div>
+        <div style="color:var(--text);margin-bottom:3px">CSL JSON <span style="color:var(--muted);font-size:10px">— what Zettlr reads. Pandoc prints it as it is written, capitals and names included</span></div>
         <div style="display:flex;gap:6px;align-items:center;margin-bottom:4px">
           <code style="background:var(--bg);border:1px solid var(--border);border-radius:3px;padding:3px 8px;color:var(--accent);flex:1;font-size:11px" data-self-url="/api/export/csl-json"></code>
           <button class="btn-secondary" style="font-size:10px;padding:3px 8px" onclick="navigator.clipboard.writeText(location.origin+'/api/export/csl-json')">Copy</button>
@@ -356,9 +357,9 @@
     </div>
 
     <div style="margin-bottom:16px">
-      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px">Quick import: DOI or ERIC number</div>
+      <div style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px">Quick import: DOI, ISBN, OCLC or ERIC number</div>
       <div class="doi-row">
-        <input class="doi-input" id="doi-input" placeholder="10.xxxx/… , EJ1234567, ED123456, or a doi.org / eric.ed.gov link" onkeydown="if(event.key==='Enter') lookupDOI()">
+        <input class="doi-input" id="doi-input" placeholder="10.xxxx/… , 978…, 904062610 (OCLC), EJ1234567, or a link" onkeydown="if(event.key==='Enter') lookupDOI()">
         <button class="btn-secondary" onclick="lookupDOI()">Look up</button>
       </div>
       <div class="doi-preview" id="doi-preview">
@@ -417,7 +418,6 @@
 
     <!-- Actions row -- separate from filtering, so the two don't compete visually -->
     <div style="display:flex;gap:8px;justify-content:flex-end;margin-bottom:8px">
-      <button class="btn-secondary" onclick="syncBibtex(this)">&#8595; Sync .bib</button>
       <button class="btn-secondary" onclick="showView('ingest', document.querySelector('[onclick*=\'ingest\']'))">&#8853; Import</button>
       <button class="btn-primary" onclick="openAddPanel()">+ Add</button>
     </div>
@@ -432,13 +432,9 @@
           <button class="btn-secondary" onclick="toggleAuditTools()" style="font-size:10px;padding:3px 8px" title="Close">&#215;</button>
         </div>
         <div style="display:flex;gap:4px;margin-bottom:8px">
-          <button class="format-btn active" data-sev="all"      onclick="setAuditSev(this)">All</button>
-          <button class="format-btn"        data-sev="critical" onclick="setAuditSev(this)" style="color:#c84b4b">Critical</button>
-          <button class="format-btn"        data-sev="warning"  onclick="setAuditSev(this)" style="color:#c9a832">Warning</button>
-          <button class="format-btn"        data-sev="noise"    onclick="setAuditSev(this)" style="color:var(--muted)">Noise</button>
-          <button class="format-btn"        data-sev="apa"      onclick="setAuditSev(this)" style="color:var(--muted)" title="APA 7 checks only. Quiet (info) until a Writing file cites the reference.">APA 7</button>
+          <button class="format-btn active" data-sev="doi"      onclick="setAuditSev(this)" title="DOIs that may be for another work">Wrong DOIs</button>
           <button class="format-btn"        data-sev="dup"      onclick="setAuditSev(this)" title="Pairs that may be the same work, with a merge button">Duplicates</button>
-          <button class="format-btn"        data-sev="doi"      onclick="setAuditSev(this)" title="DOIs that may be for another work. Check them all once, below.">Wrong DOIs</button>
+          <button class="format-btn"        data-sev="names"    onclick="setAuditSev(this)" title="Words in titles that may be names. One click each; the answer counts for every title">Names?</button>
         </div>
         <!-- v1.8.31: words APA output keeps capitalized -->
         <details id="apa-keep-details" style="margin-bottom:8px;font-family:monospace;font-size:10px;color:var(--muted)" ontoggle="if(this.open)loadApaKeepWords()">
@@ -556,7 +552,7 @@
         <span style="font-family:monospace;font-size:10px;color:var(--muted);margin-right:4px">audit:</span>
         <button class="filter-btn active" data-audit="all" id="audit-filter-all" onclick="setAuditFilter(this)">all</button>
         <button class="filter-btn" data-audit="clean" id="audit-filter-clean" onclick="setAuditFilter(this)" style="color:#3d8b37;border-color:#3d8b37">clean</button>
-        <button class="filter-btn" data-audit="blanks" id="audit-filter-blanks" onclick="setAuditFilter(this)" data-tooltip="Nothing wrong, but something is missing: keywords, ISBN, publisher, pages, or old text to move" style="color:#4285f4;border-color:#4285f4">blanks</button>
+        <button class="filter-btn" data-audit="missing" id="audit-filter-missing" onclick="setAuditFilter(this)" data-tooltip="Prints without something a reader needs: publisher, pages, editors, book title" style="color:#4285f4;border-color:#4285f4">missing data</button>
         <button class="filter-btn" data-audit="noise" id="audit-filter-noise" onclick="setAuditFilter(this)" style="color:var(--muted);border-color:var(--muted)">noise</button>
         <button class="filter-btn" data-audit="warning" id="audit-filter-warning" onclick="setAuditFilter(this)" style="color:#c9a832;border-color:#c9a832">warning</button>
         <button class="filter-btn" data-audit="critical" id="audit-filter-critical" onclick="setAuditFilter(this)" style="color:#c0392b;border-color:#c0392b">critical</button>
@@ -928,7 +924,7 @@
   </div>
   <div class="panel-body">
     <div><div class="field-label">Title *</div><input class="field-input" id="ref-title" placeholder="Full title"></div>
-    <div><div class="field-label">Authors * — semicolons between multiple</div><input class="field-input" id="ref-authors" placeholder="LastName, FirstName; LastName2, FirstName2">
+    <div><div class="field-label">Authors * — semicolons between multiple. Edited book: leave blank, use Editors</div><input class="field-input" id="ref-authors" placeholder="LastName, FirstName; LastName2, FirstName2">
       <div style="font-family:monospace;font-size:9px;color:var(--muted);margin-top:3px;line-height:1.5">
         <button type="button" class="btn-secondary" style="font-size:9px;padding:1px 6px;margin-right:6px" onclick="wrapAuthorInstitution('ref-authors')" data-tooltip="Wrap the selected name (or the whole field, if one author) in braces">{ } institution</button>
         Institution as author (university, government, commission, society): wrap the whole name in braces, e.g. <b>{Truth and Reconciliation Commission of Canada}</b>.
@@ -985,7 +981,7 @@
   <div class="edit-modal" onclick="event.stopPropagation()">
     <h3>Edit Reference</h3>
     <div class="edit-field"><label>Title</label><input id="edit-title" type="text"></div>
-    <div class="edit-field"><label>Authors (semicolon-separated)</label><input id="edit-authors" type="text">
+    <div class="edit-field"><label>Authors (semicolon-separated; blank for an edited book)</label><input id="edit-authors" type="text">
       <div style="font-family:monospace;font-size:9px;color:var(--muted);margin-top:3px;line-height:1.5">
         <button type="button" class="btn-secondary" style="font-size:9px;padding:1px 6px;margin-right:6px" onclick="wrapAuthorInstitution('edit-authors')" data-tooltip="Wrap the selected name (or the whole field, if one author) in braces">{ } institution</button>
         Institution as author (university, government, commission, society): wrap the whole name in braces, e.g. <b>{Truth and Reconciliation Commission of Canada}</b>.
@@ -1053,7 +1049,7 @@
     <!-- v1.8.31: APA 7 elements. Rows show for the types that use them, or when filled. -->
     <div class="edit-field" id="edit-editors-row" style="display:none"><label>Editors <span style="font-weight:normal;color:var(--muted);font-size:10px">— of the book or proceedings. For a whole edited book, put them here and leave Authors blank. Surname, Given; separate with ;</span></label><input id="edit-editors" type="text" placeholder="Hayhoe, Ruth; Pan, Julia"></div>
     <div class="edit-field" id="edit-translator-row" style="display:none"><label>Translators <span style="font-weight:normal;color:var(--muted);font-size:10px">— Surname, Given; separate with ;</span></label><input id="edit-translator" type="text" placeholder="Ramos, Myra"></div>
-    <div class="edit-field" id="edit-oclc-row" style="display:none"><label>OCLC number <span style="font-weight:normal;color:var(--muted);font-size:10px">— WorldCat. Identifies an old book with no ISBN; not printed</span></label><div style="display:flex;gap:6px;align-items:center"><input id="edit-oclc" type="text" style="flex:1"><button type="button" class="btn-secondary" id="edit-oclc-enrich-btn" style="font-size:10px" onclick="enrichFrom('oclc', editingFilename)" data-tooltip="Fills blanks from Open Library's record of this edition, if it has one.">&#x1F504; Enrich from OCLC</button></div><div id="edit-oclc-status" role="status" style="font-size:11px;margin-top:3px;color:var(--muted)"></div></div>
+    <div class="edit-field" id="edit-oclc-row" style="display:none"><label>OCLC number <span style="font-weight:normal;color:var(--muted);font-size:10px">— WorldCat. Does where there is no ISBN; not printed</span></label><div style="display:flex;gap:6px;align-items:center"><input id="edit-oclc" type="text" style="flex:1"><button type="button" class="btn-secondary" id="edit-oclc-enrich-btn" style="font-size:10px" onclick="enrichFrom('oclc', editingFilename)" data-tooltip="Fills blanks from Open Library's record of this edition, if it has one.">&#x1F504; Enrich from OCLC</button></div><div id="edit-oclc-status" role="status" style="font-size:11px;margin-top:3px;color:var(--muted)"></div></div>
     <div class="edit-field" id="edit-event-row" style="display:none">
       <div style="display:flex;gap:12px">
         <div style="flex:3"><label>Conference name</label><input id="edit-event-title" type="text" placeholder="ISSOTL 2024 Conference"></div>
