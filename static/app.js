@@ -2577,7 +2577,7 @@ async function doiRefetch(filename, confirm) {
   const status = document.getElementById('edit-doi-refetch-status');
   const force = document.getElementById('edit-doi-refetch-force').checked;
   btn.textContent = 'Fetching…'; btn.disabled = true;
-  status.textContent = '';
+  status.textContent = ''; let data = null;
   try {
     // v1.8.28: the button sits next to the DOI field, so use what is typed
     // there. A changed DOI is saved first (edit history records it).
@@ -2593,31 +2593,27 @@ async function doiRefetch(filename, confirm) {
     const res  = await fetch('/api/references/' + encodeURIComponent(filename) + '/enrich/doi-refetch', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ force, confirm: confirm === true })
     });
-    const data = await res.json();
+    data = await res.json();
     if (data.status === 'mismatch') {   // v1.8.44: nothing was filled in
       status.style.color = '#c9a832';
       status.textContent = '\u26a0 Your reference and the DOI differ. Nothing was filled in.'; const _fd = document.getElementById('edit-find-doi-status'); if (_fd && _fd.textContent) _fd.textContent = '\u2713 DOI saved.';
       openDoiCheck(filename, data);
     } else if (data.status === 'refetched') {
       status.style.color = 'var(--verified)';
-      status.textContent = '✓ Updated: ' + data.updated_fields.join(', ') + (data.kept ? '. ' + data.kept : '');
+      status.textContent = '✓ Updated: ' + data.updated_fields.join(', ') + '. ' + _enrichNotes(data);
       _refsDirty = true;
       // Refresh the edit form fields with new values
+      const clean = !_editTouched();   // v1.8.54: nothing typed, so draw the whole form again
       await loadRefs();
-      const ref = allRefs.find(r => r._filename === filename);
-      if (ref) {
-        [['title', 'title'], ['authors', 'authors'], ['isbn', 'isbn'], ['keywords', 'keywords'], ['editors', 'editors'], ['article-number', 'article_number'], ['event-title', 'event_title'], ['event-place', 'event_place'], ['event-date', 'event_date']].forEach(([id, k]) => { const el = document.getElementById('edit-' + id); if (el && data.updated_fields.includes(k)) el.value = ref[k] || ''; });
+      const ref = allRefs.find(r => r._filename === filename), said = status.textContent;
+      if (ref && clean && editingFilename === filename) { openEditModal(ref); status.style.color = 'var(--verified)'; status.textContent = said; }
+      else if (ref && editingFilename === filename) {
+        [['title', 'title'], ['abstract', 'abstract'], ['journal', 'journal'], ['volume', 'volume'], ['issue', 'issue'], ['pages', 'pages'], ['publisher', 'publisher'], ['year', 'year'], ['authors', 'authors'], ['isbn', 'isbn'], ['keywords', 'keywords'], ['editors', 'editors'], ['article-number', 'article_number'], ['event-title', 'event_title'], ['event-place', 'event_place'], ['event-date', 'event_date']].forEach(([id, k]) => { const el = document.getElementById('edit-' + id); if (el && data.updated_fields.includes(k)) el.value = ref[k] || ''; });
         if (data.updated_fields.includes('type')) { setSelectSafe('edit-type', ref.source_type, 'journal'); updateTypeFields('edit'); }
-        document.getElementById('edit-journal').value   = ref.journal   || '';
-        document.getElementById('edit-volume').value    = ref.volume    || '';
-        document.getElementById('edit-issue').value     = ref.issue     || '';
-        document.getElementById('edit-pages').value     = ref.pages     || '';
-        document.getElementById('edit-publisher').value = ref.publisher || '';
-        document.getElementById('edit-year').value      = ref.year      || '';
       }
     } else if (data.status === 'no_changes') {
       status.style.color = 'var(--muted)';
-      status.textContent = 'All fields already populated' + (data.kept ? '. ' + data.kept : '');
+      status.textContent = ((data.notes || []).length ? 'Nothing new to fill in. ' : 'All fields already populated. ') + _enrichNotes(data);
     } else {
       status.style.color = '#c94242';
       status.textContent = data.error || 'Re-fetch failed';
@@ -2627,6 +2623,28 @@ async function doiRefetch(filename, confirm) {
     status.textContent = 'Error: ' + e.message;
   }
   btn.textContent = '🔄 Enrich from DOI'; btn.disabled = false;
+  if (data && (data.offers || []).length) offerWords(filename, data.offers);
+}
+const _enrichNotes = d => [d.kept, ...(d.notes || [])].filter(Boolean).join(' ');
+// Override, but the abstract or keywords may be your own words: ask first.
+function offerWords(filename, offers) {
+  const o = offers[0]; if (!o) return;
+  const box = _overlay('offer-words', 'Use ' + o.from + '\u2019s ' + o.field + '?');
+  [['Yours', o.yours], [o.from, o.theirs]].forEach(([k, t]) => { box.appendChild(_el('div', 'font-size:11px;font-weight:bold;margin-top:10px', k)); box.appendChild(_el('div', 'font-size:12px;line-height:1.5;max-height:180px;overflow:auto;white-space:pre-wrap', t)); });
+  const foot = _el('div', 'display:flex;gap:8px;margin-top:14px;align-items:center'), msg = _el('span', 'font-size:11px;color:#c9a832');
+  const next = () => { document.getElementById('offer-words')?.remove(); offerWords(filename, offers.slice(1)); };
+  const yes = _el('button', 'font-size:11px', 'Yes'), no = _el('button', 'font-size:11px', 'No, keep mine'); yes.className = 'btn-primary'; no.className = 'btn-secondary'; no.onclick = next;
+  yes.onclick = async () => {
+    yes.disabled = true;
+    try {
+      const body = o.field === 'abstract' ? { abstract: o.theirs, abstract_source: o.source, _source: o.from } : { keywords: o.theirs, _keywords_source: o.source, _source: o.from };
+      const r = await fetch('/api/references/' + encodeURIComponent(filename), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); if (!r.ok) throw new Error((await r.json()).error || 'not saved');
+      const el = document.getElementById('edit-' + o.field), was = !_editTouched(); await loadReferences();
+      if (editingFilename === filename && el) { el.value = o.theirs; if (was) _editSnap = _editState(); const st = document.getElementById('edit-doi-refetch-status'); if (st) { st.style.color = 'var(--verified)'; st.textContent = '\u2713 ' + o.field.charAt(0).toUpperCase() + o.field.slice(1) + ' replaced from ' + o.from + '. Yours is in the edit history.'; } }
+      next();
+    } catch (e) { msg.textContent = e.message; yes.disabled = false; }
+  };
+  [yes, no, msg].forEach(x => foot.appendChild(x)); box.appendChild(foot);
 }
 
 // ── annotateRef ──────────────────────────────────────────────────────────────
@@ -7612,7 +7630,7 @@ async function enrichFrom(kind, filename) {
     else {
       await loadReferences(); const ref = (allRefs || []).find(x => x._filename === filename); if (ref && editingFilename === filename) openEditModal(ref);
       const n = f => ({ source_type: 'type', isbn: 'ISBN', publisher_place: 'place of publication', journal: ref && ref.source_type === 'chapter' ? 'book title' : 'journal' }[f] || f.replace('_', ' '));
-      say('\u2713 ' + (kind === 'link' ? '' : d.label + ' saved. ') + (d.updated.length ? 'Filled: ' + d.updated.map(n).join(', ') + '.' + (from === 'Open Library' && d.updated.some(f => f === 'editors' || f === 'authors') ? ' Check the order of the names.' : '') : 'Nothing was blank.'), true);
+      say('\u2713 ' + (kind === 'link' ? '' : d.label + ' saved. ') + (d.updated.length ? 'Filled: ' + d.updated.map(n).join(', ') + '.' + (from === 'Open Library' && d.updated.some(f => f === 'editors' || f === 'authors') ? ' Check the order of the names.' : '') : (d.notes || []).length ? 'Nothing new to fill in.' : 'Nothing was blank.') + (_enrichNotes(d) ? ' ' + _enrichNotes(d) : ''), true);
     }
   } catch (e) { say(e.message, false); }
   b.disabled = false;
@@ -8935,7 +8953,7 @@ async function openDoiCheck(filename, data) {
       const ref = (allRefs || []).find(x => x._filename === filename);
       if (editing && ref) {   // so a later Save doesn't put the old values back
         openEditModal(ref); const st = document.getElementById(S ? _idStatus(S.kind) : 'edit-doi-refetch-status');
-        if (st) { st.style.color = 'var(--verified)'; st.textContent = '\u2713 Saved. ' + ({ use: 'Updated from ' + (S ? S.from : 'the DOI') + ': ' + (j.updated || []).map(name).join(', '), clear: 'The ' + NUM + ' is out', ok: 'Your details and the ' + NUM + ' stay' })[action] + '.'; }
+        if (st) { st.style.color = 'var(--verified)'; st.textContent = '\u2713 Saved. ' + ({ use: 'Updated from ' + (S ? S.from : 'the DOI') + ': ' + (j.updated || []).map(name).join(', '), clear: 'The ' + NUM + ' is out', ok: 'Your details and the ' + NUM + ' stay' })[action] + '.' + (_enrichNotes(j) ? ' ' + _enrichNotes(j) : ''); }
       }
       close();
     } catch (e) { msg.textContent = e.message; all.forEach(b => { b.disabled = false; }); }

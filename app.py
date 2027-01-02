@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.53.0102-0035
+Marginalia — app.py  v1.8.54.0102-0121
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -118,7 +118,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.53.0102-0035"
+APP_VERSION = "1.8.54.0102-0121"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -959,6 +959,23 @@ _INSTITUTION_WORDS = re.compile(
 )
 
 
+_src_err = threading.local()
+
+
+def _src_failed(name: str, e: Exception) -> None:
+    """v1.8.54: remember why a source gave nothing. "Has none" and "didn't
+    answer" looked the same, and the page said everything was filled in."""
+    code = getattr(e, "code", None)
+    if code == 404:
+        return   # asked and answered: no such record
+    said = (f"refused (HTTP {code})" if code in (401, 403) else "is limiting requests; try again in a minute" if code == 429 else "didn't answer")
+    if name == "OpenAlex" and code in (401, 403, 429) and not os.getenv("OPENALEX_API_KEY", "").strip():
+        said += "; a free key, OPENALEX_API_KEY in setup.env, raises its limit"
+    if not isinstance(getattr(_src_err, "said", None), dict):
+        _src_err.said = {}
+    _src_err.said[name] = said
+
+
 def _fetch_openalex_keywords(doi: str) -> str:
     """Return OpenAlex keywords for a DOI as a comma string, or "" on any failure.
 
@@ -983,7 +1000,8 @@ def _fetch_openalex_keywords(doi: str) -> str:
             data = json.loads(r.read())
         names = [k.get("display_name", "").strip() for k in (data.get("keywords") or []) if isinstance(k, dict)]
         return ", ".join(n for n in names if n)
-    except Exception:
+    except Exception as e:
+        _src_failed("OpenAlex", e)
         return ""
 
 
@@ -1064,8 +1082,113 @@ def _fetch_openalex_abstract(doi: str) -> str:
         with _ur.urlopen(req, timeout=8) as r:
             data = json.loads(r.read())
         return _rebuild_inverted_index(data.get("abstract_inverted_index"))
-    except Exception:
+    except Exception as e:
+        _src_failed("OpenAlex", e)
         return ""
+
+
+def _fetch_s2_abstract(doi: str) -> str:
+    """v1.8.54: the publisher's abstract at Semantic Scholar, for the works
+    OpenAlex lists without one. "" on any failure. Not the TLDR."""
+    import urllib.request as _ur, urllib.parse as _up
+    d = _norm_doi(doi)
+    if not d:
+        return ""
+    hdr = {"User-Agent": f"Marginalia/{APP_VERSION}"}
+    if os.getenv("S2_API_KEY", "").strip():
+        hdr["x-api-key"] = os.getenv("S2_API_KEY").strip()
+    url = f"https://api.semanticscholar.org/graph/v1/paper/DOI:{_up.quote(d, safe='/')}?fields=abstract"
+    try:
+        with _ur.urlopen(_ur.Request(url, headers=hdr), timeout=8) as r:
+            ab = str(json.loads(r.read(2_000_000)).get("abstract") or "")
+        return _decode_entities(strip_jats(ab) if "<" in ab else ab).strip()
+    except Exception as e:
+        _src_failed("Semantic Scholar", e)
+        return ""
+
+
+_FETCHED_RE = re.compile(r"crossref|openalex|doi\.org|datacite|eric$|arxiv|pubmed|semantic scholar|open ?library", re.I)
+
+
+def _abstract_and_keywords(ref: dict, rec: dict, doi: str, kind: str = "doi", replace=()) -> dict:
+    """v1.8.54: one way to fill these two, for every Enrich (seeds: one-enrich).
+    Blank ones are filled. One named in `replace` is replaced only when it came
+    from a source; anything that may be the researcher's own comes back in
+    `offers` instead. `notes` says where nothing was found, and why."""
+    _src_err.said = {}
+    out, asked = {"save": [], "done": [], "notes": [], "offers": []}, {"abstract": [], "keywords": []}
+    books, chapter = kind in ("isbn", "oclc"), str(ref.get("source_type") or "").lower() == "chapter"
+    me = str(rec.get("_source") or "CrossRef")
+    has = {f: "" if str(ref.get(f) or "").strip().startswith("<!--") else str(ref.get(f) or "").strip() for f in ("abstract", "keywords")}
+    eric = str(ref.get("eric_id") or "").strip() if kind != "eric" else ""
+    _er = {}
+
+    def eric_rec():
+        if eric and not _er:
+            r = lookup_eric(eric)
+            _er.update(r or {"_error": "nothing"})
+            if r.get("_error") and "no record" not in r["_error"].lower():
+                _src_err.said["ERIC"] = "didn't answer"
+        return {} if _er.get("_error") else _er
+
+    def find(f):
+        if f == "abstract":
+            ways = [] if books and chapter else [(me, lambda: rec.get("abstract"), rec.get("abstract_source") or me)]
+            if doi:
+                ways += [("OpenAlex", lambda: _fetch_openalex_abstract(doi), "OpenAlex"), ("Semantic Scholar", lambda: _fetch_s2_abstract(doi), "Semantic Scholar")]
+            if eric:
+                ways.append(("ERIC", lambda: eric_rec().get("abstract"), "ERIC"))
+        else:
+            own = (lambda: _id_keywords(rec, kind)) if books or kind == "eric" else (lambda: normalise_keywords(rec.get("keywords") or ""))
+            ways = [(me, own, me.lower())]
+            if doi:
+                ways.append(("OpenAlex", lambda: normalise_keywords(_fetch_openalex_keywords(doi) or ""), "openalex"))
+            if eric:
+                ways.append(("ERIC", lambda: _eric_keywords(eric_rec()) if eric_rec() else "", "eric"))
+        for name, get, tag in ways:
+            if name not in asked[f]:
+                asked[f].append(name)
+            try:
+                v = str(get() or "").strip()
+            except Exception as e:
+                _src_failed(name, e)
+                v = ""
+            if v:
+                return v[:20000], name, str(tag)
+        return "", "", ""
+
+    for f in ("abstract", "keywords"):
+        if has[f] and f not in replace:
+            continue
+        v, name, tag = find(f)
+        if not v:
+            if not has[f] and asked[f]:
+                bad = [f"{n} {_src_err.said[n]}" for n in asked[f] if n in _src_err.said]
+                none = [n for n in asked[f] if n not in _src_err.said]
+                why = ((" and ".join([", ".join(none[:-1]), none[-1]] if len(none) > 1 else none) + (" have none" if len(none) > 1 else " has none")) if none else "")
+                extra = ("; Fix lists the subjects of its other editions to pick from" if f == "keywords" and books and rec.get("keywords") and rec.get("_kw_level") == "work" else "")
+                out["notes"].append(("No abstract" if f == "abstract" else "No keywords") + ": " + "; ".join(x for x in [why + extra] + bad if x) + ".")
+            continue
+        flat = lambda t: re.sub(r"\W+", " ", t).strip().casefold()
+        if flat(v) == flat(has[f]):
+            continue
+        if has[f] and not _FETCHED_RE.match(str(ref.get(f + "_source") or "").strip()):
+            out["offers"].append({"field": f, "yours": has[f], "theirs": v, "source": tag, "from": name})
+            continue
+        out["save"].append({"abstract": _esc_heads(v), "abstract_source": tag, "_source": name} if f == "abstract" else {"keywords": v, "_keywords_source": tag, "_source": name})
+        out["done"].append(f)
+    return out
+
+
+def _save_words(ref_filename: str, words: dict):
+    """Through the normal save, so the edit history keeps what was there. The
+    response of a save that failed, or None."""
+    for payload in words["save"]:
+        with app.test_request_context(json=payload):
+            resp = update_reference(ref_filename)
+        if isinstance(resp, tuple) and resp[1] != 200:
+            return resp
+    return None
 
 
 def _rebuild_inverted_index(inv) -> str:
@@ -8281,7 +8404,6 @@ def enrich_doi_refetch(ref_filename):
         "publisher": _decode_entities(result.get("publisher", "") or ""),
         "isbn": result.get("isbn", ""),
         "author_orcids": result.get("author_orcids", ""),
-        "keywords": normalise_keywords(result.get("keywords", "") or ""),
         # v1.8.31: APA elements, blanks only like the rest
         "editors": _normalise_author_tokens(result.get("editors", "") or ""),
         "article_number": result.get("article_number", "") or "",
@@ -8301,10 +8423,6 @@ def enrich_doi_refetch(ref_filename):
                 if field_name not in meta_keys:
                     meta_keys.append(field_name)
                 updated_fields.append(field_name)
-                if field_name == "keywords":
-                    meta["keywords_source"] = "crossref" if result.get("_source", "CrossRef") == "CrossRef" else "doi.org"
-                    if "keywords_source" not in meta_keys:
-                        meta_keys.append("keywords_source")
 
     # v1.8.46: the type too (Raj). Blank or "other" is filled; a different kind
     # (chapter / journal / book / conference) is corrected, since it's the same
@@ -8317,37 +8435,9 @@ def enrich_doi_refetch(ref_filename):
             meta_keys.append("source_type")
         updated_fields.append("type")
 
-    # v1.8.23.x: CrossRef `subject` is journal-level and usually empty, so
-    # refs created before the v1.8.21 OpenAlex fallback never got keywords.
-    # Blank keywords only (junk lists are left for the Fix review); runs
-    # only on the researcher's Re-fetch click. Source tier, tagged.
-    if not meta.get("keywords", "").strip():
-        _oa = normalise_keywords(_fetch_openalex_keywords(doi) or "")
-        if _oa:
-            history_entries.append(f"keywords: \"\" → {_fm_value(_oa)} (OpenAlex re-fetch)")
-            meta["keywords"] = _oa
-            meta["keywords_source"] = "openalex"
-            for _k in ("keywords", "keywords_source"):
-                if _k not in meta_keys:
-                    meta_keys.append(_k)
-            updated_fields.append("keywords")
-
-    # v1.8.30: abstract, blank only (never replaced, even with Override:
-    # an abstract may have been typed or chosen). CrossRef / doi.org first,
-    # then OpenAlex. Goes in Abstract, where the library check can use it.
+    # v1.8.54: abstract and keywords, the same way for every Enrich
     new_body = parts[2]
-    if not _extract_section_text(new_body, "Abstract"):
-        _ab, _absrc = (result.get("abstract") or "").strip(), (result.get("abstract_source") or result.get("_source") or "CrossRef")
-        if not _ab:
-            _ab = _fetch_openalex_abstract(doi)
-            _absrc = "OpenAlex" if _ab else ""
-        if _ab:
-            new_body = _set_section(new_body, "Abstract", _esc_heads(_ab))   # v1.8.46 audit
-            meta["abstract_source"] = _absrc
-            if "abstract_source" not in meta_keys:
-                meta_keys.append("abstract_source")
-            history_entries.append(f"abstract (was empty; from {_absrc} re-fetch)")
-            updated_fields.append("abstract")
+    _words = _abstract_and_keywords(dict(meta, abstract=_extract_section_text(new_body, "Abstract")), result, _nd, replace=("abstract", "keywords") if force else ())
 
     # Fix url_doi if it was blank or mangled
     if result.get("url_doi") and (force or not meta.get("url_doi", "").strip()):
@@ -8357,19 +8447,25 @@ def enrich_doi_refetch(ref_filename):
             updated_fields.append("url_doi")
 
     _kept = (f"Your year stays {meta.get('year')}; the record says {result.get('year')}." if _year_off(meta, result) else "")   # v1.8.53: never silently
-    if not updated_fields:
-        return jsonify({"status": "no_changes", "file": filepath.name, "message": "All fields already populated", "kept": _kept})
+    _say = {"kept": _kept, "notes": _words["notes"], "offers": _words["offers"]}
+    if not updated_fields and not _words["save"]:
+        return jsonify({"status": "no_changes", "file": filepath.name, "message": "All fields already populated", **_say})
 
     meta["updated_at"] = datetime.now(timezone.utc).isoformat()
     if "updated_at" not in meta_keys:
         meta_keys.append("updated_at")
 
     new_meta_block = "\n".join(f"{k}: {meta[k]}" for k in meta_keys if k in meta)
-    new_text = f"---\n{new_meta_block}\n---{_append_edit_history(new_body, history_entries)}"
-    filepath.write_text(new_text, encoding="utf-8")
+    if updated_fields:
+        new_text = f"---\n{new_meta_block}\n---{_append_edit_history(new_body, history_entries)}"
+        filepath.write_text(new_text, encoding="utf-8")
+    bad = _save_words(ref_filename, _words)
+    if bad:
+        return bad
+    updated_fields += _words["done"]
 
     return jsonify({
-        "kept": _kept, "status": "refetched",
+        **_say, "status": "refetched",
         "file": filepath.name,
         "updated_fields": updated_fields,
         "crossref_title": result.get("title", ""),
@@ -9770,6 +9866,9 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
             if not fetched:
                 fetched = _fetch_openalex_abstract(doi)
                 fsrc = "OpenAlex" if fetched else ""
+            if not fetched:   # v1.8.54
+                fetched = _fetch_s2_abstract(doi)
+                fsrc = "Semantic Scholar" if fetched else ""
         if ann and not _ai_like(ann):
             if fetched and _text_similarity(ann, fetched) >= 0.8:
                 add("abstract", "set", ann, f"rule: {fsrc} abstract stored as AI annotation", True,
@@ -10405,16 +10504,7 @@ def doi_check_ref(ref_filename):
         # a key left as it is on purpose isn't a question any more
         if not key and take.get("year") and re.search(r"(?<!\d)(1[5-9]\d{2}|20\d{2})(?!\d)", _export_cite_key(ref)[0]) and take["year"] not in _export_cite_key(ref)[0]:
             payload["key_year_ok"] = "true"
-        ab = str(ref.get("abstract") or "").strip()
-        if (not ab or ab.startswith("<!--")) and rec.get("abstract"):
-            payload.update(abstract=_esc_heads(rec["abstract"]), abstract_source=str(rec.get("abstract_source") or "CrossRef"))
-        if not str(ref.get("keywords") or "").strip():
-            try:
-                kw = normalise_keywords(_fetch_openalex_keywords(doi) or "")
-            except Exception:
-                kw = ""
-            if kw:
-                payload.update(keywords=kw, _keywords_source="openalex")
+        words = _abstract_and_keywords(ref, rec, doi, replace=("abstract",) if {"title", "author"} & set(_doi_why(ref, rec)) else ())
     else:
         return jsonify({"error": "Nothing to do"}), 400
     with app.test_request_context(json=payload):
@@ -10422,7 +10512,8 @@ def doi_check_ref(ref_filename):
     if isinstance(resp, tuple) and resp[1] != 200:
         return resp
     if d["action"] == "use":
-        return jsonify({"status": "saved", "updated": list(take)})
+        bad = _save_words(ref_filename, words)
+        return bad or jsonify({"status": "saved", "updated": list(take) + words["done"], "notes": words["notes"]})
     return jsonify({"status": "saved", "cleared": [k for k in payload if payload[k] == "" and k != "doi_ok"] + (["abstract"] if "abstract" in payload else [])
                     if d["action"] == "clear" else []})
 
@@ -10501,11 +10592,20 @@ def lookup_book(isbn: str = "", oclc: str = "") -> dict:
             except Exception:
                 pass
     first = lambda v: str((v[0] if isinstance(v, list) and v else v) or "").strip()
+    blurb = lambda r: str(r.get("value") or "") if isinstance(r, dict) else str(r or "")
+    desc = blurb(raw.get("description"))
+    if not desc.strip() and re.match(r"^/works/OL\d{1,12}W$", res.get("work") or ""):
+        try:
+            desc = blurb(_ol_get(res["work"] + ".json").get("description"))
+        except Exception as e:
+            _src_failed("Open Library", e)
+    desc = re.split(r"\n\s*-{4,}|\(\[source\]|\[source\]\[", desc, flags=re.I)[0]   # what readers add under it
+    desc = re.sub(r"\[([^\]]{1,200})\](?:\[\d+\]|\(https?://[^)\s]{1,300}\))", r"\1", strip_jats(desc) if "<" in desc else desc).strip()
     thirteen = next((i for i in (_isbn13(x) for x in (raw.get("isbn_13") or []) + (raw.get("isbn_10") or [])) if i), "")
     return {"title": ed.get("title") or "", "authors": "; ".join(n for n in names if n), "editors": ed.get("editors") or "", "year": ed.get("year") or "",
             "source_type": "book", "publisher": (res.get("publishers") or [""])[0], "publisher_place": first(raw.get("publish_places"))[:120],
             "edition": _norm_edition(raw.get("edition_name")), "isbn": _isbn13(isbn) or thirteen,
-            "keywords": ", ".join(res.get("subjects") or []), "_kw_level": res.get("level") or "", "url_doi": "", "doi": "", "_source": "Open Library"}
+            "keywords": ", ".join(res.get("subjects") or []), "_kw_level": res.get("level") or "", "abstract": _decode_entities(desc), "abstract_source": "Open Library description" if desc else "", "url_doi": "", "doi": "", "_source": "Open Library"}
 
 
 def lookup_arxiv(num: str) -> dict:
@@ -10666,7 +10766,7 @@ def _enrich_by(ref: dict, kind: str, d: dict):
                                   "eric": "That isn't an ERIC number. They look like EJ1234567 or ED123456"}.get(kind, "That link can't be read")}), 400
     ok_tag, oks = f"{kind}:{num}", [x for x in str(ref.get("ids_ok") or "").split() if x]
     own_link = _link_kind(ref.get("url_doi"))[0] == kind
-    rec, done = {}, []
+    rec, done, words = {}, [], {"save": [], "done": [], "notes": []}
     if num and act in ("fill", "use", "clear"):
         rec = look(num)
         if rec.get("_error") and act != "clear":
@@ -10722,19 +10822,15 @@ def _enrich_by(ref: dict, kind: str, d: dict):
             done.append("DOI" if rec.get("doi") else "link")
         if rec.get("genre") and rec.get("source_type") == "thesis" and not str(ref.get("genre") or "").strip():
             payload["genre"] = rec["genre"]
-        ab = str(ref.get("abstract") or "").strip()
-        if (not ab or ab.startswith("<!--")) and rec.get("abstract"):
-            payload.update(abstract=_esc_heads(rec["abstract"]), abstract_source=str(rec.get("abstract_source") or source))
-            done.append("abstract")
-        kw = _id_keywords(rec, kind) if not str(ref.get("keywords") or "").strip() else ""
-        if kw:
-            payload.update(keywords=kw, _keywords_source=source.lower())
-            done.append("keywords")
+        words = _abstract_and_keywords(ref, rec, _norm_doi(rec.get("doi") or ref.get("url_doi") or ""), kind, replace=("abstract",) if act == "use" and {"title", "author"} & set(why) else ())
     with app.test_request_context(json=payload):
         resp = update_reference(ref["_filename"])
     if isinstance(resp, tuple) and resp[1] != 200:
         return resp
-    return jsonify({"status": "saved", "updated": done, "label": label, "id": num, **({"eric": "" if act == "clear" else num} if kind == "eric" else {})})
+    bad = _save_words(ref["_filename"], words)
+    if bad:
+        return bad
+    return jsonify({"status": "saved", "updated": done + words["done"], "notes": words["notes"], "label": label, "id": num, **({"eric": "" if act == "clear" else num} if kind == "eric" else {})})
 
 
 # ─── Reprints (v1.8.39) ──────────────────────────────────────────────────────
