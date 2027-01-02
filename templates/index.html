@@ -317,7 +317,9 @@
       <div><h1>References</h1><small id="ref-count">Loading...</small></div>
       <div style="display:flex;gap:6px;align-items:center">
         <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="toggleBibTexPanel()" data-tooltip="Export library as BibTeX or CSL JSON, and the local CSL JSON file Zettlr reads">↓ Export</button>
-        <button class="btn-secondary" id="fix-shown-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="fixShown()" data-tooltip="Look up fixes for the references shown (after your filters) that have audit issues or no keywords. Proposals go to Review; nothing is saved until you apply.">🔧 Fix shown</button>
+        <button class="btn-secondary" id="fix-shown-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="fixShown('fix')" data-tooltip="Look up fixes for the references shown that are noise, warning or critical. Proposals go to Review; nothing is saved until you apply.">🔧 Fix problems</button>
+        <button class="btn-secondary" id="fill-shown-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="fixShown('blanks')" data-tooltip="Nothing is wrong with these. Look for the keywords, ISBN or abstract they are missing. Proposals go to Review; nothing is saved until you apply.">Fill blanks</button>
+        <button class="btn-secondary" id="holdings-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="openHoldings()" data-tooltip="Move the old Holding and Location values to the shorter list. You see it all before anything is saved.">Simplify holdings</button>
         <button class="btn-secondary" id="pen-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="openPen()" data-tooltip="Proposed fixes waiting for you to apply or reject">🔧 Review</button>
         <button class="btn-secondary" id="audit-tools-btn" style="font-size:10px;padding:4px 10px" onclick="toggleAuditTools()" data-tooltip="Duplicates, wrong DOIs, reprints, APA list, and the word lists. Ordinary warnings are on the cards: use the audit filter">&#9888; Audit tools</button>
         <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="openTrash()" data-tooltip="Deleted references and notes — restore or delete forever">🗑 Trash</button>
@@ -554,10 +556,12 @@
         <span style="font-family:monospace;font-size:10px;color:var(--muted);margin-right:4px">audit:</span>
         <button class="filter-btn active" data-audit="all" id="audit-filter-all" onclick="setAuditFilter(this)">all</button>
         <button class="filter-btn" data-audit="clean" id="audit-filter-clean" onclick="setAuditFilter(this)" style="color:#3d8b37;border-color:#3d8b37">clean</button>
+        <button class="filter-btn" data-audit="blanks" id="audit-filter-blanks" onclick="setAuditFilter(this)" data-tooltip="Nothing wrong, but something is missing: keywords, ISBN, publisher, pages, or old text to move" style="color:#4285f4;border-color:#4285f4">blanks</button>
         <button class="filter-btn" data-audit="noise" id="audit-filter-noise" onclick="setAuditFilter(this)" style="color:var(--muted);border-color:var(--muted)">noise</button>
         <button class="filter-btn" data-audit="warning" id="audit-filter-warning" onclick="setAuditFilter(this)" style="color:#c9a832;border-color:#c9a832">warning</button>
         <button class="filter-btn" data-audit="critical" id="audit-filter-critical" onclick="setAuditFilter(this)" style="color:#c0392b;border-color:#c0392b">critical</button>
-        <button class="filter-btn" data-audit="unscored" id="audit-filter-unscored" onclick="setAuditFilter(this)" style="color:#888;border-color:#888">unscored</button>
+        <button class="filter-btn" data-audit="unscored" id="audit-filter-unscored" onclick="setAuditFilter(this)" style="color:#888;border-color:#888;display:none">unscored</button>
+        <span id="audit-doi-note" style="font-family:monospace;font-size:10px;color:var(--muted);margin-left:6px"></span>
       </div>
     </div>
 
@@ -959,8 +963,8 @@
     <div class="field-row">
       <div><div class="field-label">Holding</div>
         <select class="field-input" id="ref-holding" onchange="updateStatus()">
-          <option>none</option><option>physical</option><option>pdf</option>
-          <option>ebook</option><option>library-access</option><option>open-access</option>
+          <option>none</option><option>physical</option>
+          <option>library-access</option><option>open-access</option><option>audiobook</option>
         </select>
       </div>
       <div><div class="field-label">Status</div><input class="field-input" id="ref-status" value="surfaced" readonly style="opacity:.7"></div>
@@ -1030,7 +1034,7 @@
     </div>
     <datalist id="genre-suggestions"><option value="Master's thesis"><option value="PhD thesis"><option value="Technical report"><option value="Working paper"></datalist>
     <datalist id="cite-key-suggestions"></datalist>
-    <div class="edit-field"><label>Cite Key <span style="font-weight:normal;color:var(--muted);font-size:10px">— the key Zettlr/Pandoc cites. Clear it and save to generate a new one; a key you type is made Pandoc-legal (no apostrophes, spaces or accents). Changing a key breaks documents that already cite the old one.</span></label><input id="edit-cite-key" type="text" placeholder="e.g. Smith2021theo"></div>
+    <div class="edit-field"><label>Cite Key <span style="font-weight:normal;color:var(--muted);font-size:10px">— the key Zettlr/Pandoc cites. Clear it and save to generate a new one; a key you type is made Pandoc-legal (no apostrophes, spaces or accents). The old key keeps working.</span></label><input id="edit-cite-key" type="text" placeholder="e.g. Smith2021theo"><div id="edit-key-line" style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.5"></div></div>
     <div class="edit-field" style="display:flex;gap:12px">
       <div style="flex:3"><label id="edit-journal-label">Journal / Venue</label><input id="edit-journal" type="text" placeholder="Journal or conference name"></div>
       <div style="flex:1"><label>Volume</label><input id="edit-volume" type="text"></div>
@@ -1047,7 +1051,7 @@
       <div style="flex:2"><label>Place of publication</label><input id="edit-publisher-place" type="text"></div>
     </div>
     <!-- v1.8.31: APA 7 elements. Rows show for the types that use them, or when filled. -->
-    <div class="edit-field" id="edit-editors-row" style="display:none"><label>Editors <span style="font-weight:normal;color:var(--muted);font-size:10px">— of the book or proceedings the chapter or paper is in. Surname, Given; separate with ;</span></label><input id="edit-editors" type="text" placeholder="Hayhoe, Ruth; Pan, Julia"></div>
+    <div class="edit-field" id="edit-editors-row" style="display:none"><label>Editors <span style="font-weight:normal;color:var(--muted);font-size:10px">— of the book or proceedings. For a whole edited book, put them here and leave Authors blank. Surname, Given; separate with ;</span></label><input id="edit-editors" type="text" placeholder="Hayhoe, Ruth; Pan, Julia"></div>
     <div class="edit-field" id="edit-translator-row" style="display:none"><label>Translators <span style="font-weight:normal;color:var(--muted);font-size:10px">— Surname, Given; separate with ;</span></label><input id="edit-translator" type="text" placeholder="Ramos, Myra"></div>
     <div class="edit-field" id="edit-oclc-row" style="display:none"><label>OCLC number <span style="font-weight:normal;color:var(--muted);font-size:10px">— WorldCat. Identifies an old book with no ISBN; not printed</span></label><div style="display:flex;gap:6px;align-items:center"><input id="edit-oclc" type="text" style="flex:1"><button type="button" class="btn-secondary" id="edit-oclc-enrich-btn" style="font-size:10px" onclick="enrichFrom('oclc', editingFilename)" data-tooltip="Fills blanks from Open Library's record of this edition, if it has one.">&#x1F504; Enrich from OCLC</button></div><div id="edit-oclc-status" role="status" style="font-size:11px;margin-top:3px;color:var(--muted)"></div></div>
     <div class="edit-field" id="edit-event-row" style="display:none">
@@ -1078,9 +1082,9 @@
       <div style="flex:1"><label>Holding</label>
         <select id="edit-holding">
           <option value="none">None</option><option value="physical">Physical</option>
-          <option value="pdf">PDF</option><option value="ebook">Ebook</option>
           <option value="library-access">Library access</option>
           <option value="open-access">Open access</option>
+          <option value="audiobook">Audiobook</option>
         </select>
       </div>
     </div>
@@ -1093,7 +1097,6 @@
         <button class="reading-status-btn" data-value="deeply-read" onclick="setReadingStatus(this)" style="flex:1;padding:5px;border:none;background:var(--bg);color:var(--text);cursor:pointer">deeply read</button>
       </div>
     </div>
-    <div class="edit-field"><label>Holding Location</label><input id="edit-holding-location" type="text" placeholder="e.g. Office shelf, Zotero, Downloads"></div>
     <div class="edit-field">
       <label>Keywords <span style="font-family:monospace;font-size:10px;color:var(--muted);font-weight:normal">comma separated — used for search, filtering, and concept highlighting</span></label>
       <div style="position:relative">

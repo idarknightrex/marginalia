@@ -741,6 +741,7 @@ async function loadReferences() {
   allRefs = await res.json();
   document.getElementById('ref-count').textContent = allRefs.length + ' sources';
   renderRefs();
+  if (!_doiNew.timer) { _doiNew.timer = setTimeout(checkNewDois, 1500); } checkHoldings();
   if (_auditShown) runLibraryAudit(true);   // v1.8.48: what you fixed leaves the audit list
   // Backfill audit flags on any refs written before v1.8.13 — fire-and-forget, reload when done
   if (allRefs.some(r => !r.audit_worst)) {
@@ -926,6 +927,32 @@ function setReadingFilter(btn) {
   renderRefs();
   recordFilterHistory();
 }
+// v1.8.56: one answer to "is anything wrong here?" for the audit buttons, the
+// cards and Fix. "blanks": nothing wrong, something could be filled in or moved.
+function _auditLevel(r) {
+  const rank = { critical: 3, warning: 2, noise: 1 }, a = String(r.audit_worst || '').trim(), p = String(r.apa_worst || ''), q = (r.dup_of || []).length ? 'warning' : '', w = [a, p, q].reduce((x, y) => (rank[y] || 0) > (rank[x] || 0) ? y : x);   // the APA check and duplicates count too
+  return !w ? 'unscored' : w !== 'clean' ? w : _refNeedsFix(r) ? 'blanks' : 'clean';
+}
+function _drawAuditCounts(c) {
+  ['all', 'clean', 'blanks', 'noise', 'warning', 'critical', 'unscored'].forEach(k => {
+    const b = document.getElementById('audit-filter-' + k); if (!b) return;
+    b.textContent = k + ' (' + c[k] + ')'; if (k === 'unscored') b.style.display = c[k] || activeAuditFilter === k ? '' : 'none';
+  });
+}
+// DOIs not looked up before are checked against their titles once, in the background.
+let _doiNew = { asked: false, timer: 0 };
+async function checkNewDois() {
+  const note = document.getElementById('audit-doi-note'); if (!note) return;
+  const get = async () => (await fetch('/api/doi-check')).json();
+  try {
+    let d = await get();
+    if (d.unseen && !d.running && !_doiNew.asked) { _doiNew.asked = true; d = await (await fetch('/api/doi-check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ new_only: true }) })).json(); }
+    clearTimeout(_doiNew.timer);
+    if (d.running) { note.textContent = 'checking DOIs against titles: ' + d.done + ' of ' + d.total; _doiNew.was = true; _doiNew.timer = setTimeout(checkNewDois, 3000); return; }
+    note.textContent = d.failed ? d.failed + (d.failed === 1 ? ' DOI' : ' DOIs') + ' not checked: no answer. Audit tools, Check my DOIs tries again' : '';
+    if (_doiNew.was) { _doiNew.was = false; await loadReferences(); }
+  } catch (e) {}
+}
 function setAuditFilter(btn) {
   document.querySelectorAll('.filter-btn[data-audit]').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
@@ -1085,6 +1112,7 @@ function renderRefs() {
   const list    = document.getElementById('ref-list');
   list.innerHTML = '';
 
+  const auditCounts = { all: 0, clean: 0, blanks: 0, noise: 0, warning: 0, critical: 0, unscored: 0 };
   const filtered = allRefs.filter(r => {
     const matchFilter  = activeFilter === 'all' || r.verification_status === activeFilter;
     const searchFields = [r.title, r.authors, r.keywords, r.annotation, r.user_notes,
@@ -1115,12 +1143,7 @@ function renderRefs() {
     // Audit filter — uses audit_worst field written at save time
     let matchAudit = true;
     if (activeAuditFilter !== 'all') {
-      const aw = (r.audit_worst || '').trim();
-      if (activeAuditFilter === 'unscored') {
-        matchAudit = !aw;
-      } else {
-        matchAudit = aw === activeAuditFilter;
-      }
+      matchAudit = _auditLevel(r) === activeAuditFilter;
     }
     const matchExport = !exportFlagFilter || exportFlagFilter.has(r._filename);
     // v1.8.30: source weight and activity (scope = the project picked above)
@@ -1134,7 +1157,9 @@ function renderRefs() {
         : wf === 'context-busy' ? (w === 'context' && act >= 3)
         : w === wf;
     }
-    return matchFilter && matchSearch && matchProject && matchAdded && matchReading && matchAudit && matchExport && matchWeight;
+    const rest = matchFilter && matchSearch && matchProject && matchAdded && matchReading && matchExport && matchWeight;
+    if (rest) { auditCounts.all++; auditCounts[_auditLevel(r)]++; }   // what each audit button would show
+    return rest && matchAudit;
   });
   if (_activity.scope !== _weightScope() || _activity.days !== _activityDays()) {
     if (!_activity.loading) { _activity.loading = true; loadActivity().then(() => renderRefs()); }
@@ -1158,7 +1183,7 @@ function renderRefs() {
 
   document.getElementById('ref-count').textContent = filtered.length + ' of ' + allRefs.length + ' sources';
   _renderFiltersOn(filtered.length, { q, slug, addedFrom, addedTo });
-  window._shownRefs = filtered; updateFixShownBtn();
+  _drawAuditCounts(auditCounts); window._shownRefs = filtered; updateFixShownBtn();
   if (!filtered.length) {
     list.innerHTML = '<div style="text-align:center;padding:40px;color:var(--muted);font-family:monospace;font-size:12px">No references match</div>';
     return;
@@ -1262,8 +1287,8 @@ function renderRefs() {
     if (actEl) badgeGroup.appendChild(actEl);
     // Audit badge
     let cardAuditReasons = null;
-    const aw = (ref.audit_worst || '').trim();
-    if (aw && aw !== 'clean') {
+    const aw = ['clean', 'blanks', 'unscored'].includes(_auditLevel(ref)) ? '' : _auditLevel(ref);
+    if (aw) {
       const AUDIT_COLORS = { critical: '#c0392b', warning: '#c9a832', noise: '#888' };
       const awEl = document.createElement('span');
       awEl.style.cssText = `font-family:monospace;font-size:9px;color:${AUDIT_COLORS[aw] || '#888'};cursor:pointer`;
@@ -1271,6 +1296,7 @@ function renderRefs() {
       // Build tooltip from audit_issues if present
       let awIssues = [];
       try { awIssues = JSON.parse(ref.audit_issues || '[]'); } catch(e) {}
+      awIssues = awIssues.concat((ref.dup_of || []).map(x => ({ field: 'library', severity: 'warning', reason: x })));
       awEl.title = awIssues.length
         ? awIssues.map(i => i.field + ': ' + i.reason).join('\n')
         : 'Audit: ' + aw;
@@ -1493,11 +1519,10 @@ function renderRefs() {
     }
 
     // Holding location
-    if (ref.holding_location && ref.holding_location !== '') {
+    if (ref.holding_location || (ref.physical_holding && ref.physical_holding !== 'none')) {
       const holdEl = document.createElement('div');
       holdEl.style.cssText = 'font-size:11px;font-family:monospace;color:var(--muted);margin-top:6px';
-      holdEl.textContent = '\u2117 ' + ref.holding_location +
-        (ref.physical_holding && ref.physical_holding !== 'none' ? ' (' + ref.physical_holding + ')' : '');
+      holdEl.textContent = [_holdName[ref.physical_holding] || ref.physical_holding, ref.holding_location].filter(x => x && x !== 'None' && x !== 'none').join(' \u00b7 ');
       card.appendChild(holdEl);
     }
 
@@ -1751,6 +1776,33 @@ function toggleAuditTools() {
   if (open && !_auditShown) runLibraryAudit();
 }
 
+// v1.8.56: the old Holding and Location values, moved to the shorter list. Yes or Cancel.
+const _holdName = { none: 'None', physical: 'Physical', 'library-access': 'Library access', 'open-access': 'Open access', audiobook: 'Audiobook' };
+function checkHoldings() {
+  const b = document.getElementById('holdings-btn'); if (!b) return;
+  const n = (allRefs || []).filter(r => String(r.holding_location || '').trim() || !(String(r.physical_holding || 'none') in _holdName)).length;
+  b.style.display = n ? '' : 'none'; b.textContent = 'Simplify holdings (' + n + ')';
+}
+async function openHoldings() {
+  const box = _overlay('holdings-box', 'Simplify holdings'), d = await (await fetch('/api/holdings')).json(), pick = {};
+  const head = _el('div', 'font-size:13px;line-height:1.7'), draw = () => {
+    head.innerHTML = ''; const c = {}; d.items.forEach(i => { c[pick[i.file]] = (c[pick[i.file]] || 0) + 1; });
+    head.appendChild(_el('div', 'margin-bottom:6px', d.items.length + ' references use the old Holding list or a Location. They become:'));
+    d.choices.forEach(k => { if (c[k]) head.appendChild(_el('div', 'margin-left:10px', _holdName[k] + ': ' + c[k])); });
+    const u = d.items.filter(i => i.unsure && pick[i.file] === 'none').length; if (u) head.appendChild(_el('div', 'color:#c9a832;margin-top:6px', u + ' of the None ones have a Location I couldn\u2019t place. They are first in the list below.'));
+  };
+  d.items.forEach(i => { pick[i.file] = i.new; }); d.items.sort((x, y) => (y.unsure - x.unsure) || x.new.localeCompare(y.new) || x.label.localeCompare(y.label)); draw(); box.appendChild(head);
+  box.appendChild(_el('div', 'font-size:11px;color:var(--muted);margin-top:8px', 'Location goes away. Its old words stay in each reference\u2019s edit history.'));
+  const foot = _el('div', 'display:flex;gap:8px;margin:12px 0;align-items:center'), msg = _el('span', 'font-size:11px;color:#c9a832'), yes = _el('button', 'font-size:11px', 'Yes'), no = _el('button', 'font-size:11px', 'Cancel');
+  yes.className = 'btn-primary'; no.className = 'btn-secondary'; no.onclick = () => document.getElementById('holdings-box')?.remove();
+  yes.onclick = async () => { yes.disabled = no.disabled = true; msg.textContent = 'Saving\u2026'; try { const r = await fetch('/api/holdings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items: pick }) }), j = await r.json(); if (!r.ok) throw new Error(j.error || 'not saved'); await loadReferences(); if (j.failed.length) { msg.textContent = j.saved + ' saved, ' + j.failed.length + ' not: ' + j.failed.join(', '); no.disabled = false; no.textContent = 'Close'; } else no.onclick(); } catch (e) { msg.textContent = e.message; yes.disabled = no.disabled = false; } };
+  [yes, no, msg].forEach(x => foot.appendChild(x)); box.appendChild(foot);
+  const list = _el('div', 'max-height:340px;overflow:auto;border-top:1px solid var(--border);font-size:11px');
+  d.items.forEach(i => { const r = _el('div', 'display:grid;grid-template-columns:1fr 190px 130px;gap:8px;padding:4px 0;border-bottom:1px solid var(--border);align-items:center'), sel = document.createElement('select'); sel.style.cssText = 'font-size:11px;padding:2px';
+    d.choices.forEach(k => { const o = document.createElement('option'); o.value = k; o.textContent = _holdName[k]; sel.appendChild(o); }); sel.value = i.new; sel.onchange = () => { pick[i.file] = sel.value; draw(); };
+    r.appendChild(_el('div', i.unsure ? 'color:#c9a832' : '', i.label)); r.appendChild(_el('div', 'color:var(--muted);word-break:break-word', [i.was === 'none' ? '' : i.was, i.location].filter(Boolean).join(' \u00b7 ') + (i.link ? ' (kept as the link)' : ''))); r.appendChild(sel); list.appendChild(r); });
+  box.appendChild(list);
+}
 async function markNoId(f, b) {
   b.disabled = true;
   try { const r = await fetch('/api/references/' + encodeURIComponent(f), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ doi_none: 'true', _source: 'researcher' }) }); if (!r.ok) throw new Error((await r.json()).error || 'not saved'); await loadReferences(); }
@@ -1996,13 +2048,13 @@ function openAddPanel()  { _formAll.ref = false; document.getElementById('add-re
 function closeAddPanel() { document.getElementById('add-ref-panel').classList.remove('open'); }
 function updateStatus() {
   document.getElementById('ref-status').value =
-    ['physical','pdf','ebook','library-access','open-access'].includes(document.getElementById('ref-holding').value)
+    ['physical','library-access','open-access','audiobook'].includes(document.getElementById('ref-holding').value)
       ? 'located' : 'surfaced';
 }
 const _ADD_FIELDS = [['ref-journal', 'journal'], ['ref-volume', 'volume'], ['ref-issue', 'issue'], ['ref-pages', 'pages'], ['ref-publisher', 'publisher'], ['ref-publisher-place', 'publisher_place'],
   ['ref-editors', 'editors'], ['ref-edition', 'edition'], ['ref-chapter-number', 'chapter_number'], ['ref-event-title', 'event_title'], ['ref-event-place', 'event_place'], ['ref-event-date', 'event_date'], ['ref-translator', 'translator'], ['ref-original-year', 'original_year']];
 async function saveReference() {
-  const data = {
+  let data = {
     title: document.getElementById('ref-title').value,
     authors: document.getElementById('ref-authors').value,
     year: document.getElementById('ref-year').value,
@@ -2024,6 +2076,7 @@ async function saveReference() {
   _ADD_FIELDS.forEach(([id, k]) => { const el = document.getElementById(id); if (el && el.offsetParent !== null) data[k] = el.value.trim(); });
   // Typed by the researcher: human tier (provenance tiers, Dec 2)
   if ((data.themes || '').trim()) data.keywords_source = 'human';
+  data = _asStored(data);
   if (!data.title || !data.authors || !data.year) { alert('Title, Authors, and Year are required.'); return; }
   await fetch('/api/references', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(data) });
   closeAddPanel();
@@ -2129,7 +2182,7 @@ const _FORM_FIELDS = { journal: ['journal', 'container'], volume: ['volume', 'vo
   orig: ['original-year', 'original year', 'orig-row'], translator: ['translator', 'translators', 'translator-row'], oclc: ['oclc', 'OCLC number', 'oclc-row'], event: ['event-title', 'conference', 'event-row'], aae: ['authors-are-editors', 'edited book', 'aae-row'], eric: ['eric', 'ERIC number', 'eric-row'] };
 const _FORM = {
   journal: { as: 'a journal article', use: 'journal volume issue pages artno eric', rare: 'translator oclc orig accessed', journal: 'Journal' },
-  book: { as: 'a book', use: 'publisher edition isbn orig aae', rare: 'oclc translator volume editors place accessed eric genre' },
+  book: { as: 'a book', use: 'editors publisher edition isbn orig', rare: 'oclc translator volume place accessed eric genre' },
   chapter: { as: 'a chapter', use: 'journal editors pages chapter edition publisher isbn', rare: 'translator oclc volume place orig accessed eric', journal: 'Book title' },
   'conference paper': { as: 'a conference paper', use: 'journal editors pages publisher event', rare: 'volume issue artno isbn place eric accessed', journal: 'Proceedings title' },
   'conference presentation': { as: 'a presentation', use: 'event', rare: 'genre eric accessed publisher' },
@@ -2188,7 +2241,7 @@ function openEditModal(ref, runAnnotate) {
   document.getElementById('edit-doi').value                = ref.url_doi || '';
   document.getElementById('edit-eric').value = ref.eric_id || ''; document.getElementById('edit-eric-only').checked = String(ref.eric_only || '') === 'true'; ericTyped();   // v1.8.47
   ['edit-eric-status', 'edit-isbn-status', 'edit-oclc-status'].forEach(i => { document.getElementById(i).textContent = ''; }); document.getElementById('edit-eric-results').style.display = 'none';
-  document.getElementById('edit-cite-key').value           = ref.cite_key || '';
+  document.getElementById('edit-cite-key').value           = ref.cite_key || ''; keyLine(ref);
   document.getElementById('edit-journal').value            = ref.journal || '';
   document.getElementById('edit-volume').value             = ref.volume || '';
   document.getElementById('edit-issue').value              = ref.issue || '';
@@ -2199,7 +2252,7 @@ function openEditModal(ref, runAnnotate) {
   const _isbnBox = document.getElementById('edit-isbn-results'); if (_isbnBox) { _isbnBox.innerHTML = ''; _isbnBox.style.display = 'none'; }
   setKeywordsHint(ref.source_type);
   const _rfs = document.getElementById('edit-doi-refetch-status');
-  if (_rfs) { _rfs.style.color = 'var(--muted)'; _rfs.textContent = 'updates the type; fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex) · abstract (CrossRef, then OpenAlex)'; }
+  if (_rfs) { _rfs.style.color = 'var(--muted)'; _rfs.textContent = 'updates the type; fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex) · abstract (CrossRef, OpenAlex, Semantic Scholar)'; }
   const _dfit = document.getElementById('edit-doi-fit'); if (_dfit) _dfit.textContent = '';
   const _mw = document.getElementById('edit-merge-with'); if (_mw) { _mw.value = ''; document.getElementById('edit-merge-box').open = false; }
   setSelectSafe('edit-status',  ref.verification_status, 'surfaced');
@@ -2222,10 +2275,9 @@ function openEditModal(ref, runAnnotate) {
   document.getElementById('edit-find-doi-results').style.display = 'none';
   document.getElementById('edit-find-doi-status').textContent = '';
   document.getElementById('edit-cited-via').value          = ref.cited_via || '';
-  updateTypeFields('edit');
+  _showEditors(ref); updateTypeFields('edit');
   fillCiteKeySuggestions();
   attachRefPicker('edit-cited-via');
-  document.getElementById('edit-holding-location').value   = ref.holding_location || '';
 
   const connVal = ref.connections || '';
   document.getElementById('edit-connections').value = connVal.startsWith('<!--') ? '' : connVal;
@@ -2266,11 +2318,54 @@ function closeEditModal() {
   editingFilename = null;
   if (_refsDirty) { _refsDirty = false; loadReferences(); }
 }
+// v1.8.55: the key this reference has, the older ones that still work, and what a save would change.
+let _keyTimer = 0, _keySeq = 0;
+function keyLine(ref) {
+  clearTimeout(_keyTimer); _keySeq++;
+  const k = ref.export_key || ref.cite_key || '', old = String(ref.cite_key_aliases || '').split(/[,;\s]+/).filter(x => x && x !== k);
+  _keyDraw({ now: k, new: k, also: old, source: ref.export_key_source, cited: (ref.cited_in || []).length });
+  if (ref.cite_key && String(ref.year || '').trim()) keyTyped(300);
+}
+function keyTyped(wait) { clearTimeout(_keyTimer); _keyTimer = setTimeout(keyCheck, wait || 400); }
+async function keyCheck() {
+  const f = editingFilename, n = ++_keySeq, v = id => document.getElementById('edit-' + id).value; if (!f) return;
+  try {
+    const r = await fetch('/api/references/' + encodeURIComponent(f) + '/cite-key', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cite_key: v('cite-key'), authors: v('authors') || (_bookish(v('type')) ? v('editors') : ''), year: v('year'), title: v('title') }) }), d = await r.json();
+    if (r.ok && n === _keySeq && f === editingFilename) _keyDraw({ ...d, cited: (((allRefs || []).find(x => x._filename === f) || {}).cited_in || []).length });
+  } catch (e) {}
+}
+function _keyDraw(d) {
+  const box = document.getElementById('edit-key-line'); if (!box) return; box.innerHTML = '';
+  const row = (t, c) => box.appendChild(_el('div', c ? 'color:' + c : '', t)), at = k => '@' + k;
+  if (!d.now) return;
+  const cited = d.cited ? ', cited in ' + d.cited + (d.cited === 1 ? ' piece of writing' : ' pieces of writing') : '';
+  if (d.new === d.now) row('Key now: ' + at(d.now) + (d.source === 'filename' ? ' (from the file name)' : '') + cited);
+  else {
+    row('Key now: ' + at(d.now) + cited); row('On save it becomes: ' + at(d.new), 'var(--accent)');
+    row(d.keeps ? at(d.now) + ' keeps working in Zettlr.' : '\u26a0 ' + at(d.now) + ' can\u2019t be kept, so documents that cite it need the new one.', d.keeps ? '' : '#c9a832');
+  }
+  if (d.taken) row('\u26a0 That key already belongs to ' + d.taken, '#c9a832');
+  if ((d.also || []).length) row('Older keys that still work: ' + d.also.map(at).join(', '));
+  if (d.suggest) { const r = row('The key no longer fits the year or author. ', '#c9a832'), b = _el('a', 'color:var(--accent);cursor:pointer;text-decoration:underline', 'Change it to ' + at(d.suggest)); b.onclick = () => { document.getElementById('edit-cite-key').value = d.suggest; keyCheck(); }; r.appendChild(b); }
+}
+['cite-key', 'year', 'authors', 'title'].forEach(i => document.getElementById('edit-' + i)?.addEventListener('input', () => keyTyped()));
+
+// v1.8.56: an edited book is stored with its editors as the names it is cited by
+// (authors + authors_are_editors). The form shows them where they belong.
+const _bookish = t => /^(edited )?book$/i.test(String(t || ''));
+function _asStored(p) {
+  if (_bookish(p.source_type) && !p.authors && p.editors) return { ...p, authors: p.editors, editors: '', authors_are_editors: 'true' };
+  return _bookish(p.source_type) ? { ...p, authors_are_editors: '' } : p;
+}
+function _showEditors(ref) {
+  if (!_bookish(ref.source_type) || String(ref.authors_are_editors || '').toLowerCase() !== 'true' || String(ref.editors || '').trim()) return;
+  document.getElementById('edit-editors').value = ref.authors || ''; document.getElementById('edit-authors').value = ''; document.getElementById('edit-authors-are-editors').checked = false;
+}
 async function saveEdit() {
   if (!editingFilename) return;
   const btn = document.getElementById('edit-save-btn');
   btn.textContent = 'Saving…'; btn.disabled = true;
-  const payload = {
+  let payload = {
     title:               document.getElementById('edit-title').value.trim(),
     authors:             document.getElementById('edit-authors').value.trim(),
     year:                document.getElementById('edit-year').value.trim(),
@@ -2281,7 +2376,6 @@ async function saveEdit() {
     reading_status:      document.querySelector('.reading-status-btn.active')?.dataset.value || 'unread',
     needs_review:        false,  // clearing needs_review on save is intentional — researcher has reviewed
     physical_holding:    document.getElementById('edit-holding').value,
-    holding_location:    document.getElementById('edit-holding-location').value.trim(),
     connections:         document.getElementById('edit-connections').value.trim(),
     abstract:            document.getElementById('edit-abstract').value.trim(),
     annotation:          document.getElementById('edit-annotation').value.trim(),
@@ -2289,7 +2383,7 @@ async function saveEdit() {
     argument_connection: document.getElementById('edit-argument').value.trim(),
     imported_notes:      (document.getElementById('edit-imported-notes')?.value || '').trim(),
     source_passages:     readPassageEditor(),   // v1.8.38
-    cite_key:           document.getElementById('edit-cite-key').value.trim(),
+    cite_key:           document.getElementById('edit-cite-key').value.trim(), _keep_old_key: true,   // v1.8.55: the old key goes on working
     journal:            document.getElementById('edit-journal').value.trim(),
     volume:             document.getElementById('edit-volume').value.trim(),
     issue:              document.getElementById('edit-issue').value.trim(),
@@ -2313,6 +2407,7 @@ async function saveEdit() {
     edition: document.getElementById('edit-edition').value.trim(), chapter_number: document.getElementById('edit-chapter-number').value.trim(), publisher_place: document.getElementById('edit-publisher-place').value.trim(),
     translator: document.getElementById('edit-translator').value.trim(), oclc: document.getElementById('edit-oclc').value.trim(),
   };
+  payload = _asStored(payload);
   // Belt and braces for the type-wipe bug: never send an empty type.
   if (!payload.source_type) delete payload.source_type;
   try {
@@ -2610,6 +2705,7 @@ async function doiRefetch(filename, confirm) {
       else if (ref && editingFilename === filename) {
         [['title', 'title'], ['abstract', 'abstract'], ['journal', 'journal'], ['volume', 'volume'], ['issue', 'issue'], ['pages', 'pages'], ['publisher', 'publisher'], ['year', 'year'], ['authors', 'authors'], ['isbn', 'isbn'], ['keywords', 'keywords'], ['editors', 'editors'], ['article-number', 'article_number'], ['event-title', 'event_title'], ['event-place', 'event_place'], ['event-date', 'event_date']].forEach(([id, k]) => { const el = document.getElementById('edit-' + id); if (el && data.updated_fields.includes(k)) el.value = ref[k] || ''; });
         if (data.updated_fields.includes('type')) { setSelectSafe('edit-type', ref.source_type, 'journal'); updateTypeFields('edit'); }
+        _showEditors(ref);
       }
     } else if (data.status === 'no_changes') {
       status.style.color = 'var(--muted)';
@@ -2623,9 +2719,11 @@ async function doiRefetch(filename, confirm) {
     status.textContent = 'Error: ' + e.message;
   }
   btn.textContent = '🔄 Enrich from DOI'; btn.disabled = false;
+  if (data && data.status !== 'mismatch') _seeBoth(data, status, filename);
   if (data && (data.offers || []).length) offerWords(filename, data.offers);
 }
-const _enrichNotes = d => [d.kept, ...(d.notes || [])].filter(Boolean).join(' ');
+const _enrichNotes = d => [d.kept, (d.differs || []).length ? 'Kept yours where the record differs: ' + d.differs.join(', ') + '.' : '', ...(d.notes || [])].filter(Boolean).join(' ');
+const _seeBoth = (d, el, f) => { if (d && el && ((d.differs || []).length || d.kept)) { const a = _el('a', 'color:var(--accent);cursor:pointer;text-decoration:underline;margin-left:4px', 'See both'); a.onclick = () => openDoiCheck(f); el.appendChild(a); } };
 // Override, but the abstract or keywords may be your own words: ask first.
 function offerWords(filename, offers) {
   const o = offers[0]; if (!o) return;
@@ -7397,20 +7495,22 @@ async function refreshPenCount() {
 function _refNeedsFix(r) {
   let iss = r.audit_issues; try { if (typeof iss === 'string') iss = JSON.parse(iss); } catch (e) { iss = []; }
   return (Array.isArray(iss) && iss.length > 0) || !String(r.keywords || '').trim()
+    || (Array.isArray(r.apa) && r.apa.some(i => i.cls !== 'case'))   // v1.8.56: a missing publisher, a title cut off
     || !!String(r.argument_connection || '').trim() || !!r._hidden_note || !!r._hidden_annote   // v1.8.36
     || /^[ \t]*(claude|chatgpt|gpt(-?\d[\w.]*)?|gemini)\b[ \t]*:/im.test(String(r.abstract || ''));   // v1.8.37
 }
 function updateFixShownBtn() {
   const b = document.getElementById('fix-shown-btn'); if (!b) return;
-  const n = (window._shownRefs || []).filter(_refNeedsFix).length;
-  b.style.display = n ? '' : 'none';
-  b.textContent = '🔧 Fix shown (' + n + ')';
+  const c = { fix: 0, blanks: 0 }, g = document.getElementById('fill-shown-btn'); (window._shownRefs || []).forEach(r => { if (_fixGroup(r)) c[_fixGroup(r)]++; });
+  b.style.display = c.fix ? '' : 'none'; b.textContent = '🔧 Fix problems (' + c.fix + ')';
+  if (g) { g.style.display = c.blanks ? '' : 'none'; g.textContent = 'Fill blanks (' + c.blanks + ')'; }
 }
-async function fixShown() {
-  const files = (window._shownRefs || []).filter(_refNeedsFix).map(r => r._filename).slice(0, 500);
+const _fixGroup = r => { const l = _auditLevel(r); return ['noise', 'warning', 'critical'].includes(l) ? 'fix' : l === 'blanks' ? 'blanks' : ''; };
+async function fixShown(which) {
+  const files = (window._shownRefs || []).filter(r => _fixGroup(r) === (which || 'fix')).map(r => r._filename).slice(0, 500);
   if (!files.length) return;
   if (!confirm('Look up fixes for ' + files.length + ' references? This asks CrossRef, OpenAlex and Open Library and puts proposals in Review. Nothing in your library changes until you apply.')) return;
-  const b = document.getElementById('fix-shown-btn');
+  const b = document.getElementById(which === 'blanks' ? 'fill-shown-btn' : 'fix-shown-btn');
   const r = await (await fetch('/api/fix/batch', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ files }) })).json();
   if (r.error && !r.running) { alert(r.error); return; }
   b.disabled = true;
@@ -8929,7 +9029,8 @@ async function openDoiCheck(filename, data) {
   const close2 = () => close(), foot = _el('div', 'display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center'), msg = _el('span', 'font-size:11px;color:#c9a832');
   const btn = (t, f, cls) => { const b = _el('button', 'font-size:11px', t); b.className = cls || 'btn-secondary'; b.onclick = f; foot.appendChild(b); return b; };
   const tickRow = (into, t, f, on, note) => { const l = _el('label', 'display:block;cursor:pointer;margin-top:3px'), cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = on; cb.style.marginRight = '5px'; cb.dataset.field = f; l.appendChild(cb); l.appendChild(document.createTextNode(t)); if (note) l.appendChild(_el('span', 'color:var(--muted)', '  (' + note + ')')); into.appendChild(l); };
-  if (!d.why.length) { btn('Close', close2); host.appendChild(foot); return; }
+  if (!d.why.length && !d.plan.some(p => p.field !== 'cite_key')) { btn('Close', close2); host.appendChild(foot); return; }
+  if (!d.why.length) d.near = true;   // the same work, other details differ
   // v1.8.46: one question, yes / no / cancel (Raj). The ticks are folded away.
   const name = f => ({ source_type: 'type', article_number: 'article number', original_year: 'original year', event_title: 'event', event_place: 'event place', event_date: 'event dates', isbn: 'ISBN', cite_key: 'cite key', chapter_number: 'chapter number', publisher_place: 'place', oclc: 'OCLC number' }[f] || f);
   const both = l => l.filter(Boolean).join(' '), typed = t => t === 'journal' ? 'journal article' : t === 'chapter' ? 'book chapter' : t, rekey = d.plan.find(p => p.field === 'cite_key'), ver = S && S.from === 'Open Library' ? both([d.theirs.year, 'edition']) : both([d.theirs.year, d.theirs.source_type === 'other' ? '' : typed(d.theirs.source_type)]);
@@ -8938,7 +9039,7 @@ async function openDoiCheck(filename, data) {
   const gone = d.took.filter(p => p.tick).map(p => name(p.field) + ' ' + cut(p.value).slice(0, 40));
   const says = _el('div', 'font-size:11px;line-height:1.6;margin-top:4px');
   [['Yes', both([(d.book ? 'its book becomes the ' : 'it becomes the ') + (ver || (S ? S.from : 'DOI\u2019s')) + (ver ? '.' : ' version.'), d.plan.some(p => p.field === 'original_year' && p.new) ? 'Your year is kept as the original year.' : '', rekey ? 'Its cite key becomes @' + rekey.new + ', and @' + rekey.old + ' keeps working in Zettlr. Notes, keywords and connections stay.' : 'Cite key, notes, keywords and connections stay.', d.pdf ? 'So does the attached PDF; check it\u2019s this version.' : '', d.passages ? 'Copied passages keep their page numbers.' : ''])],
-   ['No', d.near ? 'your year stays ' + d.yours.year + ', and so does the ' + NUM + '. Only blanks are filled.' : 'the ' + NUM + ' comes out' + (gone.length ? ', and so does what came with it: ' + gone.join(', ') + '. The rest of yours stays.' : '. Yours stays as it is.')], ['Cancel', 'nothing changes.']]
+   ['No', d.near ? 'yours stays, and so does the ' + NUM + '. Only blanks are filled.' : 'the ' + NUM + ' comes out' + (gone.length ? ', and so does what came with it: ' + gone.join(', ') + '. The rest of yours stays.' : '. Yours stays as it is.')], ['Cancel', 'nothing changes.']]
     .forEach(([k, t]) => { const r = _el('div', ''); r.appendChild(_el('b', '', k + ': ')); r.appendChild(document.createTextNode(t)); says.appendChild(r); });
   host.appendChild(says);
   const save = async (action, box) => {

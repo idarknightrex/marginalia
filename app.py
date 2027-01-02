@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.54.0102-0121
+Marginalia — app.py  v1.8.56.0102-0239
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -118,7 +118,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.54.0102-0121"
+APP_VERSION = "1.8.56.0102-0239"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -489,7 +489,7 @@ pages: {_pages}
 publisher: {_publisher}
 verification_status: {data.get("verification_status", "surfaced")}
 reading_status: {data.get("reading_status", "unread")}
-physical_holding: {data.get("physical_holding", "none")}
+physical_holding: {_one_holding(data)}
 holding_location: {data.get("holding_location", "")}
 keywords: {keywords}
 {_extra_fm}needs_review: {str(data.get("needs_review", True)).lower()}
@@ -1448,6 +1448,61 @@ def _read_refs_light() -> list:
     return out
 
 
+HOLDINGS = ("none", "physical", "library-access", "open-access", "audiobook")
+_OPEN_HOST_RE = re.compile(r"arxiv\.org|files\.eric\.ed\.gov|ncbi\.nlm\.nih\.gov/(?:pmc/)?articles/PMC|zenodo\.org|osf\.io|doaj\.org|escholarship\.org|^10\.48550/", re.I)
+
+
+def _one_holding(ref: dict) -> str:
+    """v1.8.56: one of HOLDINGS (seeds: one-holding). PDF and Ebook said what
+    the file was, not how to get to it: open access when the link is to an
+    open archive, library access otherwise. The old Location line decides
+    when it names a shelf or an audiobook."""
+    hold = re.sub(r"[\s_]+", "-", str(ref.get("physical_holding") or "").strip().lower())
+    loc = str(ref.get("holding_location") or "").strip().lower()
+    if re.search(r"audio\s?-?book|\baudible\b", loc + " " + hold):
+        return "audiobook"
+    if hold == "physical" or (hold not in HOLDINGS[2:] and re.search(r"\b(?:office|home|shelf|bookshelf|bookcase|desk|hard ?copy|own copy|print copy)\b", loc)):
+        return "physical"
+    if hold in HOLDINGS and hold != "none":
+        return hold
+    if hold in ("pdf", "ebook", "e-book", "library", "online") or re.search(r"icloud|zotero|download|dropbox|drive|\bpdf\b|kindle|e-?book|library|university|campus|proxy|permalink|catalog|^https?://", loc):
+        return "open-access" if _OPEN_HOST_RE.search(str(ref.get("url_doi") or "")) or re.search(r"open.?access|\bweb\b", loc) else "library-access"
+    return "open-access" if re.search(r"open.?access|\bweb\b", loc) else "none"
+
+
+@app.route("/api/holdings", methods=["GET", "POST"])
+def holdings_simplify():
+    """GET: references whose Holding or Location is from the old lists, and what
+    each would become. POST {items: {file: holding}}: save those, through the
+    normal save, so the old words stay in the edit history."""
+    todo = {}
+    for r in read_all_references():
+        loc, hold = str(r.get("holding_location") or "").strip(), str(r.get("physical_holding") or "none").strip() or "none"
+        if loc or hold not in HOLDINGS:
+            new = _one_holding(r)
+            link = _clean_url(loc) if re.match(r"https?://", loc) and not str(r.get("url_doi") or "").strip() else ""
+            todo[r["_filename"]] = {"file": r["_filename"], "label": _ref_label(r), "was": hold, "location": loc, "new": new, "link": link or "", "unsure": new == "none" and bool(loc)}
+    if request.method == "GET":
+        return jsonify({"items": list(todo.values()), "choices": list(HOLDINGS)})
+    d = request.get_json(silent=True)
+    want = d.get("items") if isinstance(d, dict) else None
+    if not isinstance(want, dict) or not want:
+        return jsonify({"error": "Nothing to change"}), 400
+    saved, failed = 0, []
+    for f, v in want.items():
+        if f not in todo or v not in HOLDINGS:
+            failed.append(str(f)[:200])
+            continue
+        payload = {"physical_holding": v, "holding_location": "", "_source": "holding simplified", **({"url_doi": todo[f]["link"]} if todo[f]["link"] else {})}
+        with app.test_request_context(json=payload):
+            resp = update_reference(f)
+        if isinstance(resp, tuple) and resp[1] != 200:
+            failed.append(f)
+        else:
+            saved += 1
+    return jsonify({"saved": saved, "failed": failed})
+
+
 def _unique_key(key: str, existing: set) -> str:
     """Append a, b, c … until key is not in existing."""
     if key not in existing:
@@ -1855,9 +1910,10 @@ def read_all_references() -> list:
     # never picked up new rules. Cheap: regex checks over a few hundred refs.
     try:
         link_issues = _audit_cited_via(refs)
+        doi_issues = _doi_audit(refs)   # v1.8.56: a DOI for another work was only known in Audit tools (seeds: one-audit)
         _rank = {"critical": 3, "warning": 2, "noise": 1}
         for meta in refs:
-            iss = _audit_ref(meta) + link_issues.get(meta.get("_filename", ""), [])
+            iss = _audit_ref(meta) + link_issues.get(meta.get("_filename", ""), []) + doi_issues.get(meta.get("_filename", ""), [])
             w = max((_rank.get(i["severity"], 0) for i in iss), default=0)
             meta["audit_worst"]  = {3: "critical", 2: "warning", 1: "noise", 0: "clean"}[w]
             meta["audit_issues"] = json.dumps(iss)
@@ -2577,9 +2633,11 @@ def _lookup_crossref(doi: str) -> dict:
         orcids = "; ".join(f"{a.get('family','')}={str(a.get('ORCID')).rsplit('/', 1)[-1]}"
                            for a in authors_list if a.get("ORCID") and a.get("family"))
         year = ""
-        date_parts = msg.get("published-print", msg.get("published", msg.get("published-online", {})))
-        if date_parts and date_parts.get("date-parts"):
-            year = str(date_parts["date-parts"][0][0])
+        for _k in ("published-print", "published", "published-online", "issued"):   # v1.8.56: the first that has a year
+            _dp = ((msg.get(_k) or {}).get("date-parts") or [[None]])[0]
+            if _dp and _dp[0]:
+                year = str(_dp[0])
+                break
         type_map = {"journal-article": "journal", "book": "book", "book-chapter": "chapter",
                     "proceedings-article": "conference", "dissertation": "thesis",
                     "report": "report", "monograph": "book", "edited-book": "book",
@@ -2987,7 +3045,7 @@ def _audit_ref(ref: dict) -> list:
         flag("title", "warning", "contains control characters")
 
     # ── authors ───────────────────────────────────────────────────────────────
-    if not authors or authors.startswith("<!--"):
+    if (not authors or authors.startswith("<!--")) and not (stype in ("book", "edited book") and (ref.get("editors") or "").strip()):
         flag("authors", "critical", "missing")
     elif authors.strip().lower() in {"unknown", "et al", "et al.", "n/a", "-"}:
         flag("authors", "warning", f"placeholder value: \"{authors}\"")
@@ -3039,6 +3097,9 @@ def _audit_ref(ref: dict) -> list:
             flag("url_doi", "warning", "control characters in DOI/URL")
         elif url_doi.startswith("http") and len(url_doi) > 300:
             flag("url_doi", "noise", f"unusually long URL ({len(url_doi)} chars) — may be garbled")
+
+    if re.search(r"\bvol\b|\bno\.\s*\d|\((?:1[5-9]|20)\d\d\)", str(ref.get("pages") or ""), re.I):   # v1.8.56
+        flag("pages", "warning", "review: the pages field holds a volume, number or year")
 
     # ── general control-character sweep ───────────────────────────────────────
     for fld in ("keywords", "annotation", "abstract", "argument_connection", "user_notes", "connections"):
@@ -3347,7 +3408,7 @@ def _apa_part_acronymish(core: str) -> bool:
         return False
     if core == "I" or re.fullmatch(r"[A-Z]", core) and core != "A":
         return True
-    if re.fullmatch(r"[A-Z]s", core):
+    if re.fullmatch(r"[A-Z]s", core) and core not in ("As", "Is", "Us"):
         return True       # Rs, Cs (the four Cs)
     if re.fullmatch(r"(?:[A-Z]\.){2,}", core + ("" if core.endswith(".") else ".")):
         return True       # U.S. / U.K.
@@ -3545,6 +3606,9 @@ def _apa_sentence_case(text: str, ctx: dict) -> tuple:
         elif style == "sentence" and w[:1].isupper() and not start:
             new = w
             spans.append((o0, o0 + len(new)))
+        elif w[:1].isupper() and not start and re.match(r"\s+(?:[A-Z]\w+\s+)?\d+\b", t[m.end():]) and core.lower() in ("bill", "act", "order", "ministerial", "treaty", "article", "section", "regulation", "directive", "resolution"):
+            new = w   # v1.8.56: a numbered law is a name (Bill 27)
+            spans.append((o0, o0 + len(new)))
         elif w[:1].isupper() and not start and core in ctx.get("dict", ()):
             new = w
             spans.append((o0, o0 + len(new)))
@@ -3653,7 +3717,7 @@ def _apa_check(ref: dict, ctx: dict) -> list:
         add("title", "prints", "stray markup or double spaces in the title")
     a = g("authors")
     if re.search(r"\(eds?\.?\)", a, re.I):
-        add("authors", "prints", "an editor is stored as an author with \"(Ed.)\" — prints \"(Ed. ).\"; use Authors are editors")
+        add("authors", "prints", "an editor is stored as an author with \"(Ed.)\" — prints \"(Ed. ).\"; in Edit, move the name to Editors and leave Authors blank")
     if url and _APA_PROXY_RE.search(url):
         add("url_doi", "prints", "readers cannot open this link (library proxy, login or file host) — use the DOI or an open URL")
     pub = g("publisher")
@@ -3713,6 +3777,31 @@ def _apa_worst(issues: list) -> str:
     return max((i["severity"] for i in issues), key=lambda s: _APA_RANK.get(s, 0))
 
 
+_DUPE_MEMO = {"at": None, "out": {}}
+
+
+def _dupe_issues(refs: list) -> dict:
+    """{file: issues} for references that look like the same work. Worked out
+    again only when something it compares has changed (v1.8.56)."""
+    feats = [_dupe_features(r) for r in refs]
+    at = hash(tuple((r.get("_filename", ""), repr(f)) for r, f in zip(refs, feats)))
+    if _DUPE_MEMO["at"] != at:
+        out = {}
+        for i, a in enumerate(refs):
+            for j in range(i + 1, len(refs)):
+                res = _dupe_compare(feats[i], feats[j])
+                if res is None:
+                    continue
+                kind, reason = res
+                prefix = "possible duplicate" if kind == "duplicate" else "review: possible duplicate"
+                for x, y in ((a, refs[j]), (refs[j], a)):
+                    fx, fy = x.get("_filename", ""), y.get("_filename", "")
+                    out.setdefault(fx, []).append({"field": "library", "severity": "warning", "reason": f"{prefix} of {fy} ({reason})",
+                                                   **({"doi_why": ["shared"]} if "wrong DOI" in reason else {"dup": fy})})
+        _DUPE_MEMO.update(at=at, out=out)
+    return {k: [dict(i) for i in v] for k, v in _DUPE_MEMO["out"].items()}
+
+
 def _apa_annotate(refs: list) -> list:
     """Adds apa, apa_worst and cited_in to each ref dict (read time only)."""
     ctx = _apa_keep_context(refs)
@@ -3725,6 +3814,12 @@ def _apa_annotate(refs: list) -> list:
         r["apa"] = _apa_level(_apa_check(r, ctx), bool(c))
         r["apa_title"] = _apa_title_out(str(r.get("title") or ""), ctx)
         r["apa_worst"] = _apa_worst(r["apa"])
+    try:
+        dup = _dupe_issues(refs)   # so the audit buttons count what Audit tools counts
+    except Exception:
+        dup = {}
+    for r in refs:
+        r["dup_of"] = [i["reason"] for i in dup.get(r.get("_filename", ""), [])]
     return refs
 
 
@@ -3897,25 +3992,8 @@ def audit_references():
     # _is_likely_duplicate(rec, list) returns the first matching ref or None.
     # We call it with a single-element list so we get a precise pairwise signal.
     # Only flags pairs once; surfaces both members with a cross-reference.
-    feats = [_dupe_features(r) for r in all_refs]
-    for i, ref_a in enumerate(all_refs):
-        fa = ref_a.get("_filename", "")
-        for j in range(i + 1, len(all_refs)):
-            ref_b = all_refs[j]
-            fb = ref_b.get("_filename", "")
-            res = _dupe_compare(feats[i], feats[j])
-            if res is None:
-                continue
-            kind, reason = res
-            prefix = "possible duplicate" if kind == "duplicate" else "review: possible duplicate"
-            issue_map.setdefault(fa, []).append({
-                "field": "library", "severity": "warning",
-                "reason": f"{prefix} of {fb} ({reason})", **({"doi_why": ["shared"]} if "wrong DOI" in reason else {"dup": fb}),
-            })
-            issue_map.setdefault(fb, []).append({
-                "field": "library", "severity": "warning",
-                "reason": f"{prefix} of {fa} ({reason})", **({"doi_why": ["shared"]} if "wrong DOI" in reason else {"dup": fa}),
-            })
+    for fa, iss in _dupe_issues(all_refs).items():
+        issue_map.setdefault(fa, []).extend(iss)
 
     # ── Build results ──────────────────────────────────────────────────────
     ref_by_fname = {r.get("_filename", ""): r for r in all_refs}
@@ -5271,7 +5349,7 @@ def update_reference(ref_filename):
 
     # v1.8.46: a new key that came with new details (the DOI window, Fix). The
     # old one goes on exporting beside it, so documents that cite it still work.
-    if data.get("_keep_old_key") is True and data.get("cite_key"):
+    if data.get("_keep_old_key") is True and "cite_key" in data:   # v1.8.55: cleared counts too
         _was = _export_cite_key(dict(old_meta, _filename=ref_filename))[0]
         _is = _export_cite_key(dict(meta, _filename=ref_filename))[0]
         if _was != _is:
@@ -5319,6 +5397,38 @@ def update_reference(ref_filename):
     new_file = f"---\n{fm_lines}\n---\n{_body_start(body)}"
     filepath.write_text(new_file, encoding="utf-8")
     return jsonify({"status": "updated", "filename": ref_filename})
+
+
+@app.route("/api/references/<ref_filename>/cite-key", methods=["POST"])
+def cite_key_preview(ref_filename):
+    """v1.8.55, for the Edit form (seeds: key-in-sight). Writes nothing.
+    {cite_key, authors, year, title} as typed -> the key it exports under now,
+    the older ones that still work, and the key a save would give."""
+    ref = _ref_by_file(ref_filename)
+    if ref is None:
+        return jsonify({"error": "Reference not found"}), 404
+    d = request.get_json(silent=True)
+    d = d if isinstance(d, dict) else {}
+    t = {f: str(d.get(f) if d.get(f) is not None else ref.get(f) or "").strip()[:2000] for f in ("cite_key", "authors", "year", "title")}
+    now, source = _export_cite_key(ref)
+    stored, typed, mine = str(ref.get("cite_key") or "").strip(), t["cite_key"], _aliases(ref)
+    others = _existing_cite_keys() - {now} - set(mine)
+    new, taken = now, ""
+    if typed != stored:
+        if typed:
+            legal = _legal_cite_key(typed) or "unknown"
+            new = _export_cite_key({"cite_key": _unique_key(legal, others)})[0]
+            if legal in others:
+                who = next((r for r in _read_refs_light() if legal == _export_cite_key(r)[0] or legal in _aliases(r)), {})
+                taken = f"{who.get('authors', '')[:60]} ({who.get('year', '')}) {who.get('title', '')[:80]}".strip() if who else "another reference"
+        else:
+            new = _export_cite_key({"cite_key": _generate_cite_key(t["authors"], t["year"], t["title"], others)})[0]
+    out = {"now": now, "source": source, "also": [k for k in mine if k not in (now, new)], "new": new, "typed": typed, "taken": taken,
+           "keeps": new == now or _aliases({"cite_key_aliases": now}) == [now], "suggest": ""}
+    settled = str(ref.get("key_year_ok") or "") == "true" and all(t[f] == str(ref.get(f) or "").strip() for f in ("authors", "year"))
+    if new == now and not settled:   # the year or first author no longer fits the key
+        out["suggest"] = _rekey(ref, {f: t[f] for f in ("authors", "year", "title") if t[f]})
+    return jsonify(out)
 
 
 @app.route("/api/references/<ref_filename>", methods=["DELETE"])
@@ -8379,10 +8489,10 @@ def enrich_doi_refetch(ref_filename):
         _doi_remember({_nd: result})
         if not _doi_is_ok(meta, _nd):
             _ref = _ref_by_file(ref_filename) or dict(meta)
-            _near = not _doi_why(_ref, result) and not force and _year_off(_ref, result)   # v1.8.53
+            _near = [] if force or _doi_why(_ref, result) else _small_why(_ref, result)   # v1.8.53, title v1.8.56
             if _near or _doi_why(_ref, result):
                 if data.get("confirm") is not True:
-                    return jsonify({"status": "mismatch", **_doi_payload(_ref, result, _nd), **({"why": ["year"], "near": True} if _near else {})}), 409
+                    return jsonify({"status": "mismatch", **_doi_payload(_ref, result, _nd), **({"why": _near, "near": True} if _near else {})}), 409
                 meta["doi_ok"] = _nd
                 if "doi_ok" not in meta_keys:
                     meta_keys.append("doi_ok")
@@ -8394,7 +8504,7 @@ def enrich_doi_refetch(ref_filename):
 
     # Fields that update on force OR when blank
     refetch_fields = {
-        "title": _decode_entities(result.get("title", "") or ""),
+        "title": _decode_entities(_full_title(result)),
         "authors": result.get("authors", ""),
         "year": result.get("year", ""),
         "journal": _decode_entities(result.get("journal", "") or ""),
@@ -8447,7 +8557,12 @@ def enrich_doi_refetch(ref_filename):
             updated_fields.append("url_doi")
 
     _kept = (f"Your year stays {meta.get('year')}; the record says {result.get('year')}." if _year_off(meta, result) else "")   # v1.8.53: never silently
-    _say = {"kept": _kept, "notes": _words["notes"], "offers": _words["offers"]}
+    _kept += ((" " if _kept else "") + f"Your title stays; the record says \u201c{_full_title(result)[:200]}\u201d.") if _title_off(meta, result) else ""
+    _diff = [] if force else _differs_note(meta, result)
+    if "isbn" in _diff:
+        _diff.remove("isbn")
+        _kept += (" " if _kept else "") + f"Your ISBN stays; the record lists {_isbn13(result['isbn']) or result['isbn']}. Print and ebook each have their own, so both can be right."
+    _say = {"kept": _kept, "differs": _diff, "notes": _words["notes"], "offers": _words["offers"]}
     if not updated_fields and not _words["save"]:
         return jsonify({"status": "no_changes", "file": filepath.name, "message": "All fields already populated", **_say})
 
@@ -8559,8 +8674,7 @@ def scan_pdf_folder():
             "source_type":       "other",
             "url_doi":           "",
             "verification_status": "surfaced",
-            "physical_holding":  "pdf",
-            "holding_location":  str(pdf_path),
+            "physical_holding":  "none",
             "annotation":        text_extracted[:500] if text_extracted else "<!-- Scanned PDF — run Gemma OCR to extract content -->",
             "tags":              "pdf-import",
         }
@@ -9641,7 +9755,7 @@ def _run_fixers(ref: dict, vocab: set = None, network: bool = True) -> list:
             f"CrossRef joined the city to the name (\"{_pub}\").")
     if re.search(r"\(eds?\.?\)", ref.get("authors") or "", re.I):
         add("authors", "set", re.sub(r"\s*\(eds?\.?\)", "", ref.get("authors") or "", flags=re.I).strip(), "rule: editor marker", False,
-            "\"(Ed.)\" in the author field prints as \"(Ed. ).\". Remove it here, then tick Authors are editors in Edit.")
+            "\"(Ed.)\" in the author field prints as \"(Ed. ).\". Remove it here, then in Edit move the name to Editors and leave Authors blank.")
     # v1.8.32: a book with an ISBN and no publisher gets the edition's
     # publisher from Open Library (148 books had none on Dec 12).
     _pub_proposed = False
@@ -9990,6 +10104,19 @@ def _fix_ref(ref: dict, vocab: set = None) -> dict:
     return entry
 
 
+def _still_open(ref: dict, p: dict) -> bool:
+    """v1.8.56: a proposal made for a value that has changed since is settled."""
+    f, flat = str(p.get("field") or ""), lambda v: re.sub(r"\s+", " ", str(v or "")).strip()
+    if p.get("kind") in ("set", "choose", "pick") and f and not f.startswith("_") and f in ref:
+        now = flat(ref.get(f))
+        return now == flat(p.get("current")) and not (p["kind"] == "set" and p.get("proposed") and now == flat(p["proposed"]) and not p.get("also") and not p.get("append"))
+    if p.get("kind") in ("set", "choose", "pick") and f and not f.startswith("_"):
+        return not flat(p.get("current"))   # the field is gone: open only if it was blank then
+    if p.get("kind") == "action":
+        return not {"find_doi": _norm_doi(str(ref.get("url_doi") or "")), "find_isbn": ref.get("isbn")}.get(str(p.get("proposed")))
+    return True
+
+
 def _pending(entry: dict) -> int:
     return sum(1 for p in entry.get("proposals", []) if p.get("kind") in ("set", "choose", "pick"))
 
@@ -10007,15 +10134,20 @@ def fix_ref(ref_filename):
 
 @app.route("/api/pen", methods=["GET"])
 def pen_list():
-    items = []
+    items, refs = [], None
     for p in sorted(PEN_DIR.glob("*.json")):
         try:
             e = json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             continue
-        if not (REFERENCES_DIR / e.get("ref", "")).exists():
+        if not e.get("proposals"):
             continue
-        if e.get("proposals"):
+        if refs is None:
+            refs = {r["_filename"]: r for r in read_all_references()}
+        if e.get("ref", "") not in refs:
+            continue
+        e["proposals"] = [q for q in e["proposals"] if _still_open(refs[e["ref"]], q)]
+        if _pending(e):
             e["pending"] = _pending(e)
             items.append(e)
     items.sort(key=lambda e: (-e["pending"], e.get("title", "").lower()))
@@ -10200,7 +10332,7 @@ def fix_batch():
 # title, authors and year are compared first; the researcher decides. What each
 # DOI is registered for is kept in canonical/profile, so the audit can list
 # mismatches without looking them up again. seeds: doi-check
-_DOI_REC_FIELDS = ("title", "authors", "editors", "year", "source_type", "journal", "volume", "issue", "pages", "publisher",
+_DOI_REC_FIELDS = ("title", "subtitle", "authors", "editors", "year", "source_type", "journal", "volume", "issue", "pages", "publisher",
                    "isbn", "article_number", "event_title", "event_place", "event_date", "author_orcids", "abstract")
 _DOI_STORE_LOCK = threading.Lock()
 _DOI_CHECK = {"running": False, "done": 0, "total": 0}
@@ -10209,10 +10341,19 @@ _TITLE_SMALL = {"a", "an", "and", "the", "of", "in", "on", "for", "to", "with", 
 _NO_AUTHOR_RE = re.compile(r"\b(tbc|tbd|unknown|anon|anonymous|n\.?d)\b", re.I)
 
 
+_DOI_REC_MEMO = {"at": None, "recs": {}}
+
+
 def _doi_records() -> dict:
+    """What the DOIs are registered for. Read again only when the file changed."""
+    p = PROFILE_DIR / "doi_records.json"
     try:
-        d = json.loads((PROFILE_DIR / "doi_records.json").read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
+        st = p.stat()
+        at = (str(p), st.st_mtime_ns, st.st_size)
+        if _DOI_REC_MEMO["at"] != at:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            _DOI_REC_MEMO.update(recs=d if isinstance(d, dict) else {}, at=at)
+        return dict(_DOI_REC_MEMO["recs"])
     except (OSError, ValueError):
         return {}
 
@@ -10280,7 +10421,34 @@ def _year_off(ref: dict, rec: dict) -> bool:
     books, because that doesn't make it another work; but Enrich used to skip
     such a year without a word. It now asks. The audit still ignores it."""
     y, ry = str(ref.get("year") or "").strip()[:4], str(rec.get("year") or "").strip()[:4]
-    return y.isdigit() and ry.isdigit() and y != ry and str(ref.get("original_year") or "").strip()[:4] != ry
+    return ry.isdigit() and bool(y) and y != ry and str(ref.get("original_year") or "").strip()[:4] != ry   # "n.d." differs too (v1.8.56)
+
+
+def _full_title(rec: dict) -> str:
+    t, sub = str(rec.get("title") or "").strip(), str(rec.get("subtitle") or "").strip()
+    return t if not t or not sub or " ".join(_plain_words(sub)) in " ".join(_plain_words(t)) else t + (" " if t[-1:] in "?!:" else ": ") + sub
+
+
+def _title_off(ref: dict, rec: dict) -> bool:
+    """v1.8.56: the same work, but the record's title has words yours doesn't
+    (a subtitle, mostly). Enrich used to leave that without a word."""
+    w = lambda t: [x for x in _plain_words(str(t or "").replace("&", " and "))]
+    ours, full = w(ref.get("title")), w(_full_title(rec))
+    if not ours or not full or str(ref.get("source_type") or "").lower() == "chapter" and str(rec.get("source_type") or "") == "book":
+        return False
+    return ours != full and ours[:len(full)] != full
+
+
+def _small_why(ref: dict, rec: dict) -> list:
+    """Same work, different details: what Enrich asks about."""
+    return [k for k, off in (("title", _title_off(ref, rec)), ("year", _year_off(ref, rec))) if off]
+
+
+def _differs_note(ref: dict, rec: dict) -> list:
+    """[(field, yours, theirs)] that Enrich leaves as yours and says so."""
+    flat = lambda v: " ".join(x for x in _plain_words(str(v or "").replace("&", " and ")) if x != "the")
+    return [f for f in ("journal", "volume", "issue", "pages", "publisher", "editors", "isbn") if flat(ref.get(f)) and flat(rec.get(f)) and
+            ((_isbn13(ref[f]) or flat(ref[f])) != (_isbn13(rec[f]) or flat(rec[f])) if f == "isbn" else flat(ref[f]) != flat(rec[f]))]
 
 
 def _doi_is_ok(ref: dict, doi: str) -> bool:
@@ -10305,9 +10473,7 @@ def _doi_version_plan(ref: dict, rec: dict) -> list:
     flat = lambda v: re.sub(r"[\s\u2013\u2014-]+", " ", str(v or "")).strip().casefold()
     plain = lambda v: re.sub(r"\s+", " ", re.sub(r"</?[a-zA-Z][^<>]{0,80}>", "", str(v or ""))).strip()
     new = {f: plain(rec.get(f)) for f in _VERSION_FIELDS if f != "original_year"}
-    sub = plain(rec.get("subtitle"))
-    if new["title"] and sub and flat(sub) not in flat(new["title"]):
-        new["title"] = new["title"].rstrip(" :") + ": " + sub
+    new["title"] = plain(_full_title(rec))
     for f in ("authors", "editors"):
         new[f] = _normalise_author_tokens(new[f]) if new[f] else ""
     kind, ours = new["source_type"], str(ref.get("source_type") or "").strip()
@@ -10332,6 +10498,8 @@ def _doi_version_plan(ref: dict, rec: dict) -> list:
             row["tick"], row["note"] = False, "yours has a subtitle the DOI's record leaves out"
         elif f == "title" and val.isupper() and not old.isupper():
             row["tick"], row["note"] = False, "the DOI's record is all capitals"
+        elif f == "isbn" and old and not other:
+            row["tick"], row["note"] = False, "print and ebook each have their own; keep the one you read"
         rows.append(row)
     key = _rekey(ref, {r["field"]: r["new"] for r in rows if r["tick"]})
     if key:
@@ -10357,7 +10525,7 @@ def _doi_payload(ref: dict, rec: dict, doi: str, src_re: str = r"crossref|openal
     if str(ref.get("keywords") or "").strip() and src("keywords_source"):
         took.append({"field": "keywords", "value": str(ref["keywords"]), "tick": False, "note": "fetched with a DOI; tick if they are about the other work"})
     g = lambda r: {k: str(r.get(k) or "") for k in ("title", "authors", "editors", "year", "journal", "source_type", "publisher")}
-    return {"doi": doi, "why": _doi_why(ref, rec), "ok": _doi_is_ok(ref, doi), "yours": g(ref), "theirs": g(rec), "took": took,
+    return {"doi": doi, "why": _doi_why(ref, rec), "ok": _doi_is_ok(ref, doi), "yours": g(ref), "theirs": dict(g(rec), title=_full_title(rec)), "took": took,
             "plan": _doi_version_plan(ref, rec), "pdf": bool(str(ref.get("pdf_file") or "").strip()), "passages": len(ref.get("source_passages") or [])}
 
 
@@ -10410,12 +10578,12 @@ def _doi_check_worker(dois: list):
         _DOI_CHECK["running"] = False
 
 
-def _doi_check_start(refs: list, again: bool = False) -> bool:
+def _doi_check_start(refs: list, again: bool = False, new_only: bool = False) -> bool:
     """Look up, in the background, the DOIs not looked up yet."""
     with _DOI_CHECK_LOCK:
         if _DOI_CHECK["running"]:
             return False
-        have = {} if again else {k for k, v in _doi_records().items() if not v.get("error")}
+        have = set() if again else {k for k, v in _doi_records().items() if new_only or not v.get("error")}
         todo = [d for d in dict.fromkeys(_norm_doi(r.get("url_doi") or "") for r in refs) if d and d not in have]
         _DOI_CHECK.update({"running": bool(todo), "done": 0, "total": len(todo)})
         if todo:
@@ -10428,11 +10596,13 @@ def doi_check_all():
     """POST: look up every stored DOI in the background. GET: progress and the
     ones that may be for another work. Changes no reference."""
     refs = read_all_references()
-    if request.method == "POST" and not _doi_check_start(refs, bool((request.get_json(silent=True) or {}).get("again"))):
+    _b = request.get_json(silent=True)
+    _b = _b if isinstance(_b, dict) else {}
+    if request.method == "POST" and not _doi_check_start(refs, bool(_b.get("again")), bool(_b.get("new_only"))):
         return jsonify({"error": "already running", **_DOI_CHECK}), 409
     recs, bad = _doi_records(), _doi_audit(refs)
     dois = [_norm_doi(r.get("url_doi") or "") for r in refs]
-    return jsonify({**_DOI_CHECK, "dois": sum(1 for d in dois if d), "known": sum(1 for d in dois if d and not (recs.get(d) or {"error": 1}).get("error")),
+    return jsonify({**_DOI_CHECK, "dois": sum(1 for d in dois if d), "unseen": len({d for d in dois if d and d not in recs}), "known": sum(1 for d in dois if d and not (recs.get(d) or {"error": 1}).get("error")),
                     "failed": sum(1 for d in dois if d and "not registered" not in (recs.get(d) or {}).get("error", "not registered")),
                     "found": [{"file": r["_filename"], "label": _ref_label(r), "reason": bad[r["_filename"]][0]["reason"], "wrong": bool(bad[r["_filename"]][0].get("doi_why"))}
                               for r in refs if r["_filename"] in bad]})
@@ -10772,8 +10942,8 @@ def _enrich_by(ref: dict, kind: str, d: dict):
         if rec.get("_error") and act != "clear":
             return jsonify({"error": "Nothing was changed: " + rec["_error"]}), 502
     why = [] if not rec or rec.get("_error") else _book_why(ref, rec) if books else _doi_why(ref, rec)
-    near = not why and bool(rec) and not rec.get("_error") and _year_off(ref, rec)
-    why = ["year"] if near else why
+    small = [] if why or not rec or rec.get("_error") else (["year"] if _year_off(ref, rec) else []) if books else _small_why(ref, rec)
+    near, why = bool(small), small or why
     src_re = {"eric": "eric", "isbn": "open library", "oclc": "open library"}.get(kind, r"crossref|openalex|doi\.org|arxiv|pubmed")
     side = _doi_payload(ref, rec, num, src_re) if rec and not rec.get("_error") else {"took": [], "plan": []}
     plan = _book_plan(ref, rec, why) if books and why is not None and rec and not rec.get("_error") else side["plan"]
@@ -11536,7 +11706,7 @@ def attach_ref_pdf(ref_filename):
     """Store a PDF of the source with the reference (multipart "file").
 
     Saved in canonical/attachments (backed up, never in git); the ref gets
-    pdf_file + pdf_sha256, and Holding becomes "pdf" when it was unset.
+    pdf_file + pdf_sha256. Holding says where you read it, so it is left alone.
     Replacing a PDF keeps the old file in attachments (nothing deleted).
     """
     ref = _ref_by_file(ref_filename)
@@ -11550,8 +11720,6 @@ def attach_ref_pdf(ref_filename):
         return jsonify({"error": "That file is not a PDF"}), 400
     name, sha = _save_attachment(data, f.filename or "source.pdf")
     payload = {"pdf_file": name, "pdf_sha256": sha, "_source": "researcher"}
-    if (ref.get("physical_holding") or "none").strip().lower() in ("", "none"):
-        payload["physical_holding"] = "pdf"
     with app.test_request_context(json=payload):
         resp = update_reference(ref_filename)
     if isinstance(resp, tuple) and resp[1] != 200:
