@@ -243,3 +243,5 @@ main { max-width: 900px; margin: 0 auto; padding: 20px; }
   0%, 100% { opacity: 1; }
   50%       { opacity: 0.2; }
 }
+/* v1.8.52: a tick sits beside its words */
+.edit-field input[type="checkbox"], .edit-field input[type="radio"] { width: auto; padding: 0; vertical-align: middle; }

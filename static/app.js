@@ -1284,6 +1284,9 @@ function renderRefs() {
         cardAuditReasons.style.cssText = 'font-family:monospace;font-size:9px;color:' + (AUDIT_COLORS[aw] || '#888') + ';margin-top:4px;line-height:1.5';
         const short = r => r.replace(/^review: /, '').split(' — ')[0];
         cardAuditReasons.textContent = '◆ ' + shown.slice(0, 3).map(i => short(i.reason)).join(' · ') + (shown.length > 3 ? ' · +' + (shown.length - 3) + ' more (hover the badge)' : '');
+        if (shown.some(i => /^no identifier/.test(i.reason))) {   // v1.8.52: was only on the audit list
+          const nb = _el('button', 'font-size:9px;padding:0 5px;margin-left:6px', 'None exists'); nb.className = 'ref-action'; nb.title = 'Records that this work has no DOI, ISBN or other number. The warning stops'; nb.onclick = e => { e.stopPropagation(); markNoId(ref._filename, nb); }; cardAuditReasons.appendChild(nb);
+        }
       }
     }
     // v1.8.31: APA 7 chip. Quiet (grey) until a Writing file cites the ref,
@@ -1682,7 +1685,7 @@ async function checkDuplicates() {
       resultEl.className = 'import-result ' + (isPlaintextWarning ? 'warning' : 'error');
       resultEl.style.display = 'block';
       resultEl.textContent = isPlaintextWarning
-        ? 'Plain text import uses AI parsing — duplicate check runs after import. Use Library Audit in References to review.'
+        ? 'Plain text import uses AI parsing — duplicate check runs after import. Use Audit tools in References to review.'
         : 'Error: ' + data.error;
     } else if (!data.duplicates || data.duplicates.length === 0) {
       resultEl.className = 'import-result success'; resultEl.style.display = 'block';
@@ -1742,13 +1745,16 @@ function escHtml(s) {
 let _auditData = [];
 let _auditSev  = 'all';
 
-function toggleAuditBar() {
-  const expanded = document.getElementById('audit-expanded');
-  const chevron  = document.getElementById('audit-bar-chevron');
-  if (!expanded) return;
-  const open = expanded.style.display !== 'none';
-  expanded.style.display = open ? 'none' : 'block';
-  if (chevron) chevron.innerHTML = open ? '&#9660;' : '&#9650;';
+function toggleAuditTools() {
+  const p = document.getElementById('audit-panel'), open = p.style.display === 'none';
+  p.style.display = open ? '' : 'none';
+  if (open && !_auditShown) runLibraryAudit();
+}
+
+async function markNoId(f, b) {
+  b.disabled = true;
+  try { const r = await fetch('/api/references/' + encodeURIComponent(f), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ doi_none: 'true', _source: 'researcher' }) }); if (!r.ok) throw new Error((await r.json()).error || 'not saved'); await loadReferences(); }
+  catch (e) { b.disabled = false; alert('Not saved: ' + e.message); }
 }
 
 function setAuditSev(btn) {
@@ -1785,10 +1791,6 @@ async function runLibraryAudit(quiet) {
     const res  = await fetch('/api/references/audit?limit=500');
     const data = await res.json();
     // Auto-expand the bar to show results
-    const expanded = document.getElementById('audit-expanded');
-    const chevron  = document.getElementById('audit-bar-chevron');
-    if (expanded && !quiet) { expanded.style.display = 'block'; }
-    if (chevron && !quiet)  { chevron.innerHTML = '&#9650;'; }
     if (data.error) {
       if (quiet) return;
       result.innerHTML = '<div style="color:#c84b4b;font-family:monospace;font-size:11px">Error: ' + escHtml(data.error) + '</div>';
@@ -1812,7 +1814,7 @@ async function runLibraryAudit(quiet) {
     if (quiet) return;
     result.innerHTML = '<div style="color:#c84b4b;font-family:monospace;font-size:11px">Scan failed: ' + escHtml(e.message) + '</div>';
   }
-  if (!quiet) { btn.textContent = 'Run'; btn.disabled = false; }
+  if (!quiet) { btn.textContent = 'Refresh'; btn.disabled = false; }
 }
 
 // v1.8.36: keywords too broad to tell sources apart
@@ -1924,11 +1926,7 @@ function renderAuditTable() {
     const f = tr.dataset.ref, edit = () => { const ref = (allRefs || []).find(x => x._filename === f); if (ref) openEditModal(ref); else auditOpenRef(f, ''); };
     tr.onclick = e => { if (!e.target.closest('button,a') && !String(window.getSelection())) edit(); };
     tr.querySelector('[data-edit]').onclick = edit; tr.querySelector('[data-fix]').onclick = () => openFix(f);
-    tr.querySelectorAll('[data-noid]').forEach(b => { b.onclick = async () => {   // v1.8.49
-      b.disabled = true;
-      try { const r = await fetch('/api/references/' + encodeURIComponent(f), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ doi_none: 'true', _source: 'researcher' }) }); if (!r.ok) throw new Error((await r.json()).error || 'not saved'); await loadReferences(); }
-      catch (e) { b.disabled = false; alert('Not saved: ' + e.message); }
-    }; });
+    tr.querySelectorAll('[data-noid]').forEach(b => { b.onclick = () => markNoId(f, b); });
   });
   result.querySelectorAll('[data-merge]').forEach(b => { b.onclick = () => openMerge(b.dataset.merge, b.dataset.with); });
   result.querySelectorAll('[data-doi]').forEach(b => { b.onclick = () => openDoiCheck(b.dataset.doi); });
@@ -1976,17 +1974,33 @@ function showImportResult(el, data) {
   }
   el.style.whiteSpace = 'pre-wrap';
   el.textContent = msg;
+  // v1.8.52: one you already have can still take what it lacks
+  const N = { journal: 'book title / journal', chapter_number: 'chapter number', publisher_place: 'place of publication', url_doi: 'link', article_number: 'article number', original_year: 'original year', event_title: 'conference', event_place: 'conference place', event_date: 'conference dates', imported_notes: 'imported note', isbn: 'ISBN', oclc: 'OCLC number' };
+  (data.have || []).forEach(x => {
+    const row = _el('div', 'white-space:normal;margin-top:10px;border-top:1px solid var(--border);padding-top:8px'), keys = Object.keys(x.fields);
+    row.appendChild(_el('div', 'font-weight:bold', 'You already have \u201c' + x.title + '\u201d. It is missing:'));
+    keys.forEach(k => row.appendChild(_el('div', 'padding-left:10px', (N[k] || k) + ': ' + String(x.fields[k]).slice(0, 160))));
+    const b = _el('button', 'font-size:11px;margin-top:6px', keys.length > 1 ? 'Fill these in' : 'Fill it in'); b.className = 'btn-secondary';
+    b.onclick = async () => {
+      b.disabled = true;
+      try { const r = await fetch('/api/references/' + encodeURIComponent(x.file), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...x.fields, ...(x.fields.keywords ? { _keywords_source: 'file' } : {}), _source: x.source }) }); if (!r.ok) throw new Error((await r.json()).error || 'not saved'); b.textContent = '\u2713 Filled in'; loadReferences(); }
+      catch (e) { b.disabled = false; alert('Not saved: ' + e.message); }
+    };
+    row.appendChild(b); el.appendChild(row);
+  });
 }
 
 
 // ── Add Reference Panel ───────────────────────────────────────────────────
-function openAddPanel()  { document.getElementById('add-ref-panel').classList.add('open'); updateTypeFields('ref'); fillCiteKeySuggestions(); attachRefPicker('ref-cited-via'); }
+function openAddPanel()  { _formAll.ref = false; document.getElementById('add-ref-panel').classList.add('open'); updateTypeFields('ref'); fillCiteKeySuggestions(); attachRefPicker('ref-cited-via'); }
 function closeAddPanel() { document.getElementById('add-ref-panel').classList.remove('open'); }
 function updateStatus() {
   document.getElementById('ref-status').value =
     ['physical','pdf','ebook','library-access','open-access'].includes(document.getElementById('ref-holding').value)
       ? 'located' : 'surfaced';
 }
+const _ADD_FIELDS = [['ref-journal', 'journal'], ['ref-volume', 'volume'], ['ref-issue', 'issue'], ['ref-pages', 'pages'], ['ref-publisher', 'publisher'], ['ref-publisher-place', 'publisher_place'],
+  ['ref-editors', 'editors'], ['ref-edition', 'edition'], ['ref-chapter-number', 'chapter_number'], ['ref-event-title', 'event_title'], ['ref-event-place', 'event_place'], ['ref-event-date', 'event_date'], ['ref-translator', 'translator'], ['ref-original-year', 'original_year']];
 async function saveReference() {
   const data = {
     title: document.getElementById('ref-title').value,
@@ -2006,11 +2020,14 @@ async function saveReference() {
     cited_via: document.getElementById('ref-cited-via')?.value.trim() || '',
     isbn: document.getElementById('ref-isbn')?.value.trim() || '',
   };
+  // v1.8.52: only what is on the form for this type is saved
+  _ADD_FIELDS.forEach(([id, k]) => { const el = document.getElementById(id); if (el && el.offsetParent !== null) data[k] = el.value.trim(); });
   // Typed by the researcher: human tier (provenance tiers, Dec 2)
   if ((data.themes || '').trim()) data.keywords_source = 'human';
   if (!data.title || !data.authors || !data.year) { alert('Title, Authors, and Year are required.'); return; }
   await fetch('/api/references', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(data) });
   closeAddPanel();
+  _ADD_FIELDS.forEach(([id]) => { const el = document.getElementById(id); if (el) el.value = ''; });
   loadReferences();
 }
 
@@ -2103,27 +2120,49 @@ function wrapAuthorInstitution(inputId) {
   el.focus();
 }
 
-// v1.8.21: genre is shown for theses and reports; Issue reads "Report no."
-// for reports (the value is still stored in `issue`).
+// v1.8.52: the form shows what the type needs (Raj). `use` always shows, `rare`
+// shows when it holds something, anything else that is filled is named in one
+// line with a way to see it. Hiding never clears a value. seeds: type-form
+const _FORM_FIELDS = { journal: ['journal', 'container'], volume: ['volume', 'volume'], issue: ['issue', 'issue'], pages: ['pages', 'pages'], publisher: ['publisher', 'publisher'],
+  place: ['publisher-place', 'place of publication'], edition: ['edition', 'edition'], chapter: ['chapter-number', 'chapter number'], editors: ['editors', 'editors', 'editors-row'],
+  isbn: ['isbn', 'ISBN', 'isbn-row'], genre: ['genre', 'genre', 'genre-row'], accessed: ['accessed', 'accessed', 'accessed-row'], artno: ['article-number', 'article number', 'artno-row'],
+  orig: ['original-year', 'original year', 'orig-row'], translator: ['translator', 'translators', 'translator-row'], oclc: ['oclc', 'OCLC number', 'oclc-row'], event: ['event-title', 'conference', 'event-row'], aae: ['authors-are-editors', 'edited book', 'aae-row'], eric: ['eric', 'ERIC number', 'eric-row'] };
+const _FORM = {
+  journal: { as: 'a journal article', use: 'journal volume issue pages artno eric', rare: 'translator oclc orig accessed', journal: 'Journal' },
+  book: { as: 'a book', use: 'publisher edition isbn orig aae', rare: 'oclc translator volume editors place accessed eric genre' },
+  chapter: { as: 'a chapter', use: 'journal editors pages chapter edition publisher isbn', rare: 'translator oclc volume place orig accessed eric', journal: 'Book title' },
+  'conference paper': { as: 'a conference paper', use: 'journal editors pages publisher event', rare: 'volume issue artno isbn place eric accessed', journal: 'Proceedings title' },
+  'conference presentation': { as: 'a presentation', use: 'event', rare: 'genre eric accessed publisher' },
+  thesis: { as: 'a thesis', use: 'genre publisher', rare: 'translator oclc eric accessed place', publisher: 'University' },
+  report: { as: 'a report', use: 'genre publisher issue eric', rare: 'translator oclc pages isbn editors edition place accessed volume', publisher: 'Issuing organization', issue: 'Report no.' },
+  web: { as: 'a web page', use: 'journal accessed', rare: 'translator oclc publisher genre', journal: 'Website name' },
+  dataset: { as: 'a dataset', use: 'publisher', rare: 'edition genre accessed', publisher: 'Repository' },
+  preprint: { as: 'a preprint', use: 'journal', rare: 'volume issue pages publisher accessed', journal: 'Archive (arXiv, PsyArXiv)' },
+  essay: { as: 'an essay', use: 'journal volume issue pages publisher orig', rare: 'translator oclc editors edition isbn place accessed eric chapter', journal: 'Magazine, journal or collection' },
+};
+_FORM['journal article'] = _FORM.journal; _FORM.conference = _FORM['conference paper']; _FORM.keynote = _FORM.talk = _FORM.poster = _FORM['conference presentation'];
+const _formAll = { edit: false, ref: false };
 function updateTypeFields(prefix) {
-  const type = document.getElementById(prefix + '-type')?.value || '';
-  const row  = document.getElementById(prefix + '-genre-row');
-  if (row) row.style.display = (type === 'thesis' || type === 'report') ? '' : 'none';
-  const ir = document.getElementById(prefix + '-isbn-row');
-  if (ir) ir.style.display = (type === 'book' || type === 'chapter' || (document.getElementById(prefix + '-isbn')?.value || '')) ? '' : 'none';
-  const acc = document.getElementById(prefix + '-accessed-row');
-  if (acc) acc.style.display = (type === 'web' || (document.getElementById(prefix + '-accessed')?.value || '')) ? '' : 'none';
-  const lbl = document.getElementById(prefix + '-issue-label');
-  if (lbl) lbl.textContent = type === 'report' ? 'Report no.' : 'Issue';
-  // v1.8.31: APA 7 elements, by type (always shown when already filled)
-  const val = id => (document.getElementById(prefix + '-' + id)?.value || '').trim();
-  const show = (id, on) => { const r = document.getElementById(prefix + '-' + id); if (r) r.style.display = on ? '' : 'none'; };
-  const conf = ['conference', 'conference paper', 'conference presentation', 'keynote', 'talk', 'poster'].includes(type);
-  show('editors-row', ['chapter', 'conference', 'conference paper'].includes(type) || !!val('editors'));
-  show('event-row', conf || !!(val('event-title') || val('event-place') || val('event-date')));
-  show('artno-row', ['journal', 'journal article'].includes(type) || !!val('article-number'));
-  show('orig-row', ['book', 'chapter', 'essay', 'other'].includes(type) || !!val('original-year'));
-  show('aae-row', type === 'book' || !!document.getElementById(prefix + '-authors-are-editors')?.checked);
+  const $ = id => document.getElementById(prefix + '-' + id), f = _FORM[$('type')?.value || ''], all = _formAll[prefix] || !f;
+  const use = f ? f.use.split(' ') : [], rare = f ? f.rare.split(' ') : [], left = [], rows = new Set();
+  Object.entries(_FORM_FIELDS).forEach(([k, [id, label, row]]) => {
+    const el = $(id); if (!el) return;
+    const box = row ? $(row) : el.parentElement; if (!box) return;
+    const full = k === 'event' ? ['event-title', 'event-place', 'event-date'].some(x => ($(x)?.value || '').trim()) : el.type === 'checkbox' ? el.checked : !!el.value.trim();
+    // a translator is asked for as soon as there is an original year
+    const on = all || use.includes(k) || (rare.includes(k) && full) || (k === 'translator' && !!($('original-year')?.value || '').trim());
+    box.style.display = on ? (k === 'eric' ? 'flex' : k === 'aae' ? 'block' : '') : 'none';
+    if (!on && full) left.push(k === 'journal' ? 'journal / venue' : label);
+    if (!row || k === 'artno' || k === 'orig') rows.add(box.parentElement);
+  });
+  rows.forEach(r => { r.style.display = [...r.children].some(c => c.style.display !== 'none') ? (r.classList.contains('field-row') ? '' : 'flex') : 'none'; });
+  const name = (id, t) => { const l = $(id + '-label'); if (l) l.textContent = t; };
+  name('journal', (f && f.journal) || 'Journal / Venue'); name('publisher', (f && f.publisher) || 'Publisher'); name('issue', (f && f.issue) || 'Issue');
+  const note = $('type-note'); if (!note) return;
+  note.textContent = ''; if (!f) return;
+  const say = all ? 'Showing every field. ' : 'Showing what ' + f.as + ' needs. ' + (left.length ? 'Also stored, not used for ' + f.as + ': ' + left.join(', ') + '. ' : '');
+  note.appendChild(document.createTextNode(say));
+  const b = _el('a', 'color:var(--accent);cursor:pointer', all ? 'Only what ' + f.as + ' needs' : 'Show every field'); b.onclick = () => { _formAll[prefix] = !_formAll[prefix]; updateTypeFields(prefix); }; note.appendChild(b);
 }
 
 function fillCiteKeySuggestions() {
@@ -2140,7 +2179,7 @@ function fillCiteKeySuggestions() {
   });
 }
 function openEditModal(ref, runAnnotate) {
-  editingFilename = ref._filename || null;
+  editingFilename = ref._filename || null; _formAll.edit = false;
   document.getElementById('edit-title').value              = ref.title || '';
   document.getElementById('edit-authors').value            = ref.authors || '';
   document.getElementById('edit-year').value               = ref.year || '';
@@ -2168,7 +2207,8 @@ function openEditModal(ref, runAnnotate) {
   document.getElementById('edit-genre').value              = ref.genre || '';
   // v1.8.31: APA 7 elements
   [['edit-editors', 'editors'], ['edit-event-title', 'event_title'], ['edit-event-place', 'event_place'],
-   ['edit-event-date', 'event_date'], ['edit-article-number', 'article_number'], ['edit-original-year', 'original_year']]
+   ['edit-event-date', 'event_date'], ['edit-article-number', 'article_number'], ['edit-original-year', 'original_year'],
+   ['edit-edition', 'edition'], ['edit-chapter-number', 'chapter_number'], ['edit-publisher-place', 'publisher_place'], ['edit-translator', 'translator'], ['edit-oclc', 'oclc']]   // v1.8.52
     .forEach(([id, k]) => { const el = document.getElementById(id); if (el) el.value = ref[k] || ''; });
   const _aae = document.getElementById('edit-authors-are-editors');
   if (_aae) _aae.checked = String(ref.authors_are_editors || '').toLowerCase() === 'true';
@@ -2270,6 +2310,8 @@ async function saveEdit() {
     article_number:     (document.getElementById('edit-article-number')?.value || '').trim(),
     original_year:      (document.getElementById('edit-original-year')?.value || '').trim(),
     authors_are_editors: document.getElementById('edit-authors-are-editors')?.checked ? 'true' : '',
+    edition: document.getElementById('edit-edition').value.trim(), chapter_number: document.getElementById('edit-chapter-number').value.trim(), publisher_place: document.getElementById('edit-publisher-place').value.trim(),
+    translator: document.getElementById('edit-translator').value.trim(), oclc: document.getElementById('edit-oclc').value.trim(),
   };
   // Belt and braces for the type-wipe bug: never send an empty type.
   if (!payload.source_type) delete payload.source_type;
@@ -6658,6 +6700,11 @@ function _refLink(ref) {
   if (m && !/hdl\.handle\.net/i.test(u)) return 'https://doi.org/' + m[1];
   return /^https?:\/\//.test(u) ? u : (/^[\w.-]+\.[a-z]{2,}/i.test(u) ? 'https://' + u : '');
 }
+function _apaEdition(ref) {
+  const e = String(ref.edition || '').trim(), n = parseInt(e, 10); if (!e || e === '1') return '';
+  if (!/^\d+$/.test(e)) return escHtml(e) + ' ed.';
+  return e + (n % 100 > 10 && n % 100 < 14 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th') + ' ed.';
+}
 function _citeAPA(ref) {
   const E = s => escHtml(String(s || '').trim());
   const I = s => '<i>' + E(s) + '</i>';
@@ -6669,6 +6716,9 @@ function _citeAPA(ref) {
   const title = String(ref.apa_title || ref.title || 'Untitled').trim();
   const italicTitle = ['book', 'report', 'thesis', 'web', 'audiobook', 'dataset'].includes(type);
   let t = italicTitle ? _endDot(I(title)) : E(_endDot(title));
+  // v1.8.52: (M. Symons, Trans.; 2nd ed.)
+  const inT = [ref.translator ? E(_apaEditors(ref.translator).replace(/ \(Eds?\.\)$/, '')) + ', Trans.' : '', type === 'book' ? _apaEdition(ref) : ''].filter(Boolean).join('; ');
+  if (inT) t = (italicTitle ? I(title.replace(/\.$/, '')) : E(title.replace(/\.$/, ''))) + ' (' + inT + ').';
   if (type === 'thesis') {
     const kind = /master/i.test(ref.genre || '') ? "Master's thesis" : 'Doctoral dissertation';
     t = I(title) + ' [' + kind + (ref.publisher ? ', ' + E(ref.publisher) : '') + '].';
@@ -6680,7 +6730,8 @@ function _citeAPA(ref) {
           (pages ? ', ' + E(pages) : (ref.article_number ? ', Article ' + E(ref.article_number) : '')) + '.';
   } else if (['chapter', 'conference', 'conference paper'].includes(type) && ref.journal) {
     const eds = ref.editors ? _apaEditors(ref.editors) : '';
-    src = 'In ' + (eds ? E(eds) + ', ' : '') + I(ref.journal) + (pages ? ' (pp. ' + E(pages) + ')' : '') + '.' + (ref.publisher ? ' ' + E(_endDot(ref.publisher)) : '');
+    const br = [_apaEdition(ref), pages ? 'pp. ' + E(pages) : (type === 'chapter' && ref.chapter_number ? 'Chapter ' + E(ref.chapter_number) : '')].filter(Boolean).join(', ');   // v1.8.52
+    src = 'In ' + (eds ? E(eds) + ', ' : '') + I(ref.journal) + (br ? ' (' + br + ')' : '') + '.' + (ref.publisher ? ' ' + E(_endDot(ref.publisher)) : '');
   } else if (type === 'web') {
     const site = ref.journal || ref.publisher || '';
     if (site && site !== auth) src = E(_endDot(site));
@@ -7876,15 +7927,20 @@ function renderRefDetails(ref, el) {
   row('also exports as', String(ref.cite_key_aliases || '').split(/[,\s]+/).filter(Boolean).map(k => '@' + k).join(', '));
   row('type', [ref.source_type === 'journal' ? 'journal article' : ref.source_type, ref.genre].filter(Boolean).join(' · '));
   row('year', ref.year);
-  row('journal / container', ref.journal);
+  const _vf = _FORM[ref.source_type] || {};   // v1.8.52
+  row((_vf.journal || 'journal / container').toLowerCase(), ref.journal);
+  row('editors', ref.editors); row('translators', ref.translator);
   row('volume · issue', [ref.volume, ref.issue ? '(' + ref.issue + ')' : ''].filter(Boolean).join(' '));
   row('pages', ref.pages);
-  row('publisher', ref.publisher);
+  row('chapter number', ref.chapter_number); row('article number', ref.article_number); row('edition', ref.edition); row('original year', ref.original_year);
+  row((_vf.publisher || 'publisher').toLowerCase(), ref.publisher); row('place of publication', ref.publisher_place);
+  row('conference', [ref.event_title, ref.event_place, ref.event_date].filter(Boolean).join(' · '));
   if ((ref.core_id || {}).kind && !/^(DOI|link)$/.test(ref.core_id.kind)) row('identified by', ref.core_id.kind + ' ' + ref.core_id.value, ref.core_id.url);
   const link = _refLink(ref);
   row(/doi\.org/.test(link) ? 'DOI' : (/hdl\.handle\.net/.test(link) ? 'Handle' : 'URL'), ref.url_doi, link || null);
   if (String(ref.doi_none) === 'true') row('identifier', 'none exists' + (ref.doi_checked ? ' — checked ' + ref.doi_checked : ''));
   row('ISBN', ref.isbn ? _isbnBoth(ref.isbn) : '', ref.isbn ? 'https://openlibrary.org/isbn/' + encodeURIComponent(ref.isbn) : null);
+  row('OCLC', ref.oclc, ref.oclc ? 'https://search.worldcat.org/title/' + encodeURIComponent(ref.oclc) : null);
   row('accessed', ref.accessed);
   if (String(ref.secondary_citation) === 'true') row('secondary', 'not read directly' + (ref.cited_via ? ' — cited via @' + ref.cited_via : ' — no Cited via set'));
   head('Keywords and status');
@@ -8840,7 +8896,7 @@ async function openDoiCheck(filename, data) {
   const tickRow = (into, t, f, on, note) => { const l = _el('label', 'display:block;cursor:pointer;margin-top:3px'), cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = on; cb.style.marginRight = '5px'; cb.dataset.field = f; l.appendChild(cb); l.appendChild(document.createTextNode(t)); if (note) l.appendChild(_el('span', 'color:var(--muted)', '  (' + note + ')')); into.appendChild(l); };
   if (!d.why.length) { btn('Close', close2); host.appendChild(foot); return; }
   // v1.8.46: one question, yes / no / cancel (Raj). The ticks are folded away.
-  const name = f => ({ source_type: 'type', article_number: 'article number', original_year: 'original year', event_title: 'event', event_place: 'event place', event_date: 'event dates', isbn: 'ISBN', cite_key: 'cite key' }[f] || f);
+  const name = f => ({ source_type: 'type', article_number: 'article number', original_year: 'original year', event_title: 'event', event_place: 'event place', event_date: 'event dates', isbn: 'ISBN', cite_key: 'cite key', chapter_number: 'chapter number', publisher_place: 'place', oclc: 'OCLC number' }[f] || f);
   const both = l => l.filter(Boolean).join(' '), typed = t => t === 'journal' ? 'journal article' : t === 'chapter' ? 'book chapter' : t, rekey = d.plan.find(p => p.field === 'cite_key'), ver = both([d.theirs.year, d.theirs.source_type === 'other' ? '' : typed(d.theirs.source_type)]);
   const cut = t => t.length > 160 ? t.slice(0, 160) + '\u2026' : t;
   host.appendChild(_el('div', 'font-size:14px;font-weight:bold;margin-top:14px', ER ? 'Use ERIC\u2019s details for this reference?' : 'Use the DOI\u2019s details for this reference?'));

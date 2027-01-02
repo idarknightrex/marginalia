@@ -319,6 +319,7 @@
         <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="toggleBibTexPanel()" data-tooltip="Export library as BibTeX or CSL JSON, and the local CSL JSON file Zettlr reads">↓ Export</button>
         <button class="btn-secondary" id="fix-shown-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="fixShown()" data-tooltip="Look up fixes for the references shown (after your filters) that have audit issues or no keywords. Proposals go to Review; nothing is saved until you apply.">🔧 Fix shown</button>
         <button class="btn-secondary" id="pen-btn" style="font-size:10px;padding:4px 10px;display:none" onclick="openPen()" data-tooltip="Proposed fixes waiting for you to apply or reject">🔧 Review</button>
+        <button class="btn-secondary" id="audit-tools-btn" style="font-size:10px;padding:4px 10px" onclick="toggleAuditTools()" data-tooltip="Duplicates, wrong DOIs, reprints, APA list, and the word lists. Ordinary warnings are on the cards: use the audit filter">&#9888; Audit tools</button>
         <button class="btn-secondary" style="font-size:10px;padding:4px 10px" onclick="openTrash()" data-tooltip="Deleted references and notes — restore or delete forever">🗑 Trash</button>
       </div>
     </div>
@@ -419,15 +420,15 @@
       <button class="btn-primary" onclick="openAddPanel()">+ Add</button>
     </div>
 
-    <!-- Library audit — slim collapsible bar -->
-    <div style="margin-bottom:12px">
-      <div style="display:flex;align-items:center;gap:8px;padding:6px 10px;background:var(--surface);border:1px solid var(--border);border-radius:4px;cursor:pointer" onclick="toggleAuditBar()">
-        <span style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;flex:1">&#9888; Library Audit</span>
-        <span id="audit-summary" style="font-family:monospace;font-size:10px;color:var(--muted)"></span>
-        <button class="btn-primary" id="run-audit-btn" onclick="event.stopPropagation();runLibraryAudit()" style="font-size:10px;padding:3px 10px">Run</button>
-        <span id="audit-bar-chevron" style="font-family:monospace;font-size:10px;color:var(--muted)">&#9660;</span>
-      </div>
-      <div id="audit-expanded" style="display:none;border:1px solid var(--border);border-top:none;border-radius:0 0 4px 4px;padding:10px;background:var(--surface)">
+    <!-- v1.8.52: the bar is gone (the audit filter shows the same warnings on the cards). What only it had opens from "Audit tools". -->
+    <div id="audit-panel" style="display:none;margin-bottom:12px">
+      <div id="audit-expanded" style="border:1px solid var(--border);border-radius:4px;padding:10px;background:var(--surface)">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+          <span style="font-family:monospace;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;flex:1">Audit tools</span>
+          <span id="audit-summary" style="font-family:monospace;font-size:10px;color:var(--muted)"></span>
+          <button class="btn-secondary" id="run-audit-btn" onclick="runLibraryAudit()" style="font-size:10px;padding:3px 10px">Refresh</button>
+          <button class="btn-secondary" onclick="toggleAuditTools()" style="font-size:10px;padding:3px 8px" title="Close">&#215;</button>
+        </div>
         <div style="display:flex;gap:4px;margin-bottom:8px">
           <button class="format-btn active" data-sev="all"      onclick="setAuditSev(this)">All</button>
           <button class="format-btn"        data-sev="critical" onclick="setAuditSev(this)" style="color:#c84b4b">Critical</button>
@@ -941,6 +942,15 @@
     <div id="ref-accessed-row" style="display:none"><div class="field-label">Accessed (date you viewed the page)</div><input class="field-input" id="ref-accessed" type="date"></div>
     <div id="ref-genre-row" style="display:none"><div class="field-label">Genre</div><input class="field-input" id="ref-genre" list="genre-suggestions" placeholder="Master's thesis, PhD thesis, Technical report…"></div>
     <div><div class="field-label">DOI / URL</div><input class="field-input" id="ref-doi" placeholder="10.xxxx/..."><div id="ref-doi-fit" style="font-size:11px;margin-top:3px"></div></div>
+    <div id="ref-type-note" style="font-size:10px;color:var(--muted)"></div>
+    <div class="field-row"><div><div class="field-label" id="ref-journal-label">Journal</div><input class="field-input" id="ref-journal"></div>
+      <div><div class="field-label">Volume</div><input class="field-input" id="ref-volume"></div><div><div class="field-label" id="ref-issue-label">Issue</div><input class="field-input" id="ref-issue"></div></div>
+    <div id="ref-editors-row" style="display:none"><div class="field-label">Editors: Surname, Given; separate with ;</div><input class="field-input" id="ref-editors"></div>
+    <div id="ref-translator-row" style="display:none"><div class="field-label">Translators: Surname, Given; separate with ;</div><input class="field-input" id="ref-translator"></div>
+    <div id="ref-orig-row" style="display:none"><div class="field-label">Original year (a translation or reprint)</div><input class="field-input" id="ref-original-year" onchange="updateTypeFields('ref')"></div>
+    <div class="field-row"><div><div class="field-label">Pages</div><input class="field-input" id="ref-pages" placeholder="45-67"></div><div><div class="field-label">Chapter number</div><input class="field-input" id="ref-chapter-number"></div><div><div class="field-label">Edition</div><input class="field-input" id="ref-edition" placeholder="2"></div></div>
+    <div class="field-row"><div><div class="field-label" id="ref-publisher-label">Publisher</div><input class="field-input" id="ref-publisher"></div><div><div class="field-label">Place of publication</div><input class="field-input" id="ref-publisher-place"></div></div>
+    <div id="ref-event-row" class="field-row" style="display:none"><div><div class="field-label">Conference name</div><input class="field-input" id="ref-event-title"></div><div><div class="field-label">Place</div><input class="field-input" id="ref-event-place"></div><div><div class="field-label">Dates</div><input class="field-input" id="ref-event-date" placeholder="2024-10-23/2024-10-26"></div></div>
     <div id="ref-isbn-row" style="display:none"><div class="field-label">ISBN (edition you read)</div><input class="field-input" id="ref-isbn" placeholder="978… — or leave empty and use Find ISBN in Edit later"></div>
     <div class="field-row">
       <div><label style="font-size:11px;cursor:pointer"><input type="checkbox" id="ref-secondary" style="margin-right:4px">Secondary citation (not read directly)</label></div>
@@ -988,6 +998,7 @@
         </select>
       </div>
     </div>
+    <div id="edit-type-note" style="font-size:10px;color:var(--muted);margin:-4px 0 10px"></div>
     <div class="edit-field" id="edit-accessed-row" style="display:none"><label>Accessed <span style="font-weight:normal;color:var(--muted);font-size:10px">— date you viewed the page; exported as urldate / accessed for styles that print it</span></label><input id="edit-accessed" type="date"></div>
     <div class="edit-field" id="edit-genre-row" style="display:none"><label>Genre</label><input id="edit-genre" type="text" list="genre-suggestions" placeholder="Master's thesis, PhD thesis, Technical report…"></div>
     <div class="edit-field"><label>DOI / URL</label><input id="edit-doi" type="text">
@@ -1000,7 +1011,7 @@
       <div style="font-size:10px;color:var(--muted);margin-top:3px"><span id="edit-doi-refetch-status">updates the type; fills blanks: journal, volume, issue, pages, publisher, ISBN (CrossRef) · keywords (OpenAlex) · abstract (CrossRef, then OpenAlex)</span> <span id="edit-find-doi-status"></span></div>
       <div id="edit-doi-fit" style="font-size:11px;margin-top:3px"></div>
       <label style="font-size:10px;color:var(--muted);cursor:pointer;display:block;margin-top:3px"><input type="checkbox" id="edit-doi-none" style="margin-right:4px">No DOI, ISBN or other identifier exists for this work (stops the warning)</label>
-      <div style="display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap"><span style="font-size:10px;color:var(--muted)">ERIC number</span>
+      <div id="edit-eric-row" style="display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap"><span style="font-size:10px;color:var(--muted)">ERIC number</span>
         <input id="edit-eric" type="text" placeholder="EJ1234567 or ED123456" style="flex:1;min-width:150px;max-width:210px" oninput="ericTyped()">
         <button type="button" class="btn-secondary" id="edit-eric-find-btn" style="font-size:10px" onclick="findEric(editingFilename)" title="Search ERIC for this title">&#x1F50E; Find in ERIC</button>
         <button type="button" class="btn-secondary" id="edit-eric-fill-btn" style="font-size:10px" onclick="fillEric(editingFilename)" title="Fills blanks only: journal, volume, issue, pages, DOI, abstract, subject terms">&#x1F504; Fill from ERIC</button></div>
@@ -1020,27 +1031,35 @@
     <datalist id="cite-key-suggestions"></datalist>
     <div class="edit-field"><label>Cite Key <span style="font-weight:normal;color:var(--muted);font-size:10px">— the key Zettlr/Pandoc cites. Clear it and save to generate a new one; a key you type is made Pandoc-legal (no apostrophes, spaces or accents). Changing a key breaks documents that already cite the old one.</span></label><input id="edit-cite-key" type="text" placeholder="e.g. Smith2021theo"></div>
     <div class="edit-field" style="display:flex;gap:12px">
-      <div style="flex:3"><label>Journal / Venue</label><input id="edit-journal" type="text" placeholder="Journal or conference name"></div>
+      <div style="flex:3"><label id="edit-journal-label">Journal / Venue</label><input id="edit-journal" type="text" placeholder="Journal or conference name"></div>
       <div style="flex:1"><label>Volume</label><input id="edit-volume" type="text"></div>
       <div style="flex:1"><label id="edit-issue-label">Issue</label><input id="edit-issue" type="text"></div>
     </div>
     <div class="edit-field" style="display:flex;gap:12px">
       <div style="flex:1"><label>Pages</label><input id="edit-pages" type="text" placeholder="e.g. 45–67"></div>
-      <div style="flex:2"><label>Publisher</label><input id="edit-publisher" type="text"></div>
+      <div style="flex:2"><label id="edit-publisher-label">Publisher</label><input id="edit-publisher" type="text"></div>
+    </div>
+    <!-- v1.8.52 -->
+    <div class="edit-field" style="display:flex;gap:12px">
+      <div style="flex:1"><label>Edition</label><input id="edit-edition" type="text" placeholder="2"></div>
+      <div style="flex:1"><label>Chapter number</label><input id="edit-chapter-number" type="text" placeholder="5"></div>
+      <div style="flex:2"><label>Place of publication</label><input id="edit-publisher-place" type="text"></div>
     </div>
     <!-- v1.8.31: APA 7 elements. Rows show for the types that use them, or when filled. -->
     <div class="edit-field" id="edit-editors-row" style="display:none"><label>Editors <span style="font-weight:normal;color:var(--muted);font-size:10px">— of the book or proceedings the chapter or paper is in. Surname, Given; separate with ;</span></label><input id="edit-editors" type="text" placeholder="Hayhoe, Ruth; Pan, Julia"></div>
+    <div class="edit-field" id="edit-translator-row" style="display:none"><label>Translators <span style="font-weight:normal;color:var(--muted);font-size:10px">— Surname, Given; separate with ;</span></label><input id="edit-translator" type="text" placeholder="Ramos, Myra"></div>
+    <div class="edit-field" id="edit-oclc-row" style="display:none"><label>OCLC number <span style="font-weight:normal;color:var(--muted);font-size:10px">— WorldCat. Identifies an old book with no ISBN; not printed</span></label><input id="edit-oclc" type="text"></div>
     <div class="edit-field" id="edit-event-row" style="display:none">
       <div style="display:flex;gap:12px">
         <div style="flex:3"><label>Conference name</label><input id="edit-event-title" type="text" placeholder="ISSOTL 2024 Conference"></div>
         <div style="flex:2"><label>Place</label><input id="edit-event-place" type="text" placeholder="Kelowna, BC, Canada"></div>
         <div style="flex:2"><label>Dates</label><input id="edit-event-date" type="text" placeholder="2024-10-23/2024-10-26"></div>
       </div>
-      <div style="font-size:10px;color:var(--muted);margin-top:3px">A talk or poster that was not published: APA prints the dates of the whole conference, its name and place. A paper published in proceedings uses Journal / Venue (the proceedings) instead.</div>
+      <div style="font-size:10px;color:var(--muted);margin-top:3px">A talk or poster that was not published: APA prints the dates of the whole conference, its name and place. A paper published in proceedings uses the proceedings title instead.</div>
     </div>
     <div class="edit-field" style="display:flex;gap:12px">
       <div style="flex:1;display:none" id="edit-artno-row"><label>Article number <span style="font-weight:normal;color:var(--muted);font-size:10px">— when there are no pages (prints "Article e0349778")</span></label><input id="edit-article-number" type="text"></div>
-      <div style="flex:1;display:none" id="edit-orig-row"><label>Original year <span style="font-weight:normal;color:var(--muted);font-size:10px">— a translation or reprint: cites as (1970/2000)</span></label><input id="edit-original-year" type="text" placeholder="1970"></div>
+      <div style="flex:1;display:none" id="edit-orig-row"><label>Original year <span style="font-weight:normal;color:var(--muted);font-size:10px">— a translation or reprint: cites as (1970/2000)</span></label><input id="edit-original-year" type="text" onchange="updateTypeFields('edit')" placeholder="1970"></div>
     </div>
     <div class="edit-field" style="display:flex;gap:12px;align-items:flex-end">
       <div style="flex:1"><label style="cursor:pointer"><input type="checkbox" id="edit-secondary" style="margin-right:4px">Secondary citation (not read directly)</label></div>

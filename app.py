@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.51.0101-2259
+Marginalia — app.py  v1.8.52.0101-2353
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -118,7 +118,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.51.0101-2259"
+APP_VERSION = "1.8.52.0101-2353"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -439,6 +439,10 @@ def write_canonical_reference(data: dict) -> Path:
                    ("event_place", re.sub(r"[\r\n]+", " ", str(data.get("event_place") or "")).strip()[:120]),
                    ("event_date", _norm_event_date(str(data.get("event_date") or ""))),
                    ("article_number", re.sub(r"[\r\n]+", " ", str(data.get("article_number") or "")).strip()[:40]),
+                   # v1.8.52
+                   ("translator", _normalise_author_tokens(re.sub(r"[\r\n]+", " ", str(data.get("translator") or "")))), ("oclc", _norm_oclc(data.get("oclc"))),
+                   ("edition", _norm_edition(data.get("edition"))), ("chapter_number", _norm_chapter(data.get("chapter_number"))),
+                   ("publisher_place", re.sub(r"[\r\n]+", " ", str(data.get("publisher_place") or "")).strip()[:120]),
                    ("original_year", str(data.get("original_year") or "").strip() if re.fullmatch(r"\d{3,4}", str(data.get("original_year") or "").strip()) else "")):
         if _v:
             _extra_fm += f"{_k}: {_v}\n"
@@ -652,6 +656,28 @@ def _eric_only(ref: dict) -> str:
     return eid if eid.startswith("ED") and str(ref.get("eric_only") or "").lower() == "true" and not _norm_doi(ref.get("url_doi") or "") else ""
 
 
+_ORDINALS = {w: str(i) for i, w in enumerate("first second third fourth fifth sixth seventh eighth ninth tenth".split(), 1)}
+
+
+def _norm_edition(v) -> str:
+    """"2nd ed.", "Second edition" and "2" are all "2"; "Revised" stays (v1.8.52)."""
+    t = re.sub(r"\s+", " ", str(v or "")).strip(" .")
+    t = re.sub(r"\s*\b(?:edition|edn|ed)\b\.?$", "", t, flags=re.I).strip(" .,")
+    m = re.fullmatch(r"(\d{1,3})(?:st|nd|rd|th)?", t, re.I)
+    return m.group(1) if m else _ORDINALS.get(t.lower(), t[:60])
+
+
+def _norm_oclc(v) -> str:
+    """A WorldCat number, from the number itself or a worldcat.org link."""
+    t = str(v or "").strip()
+    m = re.match(r"^https?://(?:www\.|search\.)?worldcat\.org(?:/\S*?)?/(?:oclc|title)/(\d{4,12})(?!\d)", t, re.I) or re.match(r"^(?:\(?OCoLC\)?|ocm|ocn|on|oclc)?[\s:#]*(\d{1,12})$", t, re.I)
+    return m.group(1).lstrip("0") if m else ""
+
+
+def _norm_chapter(v) -> str:
+    return re.sub(r"^(?:chapter|chap|ch)\b\.?\s*", "", re.sub(r"\s+", " ", str(v or "")).strip(), flags=re.I)[:40]
+
+
 def _doi_in_link(url) -> str:
     """The DOI inside a publisher's own article link (…/doi/pdf/10.1234/x), or ""."""
     m = re.match(r"^https?://[^\s?#]+?/doi/(?:(?:abs|full|pdf|epdf|pdfplus|epub|book)/)?(10\.\d{4,9}/[^\s?#]+)", str(url or "").strip(), re.I)
@@ -673,6 +699,9 @@ def _core_id(ref: dict) -> dict:
     isbn = _norm_isbn(ref.get("isbn") or "")
     if isbn:
         return {"kind": "ISBN", "value": isbn, "url": "https://openlibrary.org/isbn/" + isbn}
+    oclc = _norm_oclc(ref.get("oclc")) or (_norm_oclc(raw) if "worldcat.org" in raw.lower() else "")
+    if oclc:
+        return {"kind": "OCLC", "value": oclc, "url": "https://search.worldcat.org/title/" + oclc}
     eid = _ref_eric(ref)
     if eid:
         return {"kind": "ERIC", "value": eid, "url": _eric_page(eid)}
@@ -2004,6 +2033,50 @@ def _bib_people(raw: str) -> str:
 
 
 
+def _bf(src, name: str) -> str:
+    """One plain BibTeX field, from either parser, on one line without braces."""
+    v = src(name) if callable(src) else src.get(name, "")
+    return re.sub(r"\s+", " ", str(v or "").replace("{", "").replace("}", "")).strip()
+
+
+def _bib_more(rec: dict, src) -> None:
+    """v1.8.52: BibLaTeX and older names for fields Marginalia already has.
+    Zotero and Zettlr write several of these; they used to be dropped."""
+    g = lambda *names: next((v for v in (_bf(src, n) for n in names) if v), "")
+    def blank(field, value):
+        if value and not str(rec.get(field) or "").strip():
+            rec[field] = value
+    sub = g("subtitle")
+    if sub and rec.get("title") and sub.lower() not in rec["title"].lower():
+        rec["title"] = rec["title"].rstrip(" :") + ": " + _latex_decode(sub)
+    raw = str((src("translator") if callable(src) else src.get("translator", "")) or "")
+    blank("translator", _bib_people(re.sub(r"\s+", " ", raw)))
+    link = g("url") if "worldcat.org" in g("url").lower() else ""
+    blank("oclc", _norm_oclc(g("oclc", "oclcnumber")) or _norm_oclc(link))
+    if rec.get("imported_notes"):   # LaTeX marks in a note: \\textit{x}, ``quotes'', pp. 1--2
+        t = re.sub(r"\\(?:textit|emph|textbf|textsc|textrm)\s*\{([^{}]*)\}", r"\1", rec["imported_notes"])
+        rec["imported_notes"] = t.replace("``", "\u201c").replace("''", "\u201d").replace("--", "\u2013")
+    blank("journal", _latex_decode(g("journaltitle", "maintitle")))
+    blank("issue", g("issue"))
+    blank("publisher", _latex_decode(g("organization", "howpublished")) if not re.match(r"^(?:\\url|https?:)", g("organization", "howpublished")) else "")
+    blank("article_number", g("eid"))
+    y = re.match(r"\d{3,4}", g("origdate", "origyear"))
+    blank("original_year", y.group(0) if y else "")
+    blank("event_title", _latex_decode(g("eventtitle")))
+    blank("event_place", _latex_decode(g("venue")))
+    blank("event_date", _norm_event_date(g("eventdate") or (g("date") if rec.get("event_title") and len(g("date")) > 7 else "")))   # our own export uses date
+    kind = g("type")
+    if rec.get("source_type") in ("thesis", "report") and kind:
+        rec["genre"] = {"phdthesis": "PhD thesis", "mathesis": "Master's thesis", "mastersthesis": "Master's thesis", "techreport": "Technical report"}.get(kind.lower(), _latex_decode(kind))
+    ep, et = g("eprint"), g("eprinttype", "archiveprefix").lower()
+    if ep and (et == "arxiv" or re.fullmatch(r"\d{4}\.\d{4,5}(?:v\d+)?", ep)):
+        blank("url_doi", "https://arxiv.org/abs/" + ep)
+    elif ep and et == "eric":
+        blank("eric_id", _eric_id(ep))
+    elif ep and et == "jstor":
+        blank("url_doi", "https://www.jstor.org/stable/" + ep)
+
+
 def parse_bibtex_import(text: str) -> list:
     """Parse BibTeX-formatted text into a list of reference dicts for import.
 
@@ -2068,7 +2141,10 @@ def parse_bibtex_import(text: str) -> list:
             "date":         entry.get("date", ""),
             "needs_review": truncated,
             "editors":      editors,
+            "edition":      _norm_edition(_bf(entry, "edition")), "chapter_number": _norm_chapter(_bf(entry, "chapter")),   # v1.8.52: were dropped
+            "publisher_place": _bf(entry, "address") or _bf(entry, "location"),
         }
+        _bib_more(rec, entry)
         if editors and not authors:
             rec["authors"], rec["editors"], rec["authors_are_editors"] = editors, "", "true"   # edited book
         # Preserve the BibTeX entry's own cite key so the researcher keeps
@@ -2146,7 +2222,10 @@ def _parse_bibtex_minimal(text: str) -> list:
             "date":         field("date"),
             "needs_review": truncated,
             "editors":      editors,
+            "edition":      _norm_edition(_bf(field, "edition")), "chapter_number": _norm_chapter(_bf(field, "chapter")),   # v1.8.52: were dropped
+            "publisher_place": _bf(field, "address") or _bf(field, "location"),
         }
+        _bib_more(rec, field)
         if editors and not authors:
             rec["authors"], rec["editors"], rec["authors_are_editors"] = editors, "", "true"   # edited book
         # Extract cite key from @type{citekey, ...}
@@ -2186,12 +2265,17 @@ def parse_ris_import(text: str) -> list:
         tag, val = line[:2].strip(), line[6:].strip()
         if tag == "TY":   current["source_type"] = type_map.get(val, "other")
         elif tag in ("TI","T1"): current["title"] = val
+        elif tag in ("A2", "ED") and current.get("source_type") in ("chapter", "conference"):   # v1.8.52: were read as authors
+            current["editors"] = "; ".join(x for x in (current.get("editors", ""), val) if x)
         elif tag in ("AU","A1","A2"): authors.append(val)
+        elif tag == "ET": current["edition"] = _norm_edition(val)
+        elif tag == "CY": current["publisher_place"] = val
+        elif tag == "SE" and current.get("source_type") == "chapter": current["chapter_number"] = _norm_chapter(val)
         elif tag in ("PY","Y1"): current["year"] = val[:4]
         elif tag == "DO": current["url_doi"] = val
         elif tag in ("AN", "ID") and _eric_id(val): current["eric_id"] = _eric_id(val)   # v1.8.47
         elif tag == "UR": current.setdefault("url_doi", val)
-        elif tag in ("JO","JF","T2"): current.setdefault("journal", val)
+        elif tag in ("JO","JF","T2","BT"): current.setdefault("journal", val)
         elif tag == "VL": current["volume"] = val
         elif tag == "IS": current["issue"] = val
         elif tag == "SP": current["_sp"] = val
@@ -2857,7 +2941,7 @@ def _audit_ref(ref: dict) -> list:
                 "the link has a DOI in it, Fix can take it out" if _doi_in_link(url_doi) else
                 "an article usually has a DOI" + ("" if (ref.get("journal") or "").strip() else " (if it's a book, change the type and its ISBN will do)")))
         elif stype in ("book", "edited book"):
-            flag("isbn", "info", "no identifier: the ISBN of the edition you read would do")
+            flag("isbn", "info", "no identifier: the ISBN of the edition you read would do, or an OCLC number")
     elif core.get("kind") == "ERIC" and core["value"].startswith("EJ") and not doi_none:
         flag("url_doi", "info", "ERIC number but no DOI: APA prints the DOI when the article has one")
 
@@ -3466,8 +3550,9 @@ def _apa_check(ref: dict, ctx: dict) -> list:
         if not pub:
             add("publisher", "missing", "book with no publisher")
     elif stype == "chapter":
-        miss = [n for n, k in (("book title (Journal / Venue)", "journal"), ("editors", "editors"),
-                               ("pages", "pages"), ("publisher", "publisher")) if not g(k)]
+        miss = [n for n, k in (("book title", "journal"), ("editors", "editors"),
+                               ("pages (or a chapter number)", "pages"), ("publisher", "publisher"))
+                if not g(k) and not (k == "pages" and g("chapter_number"))]
         if miss:
             add("chapter", "missing", "chapter missing " + ", ".join(miss))
     elif stype in ("conference", "conference paper"):
@@ -3479,7 +3564,7 @@ def _apa_check(ref: dict, ctx: dict) -> list:
                                    ("conference dates", "event_date")) if not g(k)]
             if miss:
                 add("event", "missing", "conference item with no proceedings: give " + ", ".join(miss)
-                    + " (or the proceedings in Journal / Venue)")
+                    + " (or the proceedings title)")
     elif stype in _APA_PRESENTATION:
         miss = [n for n, k in (("conference name", "event_title"), ("place", "event_place"),
                                ("conference dates", "event_date")) if not g(k)]
@@ -3809,6 +3894,32 @@ def preview_import():
     return jsonify({"count": len(valid), "format": fmt, "project": project})
 
 
+_BLANK_FIELDS = ("journal", "volume", "issue", "pages", "publisher", "isbn", "editors", "translator", "oclc", "edition", "chapter_number", "publisher_place",
+                 "article_number", "original_year", "event_title", "event_place", "event_date", "genre", "accessed", "url_doi",
+                 "abstract", "keywords", "imported_notes")
+
+
+def _import_blanks(rec: dict, ref: dict) -> dict:
+    """What an import record has and the reference in the library lacks. Only
+    offered; nothing is written here. A link to a site's front page is left
+    out, and "accessed" only comes with a link. seeds: type-form"""
+    out = {}
+    for f in _BLANK_FIELDS:
+        new, old = str(rec.get(f) or "").strip(), str(ref.get(f) or "").strip()
+        if not new or (old and not old.startswith("<!--")):
+            continue
+        if f == "url_doi" and not _norm_doi(new) and re.match(r"^https?://[^/\s]+/?$", new, re.I):
+            continue
+        if f == "editors" and str(ref.get("authors_are_editors") or "").lower() == "true":
+            continue
+        if f == "accessed" and not (out.get("url_doi") or str(ref.get("url_doi") or "").strip() or str(rec.get("url_doi") or "").strip()):
+            continue
+        out[f] = new
+    if "accessed" in out and "url_doi" not in out and not str(ref.get("url_doi") or "").strip():
+        out.pop("accessed")
+    return out
+
+
 @app.route("/api/import", methods=["POST"])
 def import_references():
     """Import references from file upload or JSON body into the canonical library.
@@ -3885,6 +3996,7 @@ REFERENCE LIST:
         return jsonify({"error": "No file or JSON body received"}), 400
 
     imported, skipped, rejection_reasons, import_warnings = [], [], [], []
+    have = []   # v1.8.52: already in the library, with the blanks this record could fill
     existing_refs = read_all_references()
     if not isinstance(records, list):
         parse_errors.append("The parser returned something other than a list of references; nothing imported.")
@@ -3918,6 +4030,10 @@ REFERENCE LIST:
             reason = f'"{rec["title"][:60]}": duplicate of "{dup.get("title","")[:60]}" {where} ({match_type})'
             skipped.append(rec)
             rejection_reasons.append(reason)
+            if not dup.get("_this_import") and dup.get("_filename") and _cmp and _cmp[0] == "duplicate":
+                _bl = _import_blanks(rec, dup)
+                if _bl:
+                    have.append({"file": dup["_filename"], "title": dup.get("title", ""), "fields": _bl, "source": _import_source})
             continue
         try:
             rec.setdefault("verification_status", "imported")
@@ -3960,11 +4076,11 @@ REFERENCE LIST:
     if imported and fmt != "doi":
         _new = [r for r in read_all_references() if r["_filename"] in set(imported) and _norm_doi(r.get("url_doi") or "")]
         if _new and _doi_check_start(_new):
-            import_warnings.append(f"{len(_new)} DOI{'s are' if len(_new) > 1 else ' is'} being checked against the titles; any that don't fit will be listed in Library Audit")
+            import_warnings.append(f"{len(_new)} DOI{'s are' if len(_new) > 1 else ' is'} being checked against the titles; any that don't fit will be listed under Audit tools in References")
 
     return jsonify({"format": fmt, "imported": len(imported), "skipped": len(skipped),
                      "errors": parse_errors, "rejection_reasons": rejection_reasons, "warnings": import_warnings,
-                     "files": imported, "project": project})
+                     "files": imported, "project": project, "have": have})
 
 
 @app.route("/api/doi-lookup", methods=["POST"])
@@ -4907,7 +5023,7 @@ def update_reference(ref_filename):
                "weights","abstract_source",
                # v1.8.31: APA 7 elements
                "editors","authors_are_editors","event_title","event_place","event_date",
-               "article_number","original_year"]
+               "article_number","original_year","edition","chapter_number","publisher_place","translator","oclc"]
     for field in tracked:
         if field in data:
             val = str(data[field]).strip() if data[field] is not None else ""
@@ -4923,6 +5039,10 @@ def update_reference(ref_filename):
                 continue
             if field == "source_type":
                 val = _one_type(val)
+            if field == "edition":
+                val = _norm_edition(val)
+            if field == "chapter_number":
+                val = _norm_chapter(val)
             if field == "authors" and val:
                 val = _normalise_author_tokens(val)
             if field == "cite_key":
@@ -4958,7 +5078,9 @@ def update_reference(ref_filename):
                 val = "true" if val.lower() in ("true", "1", "yes") else ""
             if field == "doi_ok":
                 val = _norm_doi(val)
-            if field == "editors" and val:
+            if field == "oclc":
+                val = _norm_oclc(val)
+            if field in ("editors", "translator") and val:
                 val = _normalise_author_tokens(val)
             if field == "event_date" and val:
                 val = _norm_event_date(val) or val
@@ -6184,6 +6306,11 @@ def export_bibtex():
             _eds_bib = " and ".join(_export_author_tokens(ref.get("editors","") or ""))
             if _eds_bib and _name_field != "editor":
                 fields.append(f"  editor    = {{{_eds_bib}}}")
+            _tr_bib = " and ".join(_export_author_tokens(ref.get("translator","") or ""))   # v1.8.52
+            if _tr_bib:
+                fields.append(f"  translator = {{{_tr_bib}}}")
+            if _norm_oclc(ref.get("oclc")):
+                fields.append(f"  oclc      = {{{_norm_oclc(ref['oclc'])}}}")
             if ref.get("url_doi"):
                 raw = ref["url_doi"].strip()
                 doi = _norm_doi(raw)
@@ -6205,6 +6332,13 @@ def export_bibtex():
                     val = _apa_bib_title(val, _apa_ctx)
                 if val:
                     fields.append(f"  {bib_field:<9} = {{{val}}}")
+            _edn, _chn = (ref.get("edition","") or "").strip(), (ref.get("chapter_number","") or "").strip()   # v1.8.52
+            if _edn and _edn != "1" and entry_type in ("book", "incollection", "techreport", "misc"):
+                fields.append(f"  edition   = {{{_edn}}}")
+            if _chn and entry_type == "incollection" and not (ref.get("pages","") or "").strip():
+                fields.append(f"  chapter   = {{Chapter {_chn}}}")
+            if (ref.get("publisher_place","") or "").strip() and entry_type != "article":
+                fields.append(f"  address   = {{{ref['publisher_place'].strip()}}}")
             _an = (ref.get("article_number","") or "").strip()
             if _an and entry_type == "article" and not (ref.get("pages","") or "").strip():
                 fields.append(f"  pages     = {{Article {_an}}}")
@@ -6366,6 +6500,9 @@ def export_csl_json():
             _eds = _csl_names(ref.get("editors","") or "")
             if _eds and "editor" not in item:
                 item["editor"] = _eds
+            _trs = _csl_names(ref.get("translator","") or "")   # v1.8.52
+            if _trs:
+                item["translator"] = _trs
             year = ref.get("year","").strip()
             if year and year.isdigit():
                 item["issued"] = {"date-parts": [[int(year)]]}
@@ -6388,8 +6525,12 @@ def export_csl_json():
                 "volume":    "volume",
                 "issue":     "issue",
                 "pages":     "page",
-                "edition":   "edition",
+                "publisher_place": "publisher-place",
             }
+            if (ref.get("edition","") or "").strip() not in ("", "1") and _stype not in ("journal", "journal article"):
+                item["edition"] = ref["edition"].strip()   # v1.8.52
+            if _stype == "chapter" and (ref.get("chapter_number","") or "").strip() and not (ref.get("pages","") or "").strip():
+                item["chapter-number"] = "Chapter " + ref["chapter_number"].strip()
             if _stype == "report":
                 # A report number is not an issue ("Issues UCB/EECS-…", Dec 3).
                 csl_field_map["issue"] = "number"
@@ -10044,7 +10185,7 @@ def _doi_theirs(rec: dict) -> str:
 
 
 _VERSION_FIELDS = ("title", "authors", "year", "source_type", "journal", "volume", "issue", "pages", "article_number",
-                   "publisher", "isbn", "editors", "event_title", "event_place", "event_date", "original_year")
+                   "publisher", "isbn", "editors", "event_title", "event_place", "event_date", "edition", "chapter_number", "publisher_place", "translator", "oclc", "original_year")
 
 
 def _doi_version_plan(ref: dict, rec: dict) -> list:
@@ -10920,7 +11061,7 @@ def export_report():
 _MERGE_FIELDS = ["title", "authors", "year", "source_type", "url_doi", "journal", "volume", "issue", "pages",
                  "publisher", "isbn", "genre", "keywords", "verification_status", "reading_status",
                  "physical_holding", "holding_location", "accessed", "author_orcids", "s2_id", "openalex_id", "eric_id", "eric_only",
-                 "editors", "authors_are_editors", "article_number", "event_title", "event_place", "event_date", "original_year"]
+                 "editors", "authors_are_editors", "article_number", "event_title", "event_place", "event_date", "original_year", "edition", "chapter_number", "publisher_place", "translator", "oclc"]
 _MERGE_SECTIONS = ["abstract", "annotation", "user_notes", "argument_connection", "connections", "imported_notes", "source_text"]
 
 
