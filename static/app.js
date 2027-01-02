@@ -2187,7 +2187,7 @@ function openEditModal(ref, runAnnotate) {
   setSelectSafe('edit-type', ref.source_type, 'journal');
   document.getElementById('edit-doi').value                = ref.url_doi || '';
   document.getElementById('edit-eric').value = ref.eric_id || ''; document.getElementById('edit-eric-only').checked = String(ref.eric_only || '') === 'true'; ericTyped();   // v1.8.47
-  document.getElementById('edit-eric-status').textContent = ''; document.getElementById('edit-eric-results').style.display = 'none';
+  ['edit-eric-status', 'edit-isbn-status', 'edit-oclc-status'].forEach(i => { document.getElementById(i).textContent = ''; }); document.getElementById('edit-eric-results').style.display = 'none';
   document.getElementById('edit-cite-key').value           = ref.cite_key || '';
   document.getElementById('edit-journal').value            = ref.journal || '';
   document.getElementById('edit-volume').value             = ref.volume || '';
@@ -2588,6 +2588,8 @@ async function doiRefetch(filename, confirm) {
       if (sv.error) throw new Error('could not save the DOI first: ' + sv.error);
       const r0 = (allRefs || []).find(r => r._filename === filename); if (r0) r0.url_doi = typed;
     }
+    // v1.8.53: a link that isn't a DOI (arXiv, PubMed, ERIC, WorldCat, a publisher's page)
+    if (typed && !/^(https?:\/\/(dx\.)?doi\.org\/|doi:\s*)?10\.\d{4,9}\//i.test(typed)) { btn.textContent = '🔄 Enrich from DOI'; btn.disabled = false; return enrichFrom('link', filename); }
     const res  = await fetch('/api/references/' + encodeURIComponent(filename) + '/enrich/doi-refetch', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ force, confirm: confirm === true })
     });
@@ -2598,7 +2600,7 @@ async function doiRefetch(filename, confirm) {
       openDoiCheck(filename, data);
     } else if (data.status === 'refetched') {
       status.style.color = 'var(--verified)';
-      status.textContent = '✓ Updated: ' + data.updated_fields.join(', ');
+      status.textContent = '✓ Updated: ' + data.updated_fields.join(', ') + (data.kept ? '. ' + data.kept : '');
       _refsDirty = true;
       // Refresh the edit form fields with new values
       await loadRefs();
@@ -2615,7 +2617,7 @@ async function doiRefetch(filename, confirm) {
       }
     } else if (data.status === 'no_changes') {
       status.style.color = 'var(--muted)';
-      status.textContent = 'All fields already populated';
+      status.textContent = 'All fields already populated' + (data.kept ? '. ' + data.kept : '');
     } else {
       status.style.color = '#c94242';
       status.textContent = data.error || 'Re-fetch failed';
@@ -7587,18 +7589,33 @@ function notesInsertKey(textareaId) {
   inp.focus();
 }
 
-// v1.8.35: Enrich from ISBN = 🔧 Fix for this ref, whose
-// Open Library step now proposes blank book fields from the edition record.
-// Fix reads the saved record, so an ISBN typed but not saved is asked for first.
-function enrichFromIsbn(filename) {
+// v1.8.53: every number enriches the way a DOI does (Raj). Blanks are filled;
+// if the record and yours disagree, both are shown with yes / no / cancel.
+// seeds: one-enrich
+const _ID_UI = { isbn: ['edit-isbn', 'edit-isbn-enrich-btn', 'edit-isbn-status', 'Add the ISBN of the edition you read first, or use Find ISBN.', 'Open Library'],
+  oclc: ['edit-oclc', 'edit-oclc-enrich-btn', 'edit-oclc-status', 'Type the OCLC number first.', 'Open Library'],
+  eric: ['edit-eric', 'edit-eric-fill-btn', 'edit-eric-status', 'Type an ERIC number first, or use Find in ERIC.', 'ERIC'],
+  link: ['edit-doi', 'edit-doi-refetch-btn', 'edit-doi-refetch-status', '', 'the record'] };
+const _idStatus = kind => (_ID_UI[kind] || _ID_UI.link)[2];
+async function enrichFrom(kind, filename) {
   if (!filename) return;
-  const ref = (allRefs || []).find(r => r._filename === filename) || {};
-  const typed = (document.getElementById('edit-isbn')?.value || '').replace(/[^0-9Xx]/g, '');
-  const stored = String(ref.isbn || '').replace(/[^0-9Xx]/g, '');
-  if (!typed) { alert('Add the ISBN of the edition you read first (Find ISBN can look it up), then Save.'); return; }
-  if (typed !== stored) { alert('Save first: Enrich from ISBN reads the saved ISBN, and this one has changed.'); return; }
-  closeEditModal();
-  openFix(filename);
+  const [inp, btn, , empty, from] = _ID_UI[kind], b = document.getElementById(btn), id = document.getElementById(inp).value.trim();
+  const say = (t, ok) => { const e = document.getElementById(_idStatus(kind)); e.style.color = ok === true ? 'var(--verified)' : ok === false ? '#c9a832' : 'var(--muted)'; e.textContent = t; };
+  if (!id) { say(empty, false); return; }
+  if (_editTouched() && !window.confirm('This reloads the Edit form. Anything you typed there and haven\u2019t saved is lost. Go on?')) return;
+  b.disabled = true; say('Asking ' + from + '\u2026');
+  try {
+    const r = await fetch('/api/references/' + encodeURIComponent(filename) + '/enrich', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, id, action: 'fill' }) }), d = await r.json();
+    if (d.status === 'mismatch') { say('\u26a0 Your reference and ' + d.src.from + '\u2019s record differ. Nothing was filled in.', false); openDoiCheck(filename, d); }
+    else if (!r.ok) throw new Error(d.error || 'not saved');
+    else if (d.status === 'doi') { document.getElementById('edit-doi').value = d.doi; b.disabled = false; return doiRefetch(filename); }
+    else {
+      await loadReferences(); const ref = (allRefs || []).find(x => x._filename === filename); if (ref && editingFilename === filename) openEditModal(ref);
+      const n = f => ({ source_type: 'type', isbn: 'ISBN', publisher_place: 'place of publication', journal: ref && ref.source_type === 'chapter' ? 'book title' : 'journal' }[f] || f.replace('_', ' '));
+      say('\u2713 ' + (kind === 'link' ? '' : d.label + ' saved. ') + (d.updated.length ? 'Filled: ' + d.updated.map(n).join(', ') + '.' + (from === 'Open Library' && d.updated.some(f => f === 'editors' || f === 'authors') ? ' Check the order of the names.' : '') : 'Nothing was blank.'), true);
+    }
+  } catch (e) { say(e.message, false); }
+  b.disabled = false;
 }
 
 async function findIsbn(filename, box, onPicked) {
@@ -8874,36 +8891,36 @@ document.querySelectorAll('[data-self-url]').forEach(e => { e.textContent = loca
 // Both works side by side. Nothing is written until a button is clicked.
 // seeds: doi-check
 async function openDoiCheck(filename, data) {
-  const ER = (data && data.eric) || '';   // v1.8.47: the same window for an ERIC number
-  const box = _overlay('doi-check-overlay', ER ? 'This reference and its ERIC number' : 'This reference and its DOI'), host = _el('div', '', 'Looking it up\u2026'); box.appendChild(host);
+  const S = (data && data.src) || null, ER = S ? S.id : '';   // v1.8.53: the same window for any number
+  const box = _overlay('doi-check-overlay', S ? 'This reference and its ' + S.label : 'This reference and its DOI'), host = _el('div', '', 'Looking it up\u2026'); box.appendChild(host);
   let d = data;
   if (!d) {
     try { const r = await fetch('/api/references/' + encodeURIComponent(filename) + '/doi-check'); d = await r.json(); if (!r.ok) throw new Error(d.error); }
     catch (e) { host.textContent = 'Could not look it up: ' + e.message; return; }
   }
-  const url = '/api/references/' + encodeURIComponent(filename) + (ER ? '/eric' : '/doi-check'), NUM = ER ? 'ERIC number' : 'DOI', close = () => document.getElementById('doi-check-overlay')?.remove();
+  const url = '/api/references/' + encodeURIComponent(filename) + (S ? '/enrich' : '/doi-check'), NUM = S ? S.label : 'DOI', close = () => document.getElementById('doi-check-overlay')?.remove();
   host.innerHTML = '';
-  const at = ER ? 'https://eric.ed.gov/?id=' + ER : 'https://doi.org/' + d.doi, a = _el('a', 'color:var(--accent)', at); a.href = encodeURI(at); a.target = '_blank'; a.rel = 'noopener';
+  const at = S ? S.url : 'https://doi.org/' + d.doi, a = _el('a', 'color:var(--accent)', at); a.href = encodeURI(at); a.target = '_blank'; a.rel = 'noopener';
   const top = _el('div', 'font-size:11px;color:var(--muted);margin-bottom:8px', !d.why.length ? 'The title, authors and year fit. ' : ({ title: 'The titles', author: 'The authors', year: 'The years' }[d.why[0]]) + ' don\u2019t match. '); top.appendChild(a); host.appendChild(top);
   const line = (l, x, y, bad) => { const g = _el('div', 'display:grid;grid-template-columns:80px 1fr 1fr;gap:8px;font-size:12px;padding:4px 0;border-bottom:1px solid var(--border)' + (bad ? ';color:#c9a832' : '')); [l, x || '\u2014', y || '\u2014'].forEach((t, i) => g.appendChild(_el('div', i ? 'word-break:break-word' : 'font-size:10px;color:var(--muted)', t))); host.appendChild(g); };
   line('', 'Your reference', 'What the ' + NUM + ' is for');
-  line('title', d.yours.title, d.theirs.title, d.why.includes('title'));
-  line('authors', d.yours.authors || d.yours.editors, d.theirs.authors || d.theirs.editors, d.why.includes('author'));
+  line(d.book ? 'book title' : 'title', d.yours.title, d.theirs.title, d.why.includes('title'));
+  line(d.book ? 'editors' : 'authors', d.yours.authors || d.yours.editors, d.theirs.authors || d.theirs.editors, d.why.includes('author'));
   line('year', d.yours.year, d.theirs.year, d.why.includes('year'));
-  line('journal', d.yours.journal, d.theirs.journal); const _tn = t => t === 'journal' ? 'journal article' : t; line('type', _tn(d.yours.source_type), _tn(d.theirs.source_type));
+  if (d.yours.journal || d.theirs.journal) line('journal', d.yours.journal, d.theirs.journal); if (S && S.from === 'Open Library') line('publisher', d.yours.publisher, d.theirs.publisher); const _tn = t => t === 'journal' ? 'journal article' : t; line('type', _tn(d.yours.source_type), _tn(d.theirs.source_type));
   const close2 = () => close(), foot = _el('div', 'display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center'), msg = _el('span', 'font-size:11px;color:#c9a832');
   const btn = (t, f, cls) => { const b = _el('button', 'font-size:11px', t); b.className = cls || 'btn-secondary'; b.onclick = f; foot.appendChild(b); return b; };
   const tickRow = (into, t, f, on, note) => { const l = _el('label', 'display:block;cursor:pointer;margin-top:3px'), cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = on; cb.style.marginRight = '5px'; cb.dataset.field = f; l.appendChild(cb); l.appendChild(document.createTextNode(t)); if (note) l.appendChild(_el('span', 'color:var(--muted)', '  (' + note + ')')); into.appendChild(l); };
   if (!d.why.length) { btn('Close', close2); host.appendChild(foot); return; }
   // v1.8.46: one question, yes / no / cancel (Raj). The ticks are folded away.
   const name = f => ({ source_type: 'type', article_number: 'article number', original_year: 'original year', event_title: 'event', event_place: 'event place', event_date: 'event dates', isbn: 'ISBN', cite_key: 'cite key', chapter_number: 'chapter number', publisher_place: 'place', oclc: 'OCLC number' }[f] || f);
-  const both = l => l.filter(Boolean).join(' '), typed = t => t === 'journal' ? 'journal article' : t === 'chapter' ? 'book chapter' : t, rekey = d.plan.find(p => p.field === 'cite_key'), ver = both([d.theirs.year, d.theirs.source_type === 'other' ? '' : typed(d.theirs.source_type)]);
+  const both = l => l.filter(Boolean).join(' '), typed = t => t === 'journal' ? 'journal article' : t === 'chapter' ? 'book chapter' : t, rekey = d.plan.find(p => p.field === 'cite_key'), ver = S && S.from === 'Open Library' ? both([d.theirs.year, 'edition']) : both([d.theirs.year, d.theirs.source_type === 'other' ? '' : typed(d.theirs.source_type)]);
   const cut = t => t.length > 160 ? t.slice(0, 160) + '\u2026' : t;
-  host.appendChild(_el('div', 'font-size:14px;font-weight:bold;margin-top:14px', ER ? 'Use ERIC\u2019s details for this reference?' : 'Use the DOI\u2019s details for this reference?'));
+  host.appendChild(_el('div', 'font-size:14px;font-weight:bold;margin-top:14px', S ? 'Use ' + S.from + '\u2019s details for this reference?' : 'Use the DOI\u2019s details for this reference?'));
   const gone = d.took.filter(p => p.tick).map(p => name(p.field) + ' ' + cut(p.value).slice(0, 40));
   const says = _el('div', 'font-size:11px;line-height:1.6;margin-top:4px');
-  [['Yes', both(['it becomes the ' + (ver || (ER ? 'ERIC' : 'DOI\u2019s')) + (ver ? '.' : ' version.'), rekey ? 'Its cite key becomes @' + rekey.new + ', and @' + rekey.old + ' keeps working in Zettlr. Notes, keywords and connections stay.' : 'Cite key, notes, keywords and connections stay.', d.pdf ? 'So does the attached PDF; check it\u2019s this version.' : '', d.passages ? 'Copied passages keep their page numbers.' : ''])],
-   ['No', 'the ' + NUM + ' comes out' + (gone.length ? ', and so does what came with it: ' + gone.join(', ') + '. The rest of yours stays.' : '. Yours stays as it is.')], ['Cancel', 'nothing changes.']]
+  [['Yes', both([(d.book ? 'its book becomes the ' : 'it becomes the ') + (ver || (S ? S.from : 'DOI\u2019s')) + (ver ? '.' : ' version.'), d.plan.some(p => p.field === 'original_year' && p.new) ? 'Your year is kept as the original year.' : '', rekey ? 'Its cite key becomes @' + rekey.new + ', and @' + rekey.old + ' keeps working in Zettlr. Notes, keywords and connections stay.' : 'Cite key, notes, keywords and connections stay.', d.pdf ? 'So does the attached PDF; check it\u2019s this version.' : '', d.passages ? 'Copied passages keep their page numbers.' : ''])],
+   ['No', d.near ? 'your year stays ' + d.yours.year + ', and so does the ' + NUM + '. Only blanks are filled.' : 'the ' + NUM + ' comes out' + (gone.length ? ', and so does what came with it: ' + gone.join(', ') + '. The rest of yours stays.' : '. Yours stays as it is.')], ['Cancel', 'nothing changes.']]
     .forEach(([k, t]) => { const r = _el('div', ''); r.appendChild(_el('b', '', k + ': ')); r.appendChild(document.createTextNode(t)); says.appendChild(r); });
   host.appendChild(says);
   const save = async (action, box) => {
@@ -8912,13 +8929,13 @@ async function openDoiCheck(filename, data) {
     if (editing && _editTouched() && !window.confirm('This reloads the Edit form. Anything you typed there and haven\u2019t saved is lost. Go on?')) return;
     const all = [...foot.querySelectorAll('button')]; all.forEach(b => { b.disabled = true; }); msg.textContent = '';
     try {
-      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ER ? { action: action === 'ok' ? 'keep' : action, fields, id: ER } : { action, fields, doi: d.doi }) }), j = await r.json(); if (!r.ok) throw new Error(j.error || 'not saved');
+      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(S ? { kind: S.kind, action: action === 'ok' ? 'keep' : action, fields, id: ER } : { action, fields, doi: d.doi }) }), j = await r.json(); if (!r.ok) throw new Error(j.error || 'not saved');
       await loadReferences();
       if (document.getElementById('doi-all-out')) pollDoiAll();
       const ref = (allRefs || []).find(x => x._filename === filename);
       if (editing && ref) {   // so a later Save doesn't put the old values back
-        openEditModal(ref); const st = document.getElementById(ER ? 'edit-eric-status' : 'edit-doi-refetch-status');
-        if (st) { st.style.color = 'var(--verified)'; st.textContent = '\u2713 Saved. ' + ({ use: 'Updated from ' + (ER ? 'ERIC' : 'the DOI') + ': ' + (j.updated || []).map(name).join(', '), clear: 'The ' + NUM + ' is out', ok: 'Your details and the ' + NUM + ' stay' })[action] + '.'; }
+        openEditModal(ref); const st = document.getElementById(S ? _idStatus(S.kind) : 'edit-doi-refetch-status');
+        if (st) { st.style.color = 'var(--verified)'; st.textContent = '\u2713 Saved. ' + ({ use: 'Updated from ' + (S ? S.from : 'the DOI') + ': ' + (j.updated || []).map(name).join(', '), clear: 'The ' + NUM + ' is out', ok: 'Your details and the ' + NUM + ' stay' })[action] + '.'; }
       }
       close();
     } catch (e) { msg.textContent = e.message; all.forEach(b => { b.disabled = false; }); }
@@ -8926,15 +8943,15 @@ async function openDoiCheck(filename, data) {
   const more = _el('details', 'margin-top:12px;font-size:11px'), sm = _el('summary', 'cursor:pointer;color:var(--muted)', 'Details'), yes = _el('div', ''), no = _el('div', '');
   more.appendChild(sm); yes.appendChild(_el('div', 'margin-top:6px;font-weight:bold', 'Yes changes:'));
   d.plan.forEach(p => tickRow(yes, name(p.field) + ': ' + (!p.new ? 'emptied (was ' + cut(p.old) + ')' : cut(p.new) + (p.old && p.field !== 'title' ? ' (was ' + cut(p.old) + ')' : '')), p.field, p.tick, p.note)); more.appendChild(yes);
-  if (d.took.length) { no.appendChild(_el('div', 'margin-top:8px;font-weight:bold', 'No also empties these, which may have come with the ' + NUM + ':')); d.took.forEach(p => tickRow(no, name(p.field) + ': ' + cut(p.value), p.field, p.tick, p.note)); more.appendChild(no); }
-  const keep = _el('a', 'display:inline-block;margin-top:8px;color:var(--accent);cursor:pointer', ER ? 'Keep mine and the ERIC number' : 'Keep mine and the DOI, and stop asking'); keep.onclick = () => save('ok'); more.appendChild(keep);
-  btn('Yes', () => save('use', yes), 'btn-primary'); btn('No', () => save('clear', no)); btn('Cancel', close2); foot.appendChild(msg); host.appendChild(foot); host.appendChild(more);
+  if (d.took.length && !d.near) { no.appendChild(_el('div', 'margin-top:8px;font-weight:bold', 'No also empties these, which may have come with the ' + NUM + ':')); d.took.forEach(p => tickRow(no, name(p.field) + ': ' + cut(p.value), p.field, p.tick, p.note)); more.appendChild(no); }
+  const keep = _el('a', 'display:inline-block;margin-top:8px;color:var(--accent);cursor:pointer', 'Keep mine and the ' + NUM + ', and stop asking'); keep.onclick = () => save('ok'); more.appendChild(keep);
+  btn('Yes', () => save('use', yes), 'btn-primary'); btn('No', async () => { if (!d.near) return save('clear', no); await save('ok'); if (editingFilename === filename && !document.getElementById('doi-check-overlay')) S ? enrichFrom(S.kind === 'arxiv' || S.kind === 'pubmed' ? 'link' : S.kind, filename) : doiRefetch(filename); }); btn('Cancel', close2); foot.appendChild(msg); host.appendChild(foot); host.appendChild(more);
 }
 // A reference by any key it answers to: its own, or an older one kept working.
 const _refByKey = k => k ? (allRefs || []).find(x => x.export_key === k || x.cite_key === k) || (allRefs || []).find(x => String(x.cite_key_aliases || '').split(/[,\s]+/).includes(k)) : undefined;
 // Has anything in the Edit form been typed since it was filled in? (A typed DOI is saved before the check.)
 let _editSnap = '';
-const _editState = () => JSON.stringify([...document.querySelectorAll('#edit-modal [id^="edit-"]')].filter(e => /^(INPUT|TEXTAREA|SELECT)$/.test(e.tagName) && !/^edit-(doi|doi-refetch-force|find-doi|enrich-query|merge-with|eric$)/.test(e.id))
+const _editState = () => JSON.stringify([...document.querySelectorAll('#edit-modal [id^="edit-"]')].filter(e => /^(INPUT|TEXTAREA|SELECT)$/.test(e.tagName) && !/^edit-(doi|doi-refetch-force|find-doi|enrich-query|merge-with|(eric|isbn|oclc)$)/.test(e.id))
   .map(e => [e.id, e.type === 'checkbox' ? e.checked : e.value]).concat([document.querySelector('.reading-status-btn.active')?.dataset.value, readPassageEditor()]));
 function _editTouched() { return _editState() !== _editSnap; }
 // As typed in Edit or Add: a line under the box, nothing saved.
@@ -9099,19 +9116,4 @@ async function findEric(filename) {
   });
   out.style.display = 'block';
 }
-async function fillEric(filename) {
-  const id = document.getElementById('edit-eric').value.trim(), b = document.getElementById('edit-eric-fill-btn'); if (!filename) return;
-  if (!id) { _ericSay('Type an ERIC number first, or use Find in ERIC.', false); return; }
-  if (_editTouched() && !window.confirm('This reloads the Edit form. Anything you typed there and haven\u2019t saved is lost. Go on?')) return;
-  b.disabled = true; _ericSay('Asking ERIC\u2026');
-  try {
-    const r = await fetch('/api/references/' + encodeURIComponent(filename) + '/eric', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'fill', id }) }), d = await r.json();
-    if (d.status === 'mismatch') { _ericSay('\u26a0 Your reference and ERIC\u2019s differ. Nothing was filled in.', false); openDoiCheck(filename, d); }
-    else if (!r.ok) throw new Error(d.error || 'not saved');
-    else {
-      await loadReferences(); const ref = (allRefs || []).find(x => x._filename === filename); if (ref && editingFilename === filename) openEditModal(ref);
-      const n = f => ({ source_type: 'type', isbn: 'ISBN' }[f] || f.replace('_', ' ')); _ericSay('\u2713 ' + d.eric + ' saved. ' + (d.updated.length ? 'Filled: ' + d.updated.map(n).join(', ') + '.' : 'Nothing was blank.'), true);
-    }
-  } catch (e) { _ericSay(e.message, false); }
-  b.disabled = false;
-}
+const fillEric = filename => enrichFrom('eric', filename);

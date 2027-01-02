@@ -1,5 +1,5 @@
 """
-Marginalia — app.py  v1.8.52.0101-2353
+Marginalia — app.py  v1.8.53.0102-0035
 Flask backend for the Marginalia research instrument.
 
 Run via bootstrap.command or: python app.py
@@ -118,7 +118,7 @@ for _k in _TRASH_KINDS:
     (TRASH_DIR / _k).mkdir(parents=True, exist_ok=True)
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.8.52.0101-2353"
+APP_VERSION = "1.8.53.0102-0035"
 
 def _unquote_fm(v: str) -> str:
     """Strip surrounding double-quotes from a YAML frontmatter value if present.
@@ -5023,7 +5023,7 @@ def update_reference(ref_filename):
                "weights","abstract_source",
                # v1.8.31: APA 7 elements
                "editors","authors_are_editors","event_title","event_place","event_date",
-               "article_number","original_year","edition","chapter_number","publisher_place","translator","oclc"]
+               "article_number","original_year","edition","chapter_number","publisher_place","translator","oclc","ids_ok"]
     for field in tracked:
         if field in data:
             val = str(data[field]).strip() if data[field] is not None else ""
@@ -8213,9 +8213,8 @@ def enrich_doi_refetch(ref_filename):
 
     Backfills missing or corrects wrong fields: year, journal, volume, issue,
     pages, publisher, keywords.  Only overwrites a field if the existing value
-    is empty/blank -- never clobbers human edits.  Year is the exception: it
-    is always updated to the CrossRef published-print value when available,
-    because the original import may have used the wrong date field.
+    is empty/blank -- never clobbers human edits.  A year that differs,
+    even by one, comes back as a question (v1.8.53; see _year_off).
 
     No human gate needed -- the DOI is already confirmed on file.
     """
@@ -8257,9 +8256,10 @@ def enrich_doi_refetch(ref_filename):
         _doi_remember({_nd: result})
         if not _doi_is_ok(meta, _nd):
             _ref = _ref_by_file(ref_filename) or dict(meta)
-            if _doi_why(_ref, result):
+            _near = not _doi_why(_ref, result) and not force and _year_off(_ref, result)   # v1.8.53
+            if _near or _doi_why(_ref, result):
                 if data.get("confirm") is not True:
-                    return jsonify({"status": "mismatch", **_doi_payload(_ref, result, _nd)}), 409
+                    return jsonify({"status": "mismatch", **_doi_payload(_ref, result, _nd), **({"why": ["year"], "near": True} if _near else {})}), 409
                 meta["doi_ok"] = _nd
                 if "doi_ok" not in meta_keys:
                     meta_keys.append("doi_ok")
@@ -8356,8 +8356,9 @@ def enrich_doi_refetch(ref_filename):
             meta["url_doi"] = result["url_doi"]
             updated_fields.append("url_doi")
 
+    _kept = (f"Your year stays {meta.get('year')}; the record says {result.get('year')}." if _year_off(meta, result) else "")   # v1.8.53: never silently
     if not updated_fields:
-        return jsonify({"status": "no_changes", "file": filepath.name, "message": "All fields already populated"})
+        return jsonify({"status": "no_changes", "file": filepath.name, "message": "All fields already populated", "kept": _kept})
 
     meta["updated_at"] = datetime.now(timezone.utc).isoformat()
     if "updated_at" not in meta_keys:
@@ -8368,7 +8369,7 @@ def enrich_doi_refetch(ref_filename):
     filepath.write_text(new_text, encoding="utf-8")
 
     return jsonify({
-        "status": "refetched",
+        "kept": _kept, "status": "refetched",
         "file": filepath.name,
         "updated_fields": updated_fields,
         "crossref_title": result.get("title", ""),
@@ -9129,7 +9130,7 @@ def _ol_subjects_clean(subjects) -> list:
     return out[:30]
 
 
-def _ol_book_subjects(isbn: str) -> dict:
+def _ol_book_subjects(isbn: str, oclc: str = "") -> dict:
     """{subjects, level, work, error} for an ISBN.
 
     Edition record first: its subjects usually come from the library
@@ -9137,16 +9138,17 @@ def _ol_book_subjects(isbn: str) -> dict:
     the fallback: subjects merged from every edition and language.
     """
     d = _norm_isbn(isbn)
-    if not d:
+    if not d and not oclc:
         return {"subjects": [], "level": "", "work": "", "error": "no valid ISBN"}
     try:
-        ed = _ol_get(f"/isbn/{d}.json")
+        ed = _ol_get(f"/isbn/{d}.json" if d else f"/oclc/{oclc}.json")
     except Exception as e:
         return {"subjects": [], "level": "", "work": "", "error": f"Open Library: {e}"}
     works = [w.get("key", "") for w in (ed.get("works") or []) if isinstance(w, dict)]
     wk = works[0] if works else ""
     pubs = [str(x).strip() for x in (ed.get("publishers") or []) if str(x).strip()]   # v1.8.32
     edition = _ol_edition_fields(ed)   # v1.8.35: Enrich from ISBN
+    edition["_raw"] = ed
     subj = _ol_subjects_clean(ed.get("subjects"))
     if subj:
         return {"subjects": subj, "level": "edition", "work": wk, "error": "", "publishers": pubs, "edition": edition}
@@ -10174,6 +10176,14 @@ def _doi_why(ref: dict, rec: dict) -> list:
     return why
 
 
+def _year_off(ref: dict, rec: dict) -> bool:
+    """v1.8.53: the years differ at all. _doi_why ignores one or two years and
+    books, because that doesn't make it another work; but Enrich used to skip
+    such a year without a word. It now asks. The audit still ignores it."""
+    y, ry = str(ref.get("year") or "").strip()[:4], str(rec.get("year") or "").strip()[:4]
+    return y.isdigit() and ry.isdigit() and y != ry and str(ref.get("original_year") or "").strip()[:4] != ry
+
+
 def _doi_is_ok(ref: dict, doi: str) -> bool:
     """The researcher has said this DOI is right, whatever the record says."""
     return bool(doi) and _norm_doi(str(ref.get("doi_ok") or "")) == doi
@@ -10204,7 +10214,9 @@ def _doi_version_plan(ref: dict, rec: dict) -> list:
     kind, ours = new["source_type"], str(ref.get("source_type") or "").strip()
     if kind in ("", "other") or ours.lower().startswith(kind):
         new["source_type"] = ours
-    other = new["source_type"] != ours or bool(new["year"] and flat(new["year"]) != flat(ref.get("year")))
+    _a, _b = str(ref.get("year") or "")[:4], new["year"][:4]
+    # a year or two apart is the same version (online first, then print): nothing of yours is emptied
+    other = new["source_type"] != ours or bool(_b and flat(new["year"]) != flat(ref.get("year")) and not (_a.isdigit() and _b.isdigit() and abs(int(_a) - int(_b)) < 3))
     rows = []
     for f in _VERSION_FIELDS:
         old, val = str(ref.get(f) or "").strip(), new.get(f, "")
@@ -10428,9 +10440,8 @@ def _eric_keywords(rec: dict) -> str:
 
 @app.route("/api/references/<ref_filename>/eric", methods=["GET", "POST"])
 def ref_eric(ref_filename):
-    """GET: records in ERIC that look like this reference. POST {id, action}:
-    "fill" (blanks only; stops and shows both when they differ), "use" with
-    fields (take ERIC's version), "keep" (the number only), "clear"."""
+    """GET: records in ERIC that look like this reference. POST: as
+    /enrich with kind "eric"."""
     ref = _ref_by_file(ref_filename)
     if ref is None:
         return jsonify({"error": "Reference not found"}), 404
@@ -10455,63 +10466,275 @@ def ref_eric(ref_filename):
         return jsonify({"records": [{k: r[k] for k in ("eric_id", "title", "authors", "year", "journal", "publisher", "full_text", "peer_reviewed")}
                                     for r in sorted(found.values(), key=rank)[:8]]})
     d = request.get_json(silent=True)
-    d = d if isinstance(d, dict) else {}
-    act, eid = d.get("action"), _eric_id(d.get("id"))
-    own_link = bool(_eric_id(ref.get("url_doi")))
-    if act == "clear":
-        payload = {"eric_id": "", "eric_only": "", "_source": "wrong ERIC number", **({"url_doi": ""} if own_link else {})}
-        took = [r["field"] for r in _doi_payload(ref, lookup_eric(eid), eid, "eric")["took"]] if eid and not d.get("fields") == [] else []
-        for f in (d.get("fields") if isinstance(d.get("fields"), list) else []):
-            if isinstance(f, str) and f in took:
-                payload[f] = "" if f != "abstract" else "<!-- cleared: it came with a wrong ERIC number -->"
-                if f == "abstract":
-                    payload["abstract_source"] = ""
-        done = []
-    elif act in ("fill", "use", "keep"):
-        if not eid:
-            return jsonify({"error": "That isn't an ERIC number. They look like EJ1234567 or ED123456"}), 400
-        payload, done = {"eric_id": eid, "_source": "researcher" if act == "keep" else "ERIC"}, []
-        if act != "keep":
-            rec = lookup_eric(eid)
-            if rec.get("_error"):
-                return jsonify({"error": "Nothing was changed: " + rec["_error"]}), 502
-            plan = _doi_version_plan(ref, rec)
-            if act == "fill" and _doi_why(ref, rec):
-                return jsonify({"status": "mismatch", "eric": eid, **_doi_payload(ref, rec, eid, "eric")}), 409
-            if act == "use":
-                want = [f for f in (d.get("fields") if isinstance(d.get("fields"), list) else []) if isinstance(f, str)]
-                take = {r["field"]: r["new"] for r in plan if r["field"] in want and r["field"] != "cite_key"}
-                if not take:
-                    return jsonify({"error": "Nothing is ticked"}), 400
-                key = _rekey(ref, take) if "cite_key" in want else ""
-                if key:
-                    take["cite_key"], payload["_keep_old_key"] = key, True
-            else:
-                take = {r["field"]: r["new"] for r in plan if r["new"] and r["field"] != "cite_key"
-                        and (not r["old"] or (r["field"] == "source_type" and (r["old"] == "other" or _doi_type_note(ref, rec))))}
-            payload.update(take)
-            done = list(take)
-            u = str(ref.get("url_doi") or "").strip()
-            if rec["url_doi"] and (not u or u.lower() in _DOI_PLACEHOLDERS or own_link) and rec["url_doi"] != u:
-                payload["url_doi"] = rec["url_doi"]
-                done.append("DOI" if rec["doi"] else "link")
-            if rec["genre"] and rec["source_type"] == "thesis" and not str(ref.get("genre") or "").strip():
-                payload["genre"] = rec["genre"]
-            ab = str(ref.get("abstract") or "").strip()
-            if (not ab or ab.startswith("<!--")) and rec["abstract"]:
-                payload.update(abstract=_esc_heads(rec["abstract"]), abstract_source="ERIC")
-                done.append("abstract")
-            kw = _eric_keywords(rec) if not str(ref.get("keywords") or "").strip() else ""
-            if kw:
-                payload.update(keywords=kw, _keywords_source="eric")
-                done.append("keywords")
-    else:
+    return _enrich_by(ref, "eric", d if isinstance(d, dict) else {})
+
+
+# ─── Enrich from any identifier (v1.8.53) ─────────────────────────────────────
+# One behaviour for ISBN, ERIC, OCLC, arXiv and PubMed, the same as for a DOI
+# (Raj, Jan 1): blanks are filled; when the record and the reference disagree
+# nothing is written and both are shown with yes / no / cancel.
+# seeds: one-enrich
+def _ol_name(n: str) -> str:
+    """Open Library writes the first name first; the last word is taken as the surname."""
+    n = re.sub(r"\s+", " ", str(n or "")).strip()
+    return n if "," in n or " " not in n else n.rsplit(" ", 1)[1] + ", " + n.rsplit(" ", 1)[0]
+
+
+def lookup_book(isbn: str = "", oclc: str = "") -> dict:
+    """An edition on Open Library, in Marginalia's fields."""
+    res = _ol_book_subjects(isbn, oclc)
+    if res.get("error") or not res.get("edition"):
+        e = str(res.get("error") or "")
+        return {"_error": f"Open Library has no record for this {'ISBN' if isbn else 'OCLC number'}" if "404" in e or not e else e}
+    ed, raw = res["edition"], res["edition"].get("_raw") or {}
+    keys = [(x.get("key") or "") for x in raw.get("authors") or [] if isinstance(x, dict)]
+    if not keys and re.match(r"^/works/OL\d{1,12}W$", res.get("work") or ""):
+        try:
+            keys = [((x.get("author") or {}).get("key") or "") for x in _ol_get(res["work"] + ".json").get("authors") or [] if isinstance(x, dict)]
+        except Exception:
+            keys = []
+    names = []
+    for k in keys[:6]:
+        if re.match(r"^/authors/OL\d{1,12}A$", k):
+            try:
+                names.append(_ol_name(_ol_get(k + ".json").get("name")))
+            except Exception:
+                pass
+    first = lambda v: str((v[0] if isinstance(v, list) and v else v) or "").strip()
+    thirteen = next((i for i in (_isbn13(x) for x in (raw.get("isbn_13") or []) + (raw.get("isbn_10") or [])) if i), "")
+    return {"title": ed.get("title") or "", "authors": "; ".join(n for n in names if n), "editors": ed.get("editors") or "", "year": ed.get("year") or "",
+            "source_type": "book", "publisher": (res.get("publishers") or [""])[0], "publisher_place": first(raw.get("publish_places"))[:120],
+            "edition": _norm_edition(raw.get("edition_name")), "isbn": _isbn13(isbn) or thirteen,
+            "keywords": ", ".join(res.get("subjects") or []), "_kw_level": res.get("level") or "", "url_doi": "", "doi": "", "_source": "Open Library"}
+
+
+def lookup_arxiv(num: str) -> dict:
+    bare = re.sub(r"v\d+$", "", num)
+    rec = lookup_doi("10.48550/arXiv." + bare)
+    if rec.get("_error"):
+        return rec
+    return dict(rec, source_type="preprint", journal="arXiv", volume="", issue="", pages="", publisher="", url_doi="10.48550/arXiv." + bare, doi="10.48550/arXiv." + bare, _source="arXiv")
+
+
+def lookup_pubmed(num: str) -> dict:
+    """PubMed or PubMed Central, by way of the article's DOI when it has one."""
+    import urllib.request as _ur, urllib.parse as _up
+    pmc = num.upper().startswith("PMC")
+    n = re.sub(r"\D", "", num)
+    try:
+        q = _up.urlencode({"db": "pmc" if pmc else "pubmed", "id": n, "retmode": "json", "tool": "marginalia"})
+        with _ur.urlopen(_ur.Request("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?" + q, headers={"User-Agent": f"Marginalia/{APP_VERSION}"}), timeout=15) as r:
+            x = (json.loads(r.read(2_000_000)).get("result") or {}).get(n) or {}
+    except Exception as e:
+        return {"_error": f"PubMed didn't answer: {str(e)[:120]}"}
+    if x.get("error") or not x.get("title"):
+        return {"_error": f"PubMed has no record {num}"}
+    doi = next((_norm_doi(str(i.get("value") or "")) for i in x.get("articleids") or [] if i.get("idtype") == "doi"), "")
+    if doi:
+        rec = lookup_doi(doi)
+        if not rec.get("_error"):
+            return dict(rec, url_doi=doi, doi=doi)
+    who = "; ".join(re.sub(r"^(.+?)\s+([A-Z]{1,4})$", lambda m: m.group(1) + ", " + " ".join(c + "." for c in m.group(2)), str(p.get("name") or "")) for p in x.get("authors") or [])
+    return {"title": _decode_entities(re.sub(r"<[^>]+>", "", x["title"])).rstrip("."), "authors": who, "year": str(x.get("pubdate") or "")[:4], "source_type": "journal",
+            "journal": _decode_entities(x.get("fulljournalname") or x.get("source") or ""), "volume": str(x.get("volume") or ""), "issue": str(x.get("issue") or ""),
+            "pages": str(x.get("pages") or ""), "url_doi": doi, "doi": doi, "_source": "PubMed"}
+
+
+_ID_KINDS = {   # field it is stored in, its name, whose record it is, check, lookup, page
+    "isbn":   ("isbn", "ISBN", "Open Library", lambda v: _isbn13(v) or _norm_isbn(v), lambda v: lookup_book(isbn=v), lambda v: "https://openlibrary.org/isbn/" + v),
+    "oclc":   ("oclc", "OCLC number", "Open Library", _norm_oclc, lambda v: lookup_book(oclc=v), lambda v: "https://search.worldcat.org/title/" + v),
+    "eric":   ("eric_id", "ERIC number", "ERIC", _eric_id, lambda v: lookup_eric(v), _eric_page),
+    "arxiv":  ("", "arXiv link", "arXiv", lambda v: v if re.fullmatch(r"(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?", str(v or "")) else "", lambda v: lookup_arxiv(v), lambda v: "https://arxiv.org/abs/" + v),
+    "pubmed": ("", "PubMed link", "PubMed", lambda v: str(v).upper() if re.fullmatch(r"(?:PMC)?\d{1,10}", str(v or ""), re.I) else "", lambda v: lookup_pubmed(v),
+               lambda v: "https://pmc.ncbi.nlm.nih.gov/articles/" + v if v.startswith("PMC") else "https://pubmed.ncbi.nlm.nih.gov/" + v),
+}
+
+
+def _link_kind(raw) -> tuple:
+    """(kind, number) for a link that names a record somewhere, else ("", "")."""
+    c = _core_id({"url_doi": raw})
+    kind = {"DOI": "doi", "ERIC": "eric", "OCLC": "oclc", "arXiv": "arxiv", "PubMed": "pubmed", "PubMed Central": "pubmed"}.get(c.get("kind"), "")
+    if kind:
+        return kind, c["value"]
+    inside = _doi_in_link(raw)
+    return ("doi", inside) if inside else ("", "")
+
+
+def _book_why(ref: dict, rec: dict) -> list:
+    """As _doi_why, for an edition. A chapter is compared by its book's title
+    and editors. The year counts: an ISBN belongs to one printing."""
+    chap = str(ref.get("source_type") or "").lower() == "chapter"
+    mine = {"title": ref.get("journal") if chap else ref.get("title"), "source_type": "book", "year": "",
+            "authors": "" if chap else ref.get("authors"), "editors": ref.get("editors")}
+    why = _doi_why(mine, dict(rec, year=""))
+    if chap and not rec.get("editors"):
+        why = [w for w in why if w != "author"]   # only the book's authors are known
+    y, ry = str(ref.get("year") or "")[:4], str(rec.get("year") or "")[:4]
+    if y.isdigit() and ry.isdigit() and abs(int(y) - int(ry)) > 1 and str(ref.get("original_year") or "").strip()[:4] != ry:
+        why.append("year")
+    return why
+
+
+def _book_plan(ref: dict, rec: dict, why: list) -> list:
+    """What taking this edition's details would change. Names and titles that
+    already say the same work stay as you wrote them."""
+    kind = str(ref.get("source_type") or "").lower()
+    chap, flat = kind == "chapter", lambda v: re.sub(r"[^\w]+", " ", str(v or "")).strip().casefold()
+    other_work, other_year = bool({"title", "author"} & set(why)), "year" in why
+    rows = []
+    def row(f, new, tick=True, note=""):
+        old = str(ref.get(f) or "").strip()
+        if old != str(new or "").strip():
+            rows.append({"field": f, "old": old, "new": str(new or "").strip(), "tick": tick, "note": note})
+    tf = "journal" if chap else "title"
+    if rec.get("title") and (not str(ref.get(tf) or "").strip() or "title" in why):
+        row(tf, rec["title"])
+    if rec.get("authors") and not chap and not str(ref.get("authors_are_editors") or "") == "true" and (not str(ref.get("authors") or "").strip() or "author" in why):
+        row("authors", rec["authors"], note="check the order of the names")
+    if rec.get("editors") and (chap or not str(ref.get("authors") or "").strip()) and (not str(ref.get("editors") or "").strip() or (chap and "author" in why)):
+        row("editors", rec["editors"], note="check the order of the names")
+    y = str(ref.get("year") or "").strip()
+    if rec.get("year") and (not y or other_year):
+        row("year", rec["year"])
+        if y[:4].isdigit() and y[:4] < rec["year"] and not other_work and not str(ref.get("original_year") or "").strip():
+            row("original_year", y[:4], note="the year you had: prints as " + y[:4] + "/" + rec["year"])
+    if str(ref.get("original_year") or "").strip()[:4] == rec.get("year") and other_year:
+        row("original_year", "", note="the same as the year")
+    for f in ("publisher", "publisher_place", "edition"):
+        old, new = str(ref.get(f) or "").strip(), str(rec.get(f) or "").strip()
+        if new and not old:
+            row(f, new)
+        elif new and flat(new) not in flat(old) and flat(old) not in flat(new):
+            row(f, new, other_work or other_year)
+        elif old and not new and f != "publisher" and (other_work or other_year):
+            row(f, "", note="from the edition you had")
+    if not chap and (kind in ("", "other") or _doi_type_note(ref, rec)):
+        row("source_type", "book")
+        for f in ("journal", "volume", "issue", "pages"):
+            if str(ref.get(f) or "").strip():
+                row(f, "", note="not part of a book")
+    key = _rekey(ref, {r["field"]: r["new"] for r in rows if r["tick"]}) if any(r["tick"] and r["old"] and r["field"] in ("year", "authors") for r in rows) else ""
+    if key:
+        rows.append({"field": "cite_key", "old": _export_cite_key(ref)[0], "new": key, "tick": True, "note": "the old key keeps working"})
+    return rows
+
+
+def _id_keywords(rec: dict, kind: str) -> str:
+    """Subject terms for a blank keywords field, without the ones too broad
+    here. Terms merged from every edition count only if the library uses them."""
+    if kind in ("isbn", "oclc"):
+        every = rec.get("_kw_level") == "edition"
+        words = [x.strip() for x in str(rec.get("keywords") or "").split(",")]
+        return normalise_keywords(", ".join([c["value"] for c in _kw_candidates(words, _library_vocab(), lambda v, il: il or every) if c["ticked"]][:12]))
+    return _eric_keywords(rec) if kind == "eric" else ""
+
+
+@app.route("/api/references/<ref_filename>/enrich", methods=["POST"])
+def enrich_by_id(ref_filename):
+    """POST {kind: isbn|oclc|eric|arxiv|pubmed, id, action, fields}. kind
+    "link" reads the link on the reference and says what it is."""
+    ref = _ref_by_file(ref_filename)
+    if ref is None:
+        return jsonify({"error": "Reference not found"}), 404
+    d = request.get_json(silent=True)
+    d = dict(d) if isinstance(d, dict) else {}
+    if d.get("kind") == "link":
+        kind, num = _link_kind(ref.get("url_doi"))
+        if kind == "doi":
+            return jsonify({"status": "doi", "doi": num})
+        if not kind:
+            c = _core_id(ref)
+            if c.get("kind") in ("ISBN", "OCLC", "ERIC"):
+                return jsonify({"error": f"This link isn't a DOI, but the reference has an {c['kind']}{'' if c['kind'] == 'ISBN' else ' number'}: use its own Enrich button"}), 400
+            return jsonify({"error": "This link can't be looked up: " + (c["kind"] + " has no open records. " if c.get("kind") in ("JSTOR", "Handle") else "it isn't a DOI, arXiv, PubMed, ERIC or WorldCat link. ")
+                            + "Find DOI searches by title instead"}), 400
+        d.update(kind=kind, id=num)
+    return _enrich_by(ref, str(d.get("kind") or ""), d)
+
+
+def _enrich_by(ref: dict, kind: str, d: dict):
+    """The shared part. actions: "fill", "use" with fields, "keep", "clear"."""
+    if kind not in _ID_KINDS:
+        return jsonify({"error": "Unknown kind of number"}), 400
+    field, label, source, norm, look, page = _ID_KINDS[kind]
+    act, num, books = d.get("action") or "fill", norm(d.get("id")), kind in ("isbn", "oclc")
+    want = [f for f in (d.get("fields") if isinstance(d.get("fields"), list) else []) if isinstance(f, str)]
+    if act not in ("fill", "use", "keep", "clear"):
         return jsonify({"error": "Nothing to do"}), 400
+    if not num and act != "clear":
+        return jsonify({"error": {"isbn": "That isn't a valid ISBN: one of its digits is off", "oclc": "That isn't an OCLC number",
+                                  "eric": "That isn't an ERIC number. They look like EJ1234567 or ED123456"}.get(kind, "That link can't be read")}), 400
+    ok_tag, oks = f"{kind}:{num}", [x for x in str(ref.get("ids_ok") or "").split() if x]
+    own_link = _link_kind(ref.get("url_doi"))[0] == kind
+    rec, done = {}, []
+    if num and act in ("fill", "use", "clear"):
+        rec = look(num)
+        if rec.get("_error") and act != "clear":
+            return jsonify({"error": "Nothing was changed: " + rec["_error"]}), 502
+    why = [] if not rec or rec.get("_error") else _book_why(ref, rec) if books else _doi_why(ref, rec)
+    near = not why and bool(rec) and not rec.get("_error") and _year_off(ref, rec)
+    why = ["year"] if near else why
+    src_re = {"eric": "eric", "isbn": "open library", "oclc": "open library"}.get(kind, r"crossref|openalex|doi\.org|arxiv|pubmed")
+    side = _doi_payload(ref, rec, num, src_re) if rec and not rec.get("_error") else {"took": [], "plan": []}
+    plan = _book_plan(ref, rec, why) if books and why is not None and rec and not rec.get("_error") else side["plan"]
+    if books:
+        side["took"] = [t for t in side["took"] if t["field"] not in ("isbn", "oclc")]
+    if act == "clear":
+        payload = {"_source": f"wrong {label}", "ids_ok": " ".join(x for x in oks if x != ok_tag), **({field: ""} if field else {}), **({"eric_only": ""} if kind == "eric" else {}), **({"url_doi": ""} if own_link else {})}
+        for f in {t["field"] for t in side["took"]} & set(want):
+            payload[f] = "" if f != "abstract" else f"<!-- cleared: it came with a wrong {label} -->"
+            if f == "abstract":
+                payload["abstract_source"] = ""
+    elif act == "keep":
+        payload = {"_source": "researcher", "ids_ok": " ".join(dict.fromkeys(oks + [ok_tag])), **({field: num} if field else {})}
+    else:
+        if act == "fill" and why and ok_tag not in oks:
+            chap = books and str(ref.get("source_type") or "").lower() == "chapter"
+            if chap:   # the book is what is being compared
+                side["yours"] = dict(side["yours"], title=str(ref.get("journal") or ""), authors=str(ref.get("editors") or ""), journal="")
+                side["theirs"] = dict(side["theirs"], authors=rec.get("editors") or "")
+            return jsonify({"status": "mismatch", **({"eric": num} if kind == "eric" else {}), **side, "plan": plan, "why": why, "near": near, "book": chap,
+                            "src": {"kind": kind, "id": num, "label": label, "from": source, "url": page(num)}}), 409
+        payload = {"_source": source, **({field: num} if field else {})}
+        if act == "use":
+            take = {r["field"]: r["new"] for r in plan if r["field"] in want and r["field"] != "cite_key"}
+            if not take:
+                return jsonify({"error": "Nothing is ticked"}), 400
+            key = _rekey(ref, take) if "cite_key" in want else ""
+            if key:
+                take["cite_key"], payload["_keep_old_key"] = key, True
+            elif take.get("year"):
+                _k = _export_cite_key(ref)[0]
+                if re.search(r"(?<!\d)(1[5-9]\d{2}|20\d{2})(?!\d)", _k) and take["year"] not in _k:
+                    payload["key_year_ok"] = "true"
+        else:
+            bare = kind == "arxiv" and str(ref.get("source_type") or "") in ("journal", "web") and not str(ref.get("journal") or "").strip()
+            take = {r["field"]: r["new"] for r in plan if r["new"] and r["field"] not in ("cite_key", "original_year")
+                    and (not r["old"] or (r["field"] == "source_type" and (r["old"] == "other" or bare or _doi_type_note(ref, rec))))}
+        payload.update(take)
+        done = list(take)
+        if kind == "oclc" and rec.get("isbn") and not str(ref.get("isbn") or "").strip():
+            payload["isbn"] = rec["isbn"]
+            done.append("isbn")
+        u = str(ref.get("url_doi") or "").strip()
+        if rec.get("url_doi") and (not u or u.lower() in _DOI_PLACEHOLDERS or own_link) and rec["url_doi"] != u:
+            payload["url_doi"] = rec["url_doi"]
+            done.append("DOI" if rec.get("doi") else "link")
+        if rec.get("genre") and rec.get("source_type") == "thesis" and not str(ref.get("genre") or "").strip():
+            payload["genre"] = rec["genre"]
+        ab = str(ref.get("abstract") or "").strip()
+        if (not ab or ab.startswith("<!--")) and rec.get("abstract"):
+            payload.update(abstract=_esc_heads(rec["abstract"]), abstract_source=str(rec.get("abstract_source") or source))
+            done.append("abstract")
+        kw = _id_keywords(rec, kind) if not str(ref.get("keywords") or "").strip() else ""
+        if kw:
+            payload.update(keywords=kw, _keywords_source=source.lower())
+            done.append("keywords")
     with app.test_request_context(json=payload):
-        resp = update_reference(ref_filename)
+        resp = update_reference(ref["_filename"])
     if isinstance(resp, tuple) and resp[1] != 200:
         return resp
-    return jsonify({"status": "saved", "updated": done, "eric": "" if act == "clear" else eid})
+    return jsonify({"status": "saved", "updated": done, "label": label, "id": num, **({"eric": "" if act == "clear" else num} if kind == "eric" else {})})
 
 
 # ─── Reprints (v1.8.39) ──────────────────────────────────────────────────────
